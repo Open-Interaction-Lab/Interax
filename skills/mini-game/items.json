@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "default_unit": "one independently editable playable game surface",
+  "plan_abstract": "State the playable outcome and the visible score or control now available.",
+  "kinds": [
+    {
+      "kind": "heading",
+      "unit": "one game title or status line",
+      "identity": "Use a stable kebab-case identity such as game-title.",
+      "abstract": "State the game name or status the player can see.",
+      "revision": "One revision is one complete title treatment; changing its wording creates a new revision."
+    },
+    {
+      "kind": "arena",
+      "unit": "one playable scene with its game loop and state",
+      "identity": "Use a stable kebab-case identity such as arena or main-stage. Reuse it for every gameplay edit.",
+      "abstract": "State the playable mechanic visible now and the score or goal it exposes.",
+      "revision": "One revision is one complete runnable game scene. Gameplay changes replace that scene through a new revision.",
+      "max_generated_chars": 20000,
+      "auto_focus": true
+    },
+    {
+      "kind": "controls",
+      "unit": "one control panel that sends game commands",
+      "identity": "Use a stable kebab-case identity such as controls or touch-controls.",
+      "abstract": "State the controls available and the action each performs.",
+      "revision": "One revision is one complete control panel; input changes create a new revision.",
+      "max_generated_chars": 9000
+    },
+    {
+      "kind": "hud",
+      "unit": "one visible score, lives, level, or status display",
+      "identity": "Use a stable kebab-case identity such as hud or scoreboard.",
+      "abstract": "State the live values shown and how they update.",
+      "revision": "One revision is one complete HUD layout and data binding."
+    },
+    {
+      "kind": "rules",
+      "unit": "one concise rules or onboarding block",
+      "identity": "Use a stable kebab-case identity such as how-to-play.",
+      "abstract": "State the goal and controls the player can learn from this block.",
+      "revision": "One revision is one complete rules block; rewording or new rules create a new revision."
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "default_unit": "one lecture page revealed step by step",
+  "plan_abstract": "State what this page teaches in one sentence.",
+  "kinds": [
+    {
+      "kind": "slide",
+      "unit": "one lecture page: its heading and the blocks it reveals step by step",
+      "identity": "Every Page owns exactly one slide Item with the stable identity slide.",
+      "abstract": "Name the page and list the phrases it shows; the narration lives in the slide's embedded lecture script.",
+      "revision": "One revision is one complete page with its narration; re-emitting the page under the same title creates a new revision."
+    },
+    {
+      "kind": "figure",
+      "unit": "one self-contained diagram or animation placed in the page's figure slot",
+      "identity": "A Page owns at most one figure Item with the stable identity figure.",
+      "abstract": "State what the diagram depicts and the relationship it makes visible.",
+      "revision": "One revision is one complete rendered figure; an improved depiction creates a new revision of the same Item.",
+      "max_generated_chars": 9000
+    },
+    {
+      "kind": "demo",
+      "unit": "one self-contained interactive panel placed in the page's figure slot",
+      "identity": "A Page owns at most one demo Item with the stable identity demo.",
+      "abstract": "State what the learner can change and what they should see happen.",
+      "revision": "One revision is one complete working demo; a rebuilt demo creates a new revision of the same Item.",
+      "max_generated_chars": 140000
+    }
+  ]
+}

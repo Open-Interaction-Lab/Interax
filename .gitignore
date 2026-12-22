@@ -1,0 +1,55 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.DS_Store
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyright/
+.venv/
+node_modules/
+.interax-bundle/
+.interax-bundle-*/
+.interax/
+venv/
+dist/
+.tmp-dist/
+build/
+.env
+.env.*
+!.env.example
+coverage.xml
+.coverage
+htmlcov/
+workspaces/
+interax.toml
+interax.toml.bak.*
+interax_backup.toml
+# Local uv overrides such as a mirror index; uv.lock is resolved against public PyPI.
+uv.toml
+task_plan.md
+findings.md
+progress.md
+.planning/
+*.log
+logs/interax_voice/audio/
+.venv-omni
+src/interax_voice/web/dist/
+src/interax_voice/web/node_modules/
+
+# Voice frontend runtime data: memory spaces, conversations and session recordings.
+data/
+
+# Apple Silicon local speech environment and model cache
+.venv-mac/
+
+# Downloaded model weights and caches; keep src/agents/models/ source code tracked.
+/models/
+/model_weights/
+/checkpoints/
+/src/mac_serving/models/
+/src/omni_serving/models/
+hf-cache/
+.cache/huggingface/
+.cache/modelscope/
+.checkpoints/

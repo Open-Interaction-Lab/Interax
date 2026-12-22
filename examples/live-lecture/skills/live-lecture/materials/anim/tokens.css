@@ -1,0 +1,75 @@
+/* CS1501 动画知识库 · 设计令牌 (Design Tokens)
+   风格方向：黑板 —— 深绿板面、粉笔白字，彩色粉笔表示焦点 / 内存 / 代码语义。
+   所有动画统一引用本文件，禁止在单个动画里硬编码调色板/字阶/间距。 */
+
+:root {
+  /* —— 表面与文字 —— */
+  --color-bg: #1d3a30;
+  --color-surface: #254a3d;
+  --color-surface-2: #21433a;
+  --color-surface-sunken: #183128;
+  --color-border: rgba(242, 238, 224, 0.22);
+  --color-border-strong: rgba(242, 238, 224, 0.45);
+  --color-text: #f2eee0;
+  --color-text-soft: #c6d2c8;
+  --color-text-faint: #93a79b;
+
+  /* —— 语义色 —— */
+  --color-accent: #9bd0ff;          /* 主强调：当前焦点 / 激活 */
+  --color-accent-soft: rgba(155, 208, 255, 0.2);
+  --color-ok: #a5e39a;              /* 正确 / 命中 */
+  --color-ok-soft: rgba(165, 227, 154, 0.2);
+  --color-warn: #f6d66b;             /* 注意 / 改变中 */
+  --color-warn-soft: rgba(246, 214, 107, 0.24);
+  --color-err: #ff9f8e;              /* 错误 / 越界 / 悬垂 */
+  --color-err-soft: rgba(255, 159, 142, 0.22);
+  --color-mem: #e3b5ff;             /* 内存地址 / 指针 */
+  --color-mem-soft: rgba(227, 181, 255, 0.2);
+
+  /* —— 代码高亮 —— */
+  --code-bg: #12261f;
+  --code-text: #f2eee0;
+  --code-line-active: rgba(246, 214, 107, 0.16);
+  --code-comment: #8fa397;
+  --code-kw: #e3b5ff;
+  --code-num: #f6d66b;
+  --code-str: #a5e39a;
+
+  /* —— 字体 —— */
+  --font-sans: "Inter", system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", "SF Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
+
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-base: clamp(0.95rem, 0.9rem + 0.25vw, 1.0625rem);
+  --text-lg: clamp(1.1rem, 1rem + 0.5vw, 1.35rem);
+  --text-xl: clamp(1.4rem, 1.15rem + 1vw, 2rem);
+  --text-2xl: clamp(1.8rem, 1.3rem + 2vw, 2.75rem);
+  --text-mono: clamp(0.9rem, 0.82rem + 0.4vw, 1.05rem);
+
+  /* —— 间距 —— */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.5rem;
+  --space-6: 2rem;
+  --space-8: 3rem;
+
+  /* —— 圆角 / 阴影 —— */
+  --radius-sm: 6px;
+  --radius: 10px;
+  --radius-lg: 16px;
+  --shadow-sm: 0 1px 2px oklch(20% 0.02 260 / 0.06), 0 1px 1px oklch(20% 0.02 260 / 0.04);
+  --shadow: 0 4px 16px oklch(20% 0.02 260 / 0.08), 0 1px 3px oklch(20% 0.02 260 / 0.06);
+  --shadow-lg: 0 12px 40px oklch(20% 0.02 260 / 0.12);
+
+  /* —— 动效 —— */
+  --duration-fast: 180ms;
+  --duration-normal: 380ms;
+  --duration-slow: 620ms;
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+

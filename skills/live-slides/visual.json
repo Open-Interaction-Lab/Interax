@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "initialize": "materials/page.html",
+  "templates": {
+    "page": "materials/page.html"
+  },
+  "item_unit": "component",
+  "page_key": "default",
+  "page_title": "Presentation",
+  "page_abstract": "Editable slide content grouped into independent blocks",
+  "initial_items": [],
+  "canvas": {
+    "width": 1280,
+    "height": 720,
+    "padding": 16,
+    "gap": 16,
+    "max_items": 10
+  },
+  "layout": {
+    "title": {"x": 72, "y": 112, "width": 1136, "height": 232},
+    "subtitle": {"x": 72, "y": 360, "width": 1136, "height": 120},
+    "heading": {"x": 72, "y": 40, "width": 1136, "height": 112},
+    "left": {"x": 72, "y": 176, "width": 540, "height": 448},
+    "right": {"x": 668, "y": 176, "width": 540, "height": 448},
+    "diagram": {"x": 72, "y": 176, "width": 700, "height": 448},
+    "body": {"x": 804, "y": 176, "width": 404, "height": 448},
+    "footer": {"x": 72, "y": 648, "width": 1136, "height": 40}
+  },
+  "component_guidance": "The title slide can use title and subtitle. A content slide uses heading plus one or two body/diagram-like blocks. Keep prose concise, use a clear visual hierarchy, and make diagrams legible at their assigned viewport. Use only needed blocks; an omitted block leaves useful whitespace.",
+  "presentation_guidance": "Keep one Page per subject. A request for two slides produces two active Pages. A later request that edits Earth reuses Earth's Page and affected Item. Preserve other Pages and the current visible selection."
+}

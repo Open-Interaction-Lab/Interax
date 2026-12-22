@@ -1,0 +1,2 @@
+skills/promo-video/remotion/vendor/** -whitespace
+src/voice_mem/vendor/voicemem/**/*.py whitespace=cr-at-eol

@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "initialize": "materials/page.html",
+  "templates": {
+    "page": "materials/page.html"
+  },
+  "item_unit": "component",
+  "page_key": "default",
+  "page_title": "Lecture",
+  "page_abstract": "One lecture page: a slide revealed step by step with an optional figure",
+  "initial_items": [],
+  "canvas": {
+    "width": 1280,
+    "height": 720,
+    "padding": 0,
+    "gap": 16,
+    "max_items": 2,
+    "allow_overlap": true
+  },
+  "layout": {
+    "slide": {"x": 0, "y": 0, "width": 1280, "height": 720},
+    "figure-right": {"x": 672, "y": 168, "width": 536, "height": 472},
+    "figure-scene": {"x": 600, "y": 150, "width": 624, "height": 512},
+    "figure-full": {"x": 96, "y": 168, "width": 1088, "height": 440},
+    "figure-wide": {"x": 448, "y": 150, "width": 760, "height": 500}
+  },
+  "component_guidance": "The host renders every slide from the page record and places the figure in its slot above the slide. A figure fills its viewport with the board colour #254a3d, uses chalk white #f2eee0 with chalk yellow #f6d66b for emphasis, and labels parts in the lecture language at 22 px or larger.",
+  "presentation_guidance": "One Page teaches one idea. A lecture is a sequence of Pages in teaching order; a follow-up adds Pages and leaves taught Pages unchanged."
+}

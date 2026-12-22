@@ -1,0 +1,11 @@
+[agent]
+type = "streaming"
+name = "Mini Game"
+max_turns = 20
+max_planning_retries = 3
+max_plan_items = 16
+max_concurrency = 6
+model_settings = { reasoning = { effort = "none" } }
+renderboard_mode = "multi"
+skill_root = ".."
+skill_name = "mini-game"

@@ -1,0 +1,21 @@
+{
+  "name": "interax-voice-web",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/courses.test.ts test/lecture-board.test.ts test/lecture-intent.test.ts test/material.test.ts test/rejoin.test.ts"
+  },
+  "dependencies": {
+    "@pipecat-ai/client-js": "1.15.0",
+    "@pipecat-ai/websocket-transport": "1.8.1"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2"
+  }
+}

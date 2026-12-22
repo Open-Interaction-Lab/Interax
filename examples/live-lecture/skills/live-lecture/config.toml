@@ -1,0 +1,10 @@
+[agent]
+type = "streaming"
+name = "Live Lecture"
+max_turns = 20
+max_plan_items = 64
+max_concurrency = 6
+model_settings = { reasoning = { effort = "none" } }
+renderboard_mode = "multi"
+skill_root = ".."
+skill_name = "live-lecture"

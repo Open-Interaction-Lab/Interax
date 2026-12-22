@@ -1,0 +1,20 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "interax-live-lecture"
+version = "0.3.0"
+description = "Live Lecture application built on the Interax voice and agent framework."
+requires-python = ">=3.11"
+dependencies = ["interax-openai[voice,a2a,lecture]==0.3.0"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/interax_live_lecture"]
+
+[tool.hatch.build]
+artifacts = ["src/interax_live_lecture/web/dist/**"]
+exclude = ["**/node_modules", "**/__pycache__", "**/.DS_Store"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"skills" = "interax_live_lecture/skills_builtin"

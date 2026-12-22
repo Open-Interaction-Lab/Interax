@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "default_unit": "one independently editable slide content block",
+  "plan_abstract": "State the visible content delivered on this slide in one sentence.",
+  "kinds": [
+    {
+      "kind": "heading",
+      "unit": "one slide or section heading",
+      "identity": "Use a stable kebab-case identity such as title or earth-heading.",
+      "abstract": "State the heading text and the slide subject it introduces.",
+      "revision": "One revision is one complete heading treatment; changing its wording creates a new revision of the same Item."
+    },
+    {
+      "kind": "body",
+      "unit": "one concise text block or bullet group",
+      "identity": "Use a stable kebab-case identity tied to its slide role, such as earth-facts or conclusion.",
+      "abstract": "State the key claim or information the reader can now see.",
+      "revision": "One revision is one complete editable text block; edits preserve the Item identity."
+    },
+    {
+      "kind": "diagram",
+      "unit": "one self-contained explanatory diagram or illustration",
+      "identity": "Use a stable kebab-case identity naming the concept, such as solar-system or earth-orbit.",
+      "abstract": "State what the diagram depicts and the relationship it makes visible.",
+      "revision": "One revision is one complete rendered diagram; an improved depiction creates a new revision of the same Item."
+    },
+    {
+      "kind": "formula",
+      "unit": "one typeset formula with its meaning",
+      "identity": "Use a stable kebab-case identity naming the quantity, such as orbital-period.",
+      "abstract": "State the formula and the relationship it expresses.",
+      "revision": "One revision is one complete readable formula block; corrections create a new revision."
+    },
+    {
+      "kind": "exercise",
+      "unit": "one question or short practice activity",
+      "identity": "Use a stable kebab-case identity such as check-understanding.",
+      "abstract": "State the task the learner can perform and how feedback is shown.",
+      "revision": "One revision is one complete exercise; changing the prompt or interaction creates a new revision."
+    },
+    {
+      "kind": "media",
+      "unit": "one image, video, or generated media presentation",
+      "identity": "Use a stable kebab-case identity naming the media subject, such as earth-rotation.",
+      "abstract": "State the subject and the visible media result, including its controls when present.",
+      "revision": "One revision selects one complete media presentation; replacing the media creates a new revision of that Item."
+    },
+    {
+      "kind": "interactive",
+      "unit": "one self-contained interactive demonstration",
+      "identity": "Use a stable kebab-case identity naming the interaction, such as orbit-controls.",
+      "abstract": "State what the learner can manipulate and what changes in response.",
+      "revision": "One revision is one complete working interaction; changing its controls or behavior creates a new revision."
+    }
+  ]
+}

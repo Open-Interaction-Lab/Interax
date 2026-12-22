@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Interax · 工作现场</title>
+  <script>
+    const root = new URL(location.href);
+    if (!root.pathname.endsWith("/") && !root.pathname.endsWith("/index.html")) root.pathname += "/";
+    root.search = "";
+    root.hash = "";
+    const base = document.createElement("base");
+    base.href = new URL(".", root).href;
+    document.head.append(base);
+    const stylesheet = document.createElement("link");
+    stylesheet.rel = "stylesheet";
+    stylesheet.href = "./style.css";
+    const app = document.createElement("script");
+    app.type = "module";
+    app.src = "./app.js";
+    document.head.append(stylesheet, app);
+  </script>
+</head>
+<body>
+  <header class="app-header"><div class="brand"><span class="brand-mark" aria-hidden="true">↗</span><strong>interax</strong><span class="workspace-label">工作现场</span></div><output id="connection" role="status">连接后端中</output></header>
+  <main data-panel="work">
+    <aside class="controls">
+      <section class="session-history"><label for="session-history">历史 Session</label><div class="inline"><select id="session-history" aria-label="历史 Session"></select><button id="open-history" disabled>打开</button><button id="refresh-history" aria-label="刷新历史 Session">↻</button></div></section>
+      <section class="session-controls"><h1>工作流</h1><label for="agent-type">根 Agent</label><select id="agent-type"><option value="streaming">StreamingAgent · 逐项实时执行</option><option value="coding">CodingAgent · 完整规划与验证</option></select><label class="sr-only" for="skill">选择 Skill</label><div class="inline"><select id="skill"></select><button id="create">创建 Session</button></div><p id="identity" class="mono">选择工作流，创建独立工作区。</p></section>
+      <section class="delegation-controls"><form id="delegation"><label for="goal">接下来做什么？</label><textarea id="goal" rows="3" placeholder="做两页太阳系幻灯片，先完成封面。" required></textarea><div id="material" class="material" hidden><input id="material-file" type="file" accept=".txt,.md" hidden><button id="material-pick" type="button">＋ 用自己的讲义来讲</button><span id="material-note" class="hint" aria-live="polite"></span><button id="material-drop" type="button" aria-label="不用这份材料" hidden>✕</button></div><div class="submit-row"><span class="hint">工作中可继续委托</span><button id="send" disabled>提交委托 ↗</button></div></form></section>
+      <section class="plan-panel"><div class="section-heading"><h2>执行计划</h2><span id="plan-count" class="count">0</span></div><p id="state" class="mono">idle</p><pre id="progress" aria-live="polite">等待委托</pre><ol id="plans" aria-label="执行计划"></ol><p id="metrics" class="mono">等待第一条委托</p></section>
+      <section class="quick-panel"><h2>即时请求</h2><form id="quick"><label class="sr-only" for="quick-goal">单轮问答 · 共享工具 / MCP</label><div class="inline"><input id="quick-goal" placeholder="单轮问答 / 工具调用" required><button id="quick-send">发送</button></div></form><pre id="quick-output" aria-live="polite"></pre></section>
+    </aside>
+    <section class="workbench">
+      <div class="board-heading"><div class="page-heading"><p class="eyebrow"><span class="live-dot" aria-hidden="true"></span>RENDERBOARD · 实时结果</p><h2 id="page-title">从一个目标开始</h2><p id="page-abstract">Agent 逐项规划，结果在这里持续呈现。</p></div><span id="revision" class="revision mono">rev —</span></div>
+      <nav aria-label="页面浏览"><button id="previous" disabled>← 前一页</button><select id="pages" aria-label="选择页面"></select><button id="next" disabled>后一页 →</button><button id="latest">查看最新页面</button></nav>
+      <div class="canvas"><iframe id="canvas" title="Renderboard 页面" sandbox="allow-scripts allow-downloads" allow="autoplay; fullscreen"></iframe><div id="empty"><span class="empty-mark" aria-hidden="true">↗</span><strong>画板已就绪</strong><small>提交目标，看到每一步变成结果。</small><div id="ask"></div></div></div>
+      <div id="lecture" class="lecture" hidden><button id="lecture-play">▶ 讲课</button><button id="lecture-back" aria-label="上一步">⏮</button><button id="lecture-forward" aria-label="下一步">⏭</button><label><input id="lecture-voice" type="checkbox" checked> 朗读</label><select id="lecture-voice-name" aria-label="朗读的声音" hidden></select><select id="lecture-rate" aria-label="语速" hidden><option value="0.85">慢一点</option><option value="1" selected>正常语速</option><option value="1.15">快一点</option><option value="1.3">更快</option></select><p id="lecture-caption" aria-live="polite"></p><span id="lecture-progress" class="mono"></span></div>
+      <div class="board-caption"><span>可交互的实时页面</span><span>Page / Item / Revision</span></div>
+    </section>
+    <nav class="panel-tabs" aria-label="工作面板"><button data-panel="work" aria-pressed="true">委托与计划</button><button data-panel="items" aria-pressed="false">Item 与版本</button></nav>
+    <aside class="history"><div class="section-heading"><h2>Item 与版本</h2><span id="item-count" class="count">0</span></div><p class="hint">选择版本预览，恢复后生成新 revision。</p><div id="items"></div><details><summary>只读 STATUS.md</summary><pre id="raw-status"></pre></details></aside>
+  </main>
+  <footer><span class="live-dot" aria-hidden="true"></span><p id="notice" role="status">准备开始协作</p><span class="footer-label">Agent 维护状态 · 前端实时呈现</span></footer>
+</body>
+</html>

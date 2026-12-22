@@ -1,0 +1,64 @@
+/* Scenes the lecture draws beside a page's points: variables, arrays, records and list nodes as
+   boxes, pointers as arrows. Colours and cell looks come from the animation kit's tokens. */
+body { background: transparent; font-family: var(--font-sans); color: var(--color-text); }
+/* The scene covers its slot on the page, placeholder words included, with the slot's own look. */
+.scene {
+  position: relative; box-sizing: border-box; min-height: 100%; padding: 12px 14px 16px;
+  display: flex; flex-direction: column; justify-content: center; gap: 16px;
+  background: var(--color-surface-2); border-radius: 24px;
+}
+.scene-links { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+.scene-links path {
+  fill: none; stroke: var(--color-mem); stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round;
+}
+.scene-groups { display: flex; flex-wrap: wrap; gap: 14px 16px; justify-content: center; align-items: flex-start; }
+.scene-group {
+  border: 1.5px dashed var(--color-border-strong); border-radius: 12px; padding: 8px 14px 6px;
+  background: var(--color-surface);
+}
+.scene-group.is-plain { border-color: transparent; background: transparent; padding-top: 0; }
+.scene-group h4 { margin: 0; font-size: 15px; font-weight: 700; color: var(--color-text-soft); }
+/* Room above a row for the names over its cells and below it for arrows that pass under. */
+.scene-row { display: flex; flex-wrap: wrap; gap: 44px 30px; justify-content: center; padding: 26px 4px 34px; }
+.scene-box { display: flex; flex-direction: column; align-items: flex-start; gap: 24px; transition: opacity .3s; }
+.scene-box.is-hidden { opacity: 0; }
+.scene-name { font-size: 13px; font-weight: 700; color: var(--color-text-soft); line-height: 1; white-space: nowrap; }
+.scene-cells .mem-cell { min-width: 62px; min-height: 52px; padding: 0 10px; font-size: 19px; }
+.scene-cells .mem-cell .cell-name { font-size: 12px; white-space: nowrap; }
+.scene-cells .mem-cell .cell-addr { font-size: 11px; }
+.scene-note { margin-left: 8px; font-size: 11px; font-weight: 400; color: var(--color-mem); font-family: var(--font-mono); }
+.mx { display: inline-block; overflow: visible; fill: currentColor; }
+.mx-keep { white-space: nowrap; }
+.mx text { font-family: inherit; }
+.mx-raw { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; font-size: .72em; }
+.scene .code-panel { margin: 0; font-size: 15px; line-height: 1.45; padding: 8px 14px 8px 12px; }
+/* No arrow is ever drawn: rows need no room for one to pass over or under. */
+.scene.is-flat { gap: 12px; }
+.scene.is-flat .scene-groups { gap: 10px 12px; }
+.scene.is-flat .scene-row { gap: 26px 22px; padding: 20px 2px 8px; }
+.scene.is-flat .scene-box { gap: 8px; }
+.scene.is-flat .scene-box:has(.scene-name) { margin-top: -14px; }
+/* A graph: chalk circles and lines; a mark colours a vertex or an edge as it colours a cell. */
+.scene-graph { display: block; margin: 0 auto; max-width: 100%; height: auto; overflow: visible; }
+.graph-edge { --line: var(--color-border-strong); }
+.graph-edge path { fill: none; stroke: var(--line); stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; transition: stroke .3s; }
+.graph-weight { fill: var(--color-text-soft); font-size: 17px; font-weight: 700; font-family: var(--font-mono); text-anchor: middle; dominant-baseline: central; }
+.graph-node { --fill: var(--color-surface); --ring: var(--color-border-strong); transition: opacity .3s; }
+.graph-node circle { fill: var(--fill); stroke: var(--ring); stroke-width: 2.5; transition: fill .3s, stroke .3s; }
+.graph-name { fill: var(--color-text); font-size: 19px; font-weight: 700; text-anchor: middle; dominant-baseline: central; }
+.graph-value { fill: var(--color-warn); font-size: 16px; font-weight: 700; font-family: var(--font-mono); text-anchor: middle; }
+.graph-node.is-hidden { opacity: 0; }
+.graph-node.is-active { --fill: var(--color-accent-soft); --ring: var(--color-accent); }
+.graph-node.is-changed { --fill: var(--color-warn-soft); --ring: var(--color-warn); }
+.graph-node.is-ok { --fill: var(--color-ok-soft); --ring: var(--color-ok); }
+.graph-node.is-err { --fill: var(--color-err-soft); --ring: var(--color-err); }
+.graph-node.is-pointer { --fill: var(--color-mem-soft); --ring: var(--color-mem); }
+.graph-node.is-empty { opacity: .45; }
+.graph-edge.is-active { --line: var(--color-accent); }
+.graph-edge.is-changed { --line: var(--color-warn); }
+.graph-edge.is-ok { --line: var(--color-ok); }
+.graph-edge.is-err { --line: var(--color-err); }
+.graph-edge.is-pointer { --line: var(--color-mem); }
+.graph-edge.is-empty { opacity: .35; }
+.graph-edge.is-active path, .graph-edge.is-changed path, .graph-edge.is-ok path, .graph-edge.is-err path { stroke-width: 4; }
+.graph-edge.is-active .graph-weight, .graph-edge.is-changed .graph-weight, .graph-edge.is-ok .graph-weight { fill: var(--line); }

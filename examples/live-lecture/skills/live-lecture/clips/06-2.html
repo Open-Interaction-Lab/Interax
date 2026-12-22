@@ -1,0 +1,704 @@
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>值传递 vs 引用传递 · CS1501</title>
+<style>/* CS1501 动画知识库 · 设计令牌 (Design Tokens)
+   风格方向：Swiss/编辑式技术风 —— 克制网格、强字阶对比、单一语义强调色 + 内存/代码语义色。
+   所有动画统一引用本文件，禁止在单个动画里硬编码调色板/字阶/间距。 */
+
+:root {
+  /* —— 表面与文字 —— */
+  --color-bg: oklch(98.5% 0.004 250);
+  --color-surface: oklch(100% 0 0);
+  --color-surface-2: oklch(96.5% 0.006 250);
+  --color-surface-sunken: oklch(94% 0.008 250);
+  --color-border: oklch(90% 0.01 250);
+  --color-border-strong: oklch(80% 0.02 250);
+  --color-text: oklch(22% 0.02 260);
+  --color-text-soft: oklch(45% 0.02 260);
+  --color-text-faint: oklch(62% 0.015 260);
+
+  /* —— 语义色 —— */
+  --color-accent: oklch(58% 0.19 260);          /* 主强调：当前焦点 / 激活 */
+  --color-accent-soft: oklch(93% 0.05 260);
+  --color-ok: oklch(62% 0.16 150);              /* 正确 / 命中 */
+  --color-ok-soft: oklch(93% 0.06 150);
+  --color-warn: oklch(72% 0.16 70);             /* 注意 / 改变中 */
+  --color-warn-soft: oklch(94% 0.07 70);
+  --color-err: oklch(60% 0.21 25);              /* 错误 / 越界 / 悬垂 */
+  --color-err-soft: oklch(94% 0.07 25);
+  --color-mem: oklch(55% 0.12 300);             /* 内存地址 / 指针 */
+  --color-mem-soft: oklch(94% 0.05 300);
+
+  /* —— 代码高亮 —— */
+  --code-bg: oklch(24% 0.02 260);
+  --code-text: oklch(92% 0.01 260);
+  --code-line-active: oklch(34% 0.06 260);
+  --code-comment: oklch(60% 0.03 150);
+  --code-kw: oklch(78% 0.12 300);
+  --code-num: oklch(80% 0.1 70);
+  --code-str: oklch(80% 0.1 140);
+
+  /* —— 字体 —— */
+  --font-sans: "Inter", system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", "SF Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
+
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-base: clamp(0.95rem, 0.9rem + 0.25vw, 1.0625rem);
+  --text-lg: clamp(1.1rem, 1rem + 0.5vw, 1.35rem);
+  --text-xl: clamp(1.4rem, 1.15rem + 1vw, 2rem);
+  --text-2xl: clamp(1.8rem, 1.3rem + 2vw, 2.75rem);
+  --text-mono: clamp(0.9rem, 0.82rem + 0.4vw, 1.05rem);
+
+  /* —— 间距 —— */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.5rem;
+  --space-6: 2rem;
+  --space-8: 3rem;
+
+  /* —— 圆角 / 阴影 —— */
+  --radius-sm: 6px;
+  --radius: 10px;
+  --radius-lg: 16px;
+  --shadow-sm: 0 1px 2px oklch(20% 0.02 260 / 0.06), 0 1px 1px oklch(20% 0.02 260 / 0.04);
+  --shadow: 0 4px 16px oklch(20% 0.02 260 / 0.08), 0 1px 3px oklch(20% 0.02 260 / 0.06);
+  --shadow-lg: 0 12px 40px oklch(20% 0.02 260 / 0.12);
+
+  /* —— 动效 —— */
+  --duration-fast: 180ms;
+  --duration-normal: 380ms;
+  --duration-slow: 620ms;
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+</style>
+<style>/* CS1501 动画知识库 · 共享组件样式
+   提供统一的页面骨架、舞台、内存格子、代码面板、控制条、徽章等可复用原语。
+   动画专属的元素样式写在各 .html 内联 <style> 里，但通用原语一律用这里的类。 */
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html { -webkit-text-size-adjust: 100%; }
+
+body.anim-page {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  line-height: 1.6;
+  color: var(--color-text);
+  background:
+    radial-gradient(120% 80% at 50% -10%, var(--color-surface-2), transparent 60%),
+    var(--color-bg);
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: clamp(var(--space-4), 4vw, var(--space-8)) var(--space-4);
+}
+
+/* —— 顶部信息条 —— */
+.anim-head {
+  width: min(100%, 920px);
+  margin-bottom: var(--space-5);
+}
+.anim-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-accent);
+  background: var(--color-accent-soft);
+  padding: var(--space-1) var(--space-3);
+  border-radius: 999px;
+}
+.anim-title {
+  font-size: var(--text-2xl);
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+  margin: var(--space-3) 0 var(--space-2);
+}
+.anim-subtitle {
+  font-size: var(--text-lg);
+  color: var(--color-text-soft);
+  margin: 0;
+  max-width: 60ch;
+}
+
+/* —— 主卡片 —— */
+.anim-card {
+  width: min(100%, 920px);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+
+/* 舞台：动画主体所在区域 */
+.stage {
+  position: relative;
+  padding: clamp(var(--space-4), 4vw, var(--space-6));
+  min-height: 280px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  background:
+    linear-gradient(var(--color-surface), var(--color-surface)) padding-box,
+    repeating-linear-gradient(0deg, var(--color-surface-sunken) 0 1px, transparent 1px 28px);
+}
+.stage-row { display: flex; flex-wrap: wrap; gap: var(--space-4); align-items: flex-start; }
+.stage-col { display: flex; flex-direction: column; gap: var(--space-3); }
+.stage-center { align-items: center; justify-content: center; }
+
+/* —— 内存格子（变量 / 数组 / 堆栈通用） —— */
+.mem-grid { display: flex; flex-wrap: wrap; gap: 0; }
+.mem-cell {
+  --cell-bg: var(--color-surface-2);
+  --cell-border: var(--color-border-strong);
+  position: relative;
+  min-width: 56px;
+  min-height: 56px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+  font-weight: 600;
+  background: var(--cell-bg);
+  border: 1.5px solid var(--cell-border);
+  margin: -0.75px;
+  transition: background var(--duration-normal) var(--ease-out-expo),
+              border-color var(--duration-normal) var(--ease-out-expo),
+              transform var(--duration-normal) var(--ease-spring),
+              color var(--duration-normal) var(--ease-out-expo);
+  will-change: transform;
+}
+.mem-cell .cell-name {
+  position: absolute; top: -1.4em; left: 0;
+  font-size: var(--text-xs); font-weight: 700; color: var(--color-text-soft);
+  font-family: var(--font-sans); letter-spacing: 0;
+}
+.mem-cell .cell-addr {
+  position: absolute; bottom: -1.4em; left: 0; right: 0;
+  font-size: 0.62rem; color: var(--color-mem);
+  font-family: var(--font-mono); text-align: center; white-space: nowrap;
+}
+.mem-cell.is-active { --cell-bg: var(--color-accent-soft); --cell-border: var(--color-accent); transform: translateY(-3px); z-index: 2; }
+.mem-cell.is-changed { --cell-bg: var(--color-warn-soft); --cell-border: var(--color-warn); }
+.mem-cell.is-ok { --cell-bg: var(--color-ok-soft); --cell-border: var(--color-ok); }
+.mem-cell.is-err { --cell-bg: var(--color-err-soft); --cell-border: var(--color-err); }
+.mem-cell.is-empty { color: var(--color-text-faint); font-weight: 400; }
+.mem-cell.is-pointer { --cell-bg: var(--color-mem-soft); --cell-border: var(--color-mem); color: var(--color-mem); }
+
+/* 索引标尺（数组下标） */
+.idx-label { font-size: var(--text-xs); color: var(--color-text-faint); text-align: center; font-family: var(--font-mono); margin-top: var(--space-1); }
+
+/* —— 指针箭头 —— */
+.arrow {
+  position: absolute;
+  stroke: var(--color-mem);
+  stroke-width: 2;
+  fill: none;
+  pointer-events: none;
+  transition: opacity var(--duration-normal) var(--ease-out-expo);
+}
+.arrow-head { fill: var(--color-mem); stroke: none; }
+
+/* —— 代码面板 —— */
+.code-panel {
+  background: var(--code-bg);
+  color: var(--code-text);
+  border-radius: var(--radius);
+  padding: var(--space-4);
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+  line-height: 1.7;
+  overflow-x: auto;
+  counter-reset: ln;
+  tab-size: 2;
+}
+.code-line {
+  display: block;
+  position: relative;
+  padding: 0 var(--space-3) 0 2.6em;
+  border-radius: var(--radius-sm);
+  white-space: pre;
+  transition: background var(--duration-fast) var(--ease-out-expo);
+}
+.code-line::before {
+  counter-increment: ln;
+  content: counter(ln);
+  position: absolute; left: 0; width: 2em; text-align: right;
+  color: oklch(60% 0.02 260); opacity: 0.6;
+}
+.code-line.is-active { background: var(--code-line-active); }
+.code-line.is-active::after {
+  content: "›"; position: absolute; left: 1.8em; color: var(--color-accent); font-weight: 700;
+}
+.tok-kw { color: var(--code-kw); }
+.tok-num { color: var(--code-num); }
+.tok-str { color: var(--code-str); }
+.tok-com { color: var(--code-comment); font-style: italic; }
+
+/* —— 徽章 / 标签 —— */
+.badge {
+  display: inline-flex; align-items: center; gap: 0.35em;
+  font-size: var(--text-xs); font-weight: 700;
+  padding: 0.2em 0.6em; border-radius: 999px;
+  font-family: var(--font-mono);
+}
+.badge-ok { color: var(--color-ok); background: var(--color-ok-soft); }
+.badge-warn { color: var(--color-warn); background: var(--color-warn-soft); }
+.badge-err { color: var(--color-err); background: var(--color-err-soft); }
+.badge-mem { color: var(--color-mem); background: var(--color-mem-soft); }
+.badge-accent { color: var(--color-accent); background: var(--color-accent-soft); }
+
+/* —— 控制条（由 anim.js 注入） —— */
+.anim-controls {
+  display: flex; align-items: center; gap: var(--space-3);
+  padding: var(--space-3) clamp(var(--space-4), 4vw, var(--space-6));
+  border-top: 1px solid var(--color-border);
+  background: var(--color-surface-2);
+  flex-wrap: wrap;
+}
+.anim-btn {
+  appearance: none; border: 1px solid var(--color-border-strong);
+  background: var(--color-surface); color: var(--color-text);
+  font-family: var(--font-sans); font-size: var(--text-sm); font-weight: 600;
+  padding: var(--space-2) var(--space-4); border-radius: var(--radius-sm);
+  cursor: pointer; display: inline-flex; align-items: center; gap: 0.4em;
+  transition: background var(--duration-fast), border-color var(--duration-fast), transform var(--duration-fast);
+}
+.anim-btn:hover { background: var(--color-surface-2); border-color: var(--color-accent); }
+.anim-btn:active { transform: scale(0.97); }
+.anim-btn:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.anim-btn[disabled] { opacity: 0.4; cursor: not-allowed; }
+.anim-btn-primary { background: var(--color-accent); color: oklch(100% 0 0); border-color: transparent; }
+.anim-btn-primary:hover { background: oklch(52% 0.19 260); }
+
+.anim-progress { flex: 1; min-width: 80px; height: 6px; border-radius: 999px; background: var(--color-surface-sunken); overflow: hidden; }
+.anim-progress-bar { height: 100%; width: 0; background: var(--color-accent); border-radius: 999px; transition: width var(--duration-normal) var(--ease-out-expo); }
+.anim-step-count { font-family: var(--font-mono); font-size: var(--text-sm); color: var(--color-text-soft); white-space: nowrap; }
+
+/* —— 解说字幕 —— */
+.anim-caption {
+  padding: var(--space-4) clamp(var(--space-4), 4vw, var(--space-6));
+  border-top: 1px solid var(--color-border);
+  font-size: var(--text-base);
+  color: var(--color-text);
+  min-height: 3.2em;
+  display: flex; align-items: center;
+}
+.anim-caption b, .anim-caption strong { color: var(--color-accent); }
+.anim-caption code { font-family: var(--font-mono); background: var(--color-surface-sunken); padding: 0.1em 0.4em; border-radius: 4px; font-size: 0.9em; }
+
+/* —— 底部要点 —— */
+.anim-takeaway {
+  width: min(100%, 920px);
+  margin-top: var(--space-5);
+  padding: var(--space-4) var(--space-5);
+  background: var(--color-accent-soft);
+  border: 1px solid var(--color-accent);
+  border-radius: var(--radius);
+  font-size: var(--text-base);
+}
+.anim-takeaway h3 { margin: 0 0 var(--space-2); font-size: var(--text-sm); text-transform: uppercase; letter-spacing: 0.06em; color: var(--color-accent); }
+.anim-takeaway ul { margin: 0; padding-left: 1.2em; }
+.anim-takeaway li { margin: var(--space-1) 0; }
+
+.anim-backlink { width: min(100%, 920px); margin-bottom: var(--space-4); }
+.anim-backlink a { color: var(--color-text-soft); text-decoration: none; font-size: var(--text-sm); }
+.anim-backlink a:hover { color: var(--color-accent); }
+
+/* —— 减少动效 —— */
+@media (prefers-reduced-motion: reduce) {
+  * { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; }
+}
+
+@media (max-width: 560px) {
+  .mem-cell { min-width: 46px; min-height: 46px; font-size: var(--text-sm); }
+  .anim-controls { gap: var(--space-2); }
+}
+</style>
+<style>
+  /* 本动画专属：两栏对比 + 别名连线 */
+  .vp-cols { gap: var(--space-6); align-items: stretch; }
+  .vp-col {
+    flex: 1 1 300px; min-width: 280px;
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
+    padding: var(--space-4);
+    background: var(--color-surface);
+    display: flex; flex-direction: column; gap: var(--space-3);
+  }
+  .vp-col-title { font-weight: 700; font-size: var(--text-sm); }
+  .vp-sub {
+    font-family: var(--font-mono); font-size: var(--text-xs);
+    color: var(--color-text-faint);
+  }
+  .vp-frame {
+    border: 1px dashed var(--color-border);
+    border-radius: var(--radius-sm);
+    padding: var(--space-2) var(--space-3);
+    display: flex; flex-direction: column; gap: var(--space-1);
+  }
+  .vp-frame-label { font-size: var(--text-xs); color: var(--color-text-faint); font-family: var(--font-mono); }
+  .vp-cells { gap: var(--space-3); }
+  /* 别名标记：引用 = 同一块内存的另一个名字 */
+  .vp-alias {
+    font-size: var(--text-xs); color: var(--color-mem);
+    font-family: var(--font-mono); text-align: center;
+    opacity: 0; transition: opacity var(--dur-normal) var(--ease);
+  }
+  .vp-alias.show { opacity: 1; }
+  .mem-cell .val { transition: transform var(--dur-normal) var(--ease); }
+  /* 栈帧销毁：整框淡出 + 红色虚线，呼应形参随帧回收 */
+  .vp-frame { transition: opacity var(--dur-normal) var(--ease), border-color var(--dur-normal) var(--ease); }
+  .vp-frame.is-destroyed { opacity: 0.4; border-color: var(--color-err); }
+</style>
+<style>
+.anim-backlink, .anim-head, .anim-takeaway { display: none !important; }
+body.anim-page { min-height: 0; padding: 0; background: transparent; }
+.anim-card { width: min(100%, 920px); margin: 0 auto; box-shadow: none; flex: none; }
+.is-narrated .anim-controls { display: none; }
+</style></head>
+<body class="anim-page">
+
+  <nav class="anim-backlink"><a href="../index.html">← 返回动画总览</a></nav>
+
+  <header class="anim-head">
+    <span class="anim-eyebrow">第6章 · 函数</span>
+    <h1 class="anim-title">值传递 vs 引用传递</h1>
+    <p class="anim-subtitle">同一个 <code>swap</code>，值传递交换的是<b>副本</b>，外部不变；引用传递操作的是<b>本体</b>，外部真的被交换。</p>
+  </header>
+
+  <main class="anim-card">
+    <div class="stage" id="stage">
+      <div class="stage-row vp-cols">
+
+        <!-- 左：值传递 -->
+        <section class="vp-col" id="col-val" aria-label="值传递">
+          <div class="vp-col-title">值传递 <span class="vp-sub">swapByVal(int x, int y)</span></div>
+          <div class="vp-frame">
+            <span class="vp-frame-label">main 的变量</span>
+            <div class="stage-row vp-cells">
+              <div class="mem-cell" id="va"><span class="cell-name">int a</span><span class="val">5</span></div>
+              <div class="mem-cell" id="vb"><span class="cell-name">int b</span><span class="val">8</span></div>
+            </div>
+          </div>
+          <div class="vp-frame" id="vframe">
+            <span class="vp-frame-label">swap 栈帧（形参 = 拷贝）</span>
+            <div class="stage-row vp-cells">
+              <div class="mem-cell" id="vx"><span class="cell-name">int x</span><span class="val">·</span></div>
+              <div class="mem-cell" id="vy"><span class="cell-name">int y</span><span class="val">·</span></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 右：引用传递 -->
+        <section class="vp-col" id="col-ref" aria-label="引用传递">
+          <div class="vp-col-title">引用传递 <span class="vp-sub">swapByRef(int&amp; x, int&amp; y)</span></div>
+          <div class="vp-frame">
+            <span class="vp-frame-label">main 的变量</span>
+            <div class="stage-row vp-cells">
+              <div class="mem-cell" id="ra"><span class="cell-name">int a</span><span class="val">5</span></div>
+              <div class="mem-cell" id="rb"><span class="cell-name">int b</span><span class="val">8</span></div>
+            </div>
+            <div class="stage-row vp-cells">
+              <span class="vp-alias" id="alias-x">↑ x 即 a</span>
+              <span class="vp-alias" id="alias-y">↑ y 即 b</span>
+            </div>
+          </div>
+          <div class="vp-frame" id="rframe">
+            <span class="vp-frame-label">swap 栈帧（形参 = 别名，不另占内存）</span>
+            <div class="stage-row vp-cells">
+              <div class="mem-cell is-pointer" id="rx"><span class="cell-name">int&amp; x</span><span class="val">→a</span></div>
+              <div class="mem-cell is-pointer" id="ry"><span class="cell-name">int&amp; y</span><span class="val">→b</span></div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <pre class="code-panel" aria-label="示例代码"><code><span class="code-line" id="L0"><span class="tok-com">// 版本一(值)：</span> <span class="tok-kw">void</span> swapByVal(<span class="tok-kw">int</span> x, <span class="tok-kw">int</span> y){ <span class="tok-kw">int</span> t=x; x=y; y=t; }</span><span class="code-line" id="L1"><span class="tok-com">// 版本二(引用)：</span> <span class="tok-kw">void</span> swapByRef(<span class="tok-kw">int</span>&amp; x, <span class="tok-kw">int</span>&amp; y){ <span class="tok-kw">int</span> t=x; x=y; y=t; }</span><span class="code-line" id="L2"><span class="tok-kw">int</span> a=<span class="tok-num">5</span>, b=<span class="tok-num">8</span>;  swapByVal(a,b);  <span class="tok-kw">或</span>  swapByRef(a,b);  <span class="tok-com">// 分别调用</span></span></code></pre>
+    </div>
+  </main>
+
+  <aside class="anim-takeaway">
+    <h3>要点</h3>
+    <ul>
+      <li><b>值传递</b>：形参 <code>x/y</code> 是实参的<b>拷贝</b>，各占独立内存；函数内交换的是副本，<code>main</code> 的 <code>a/b</code> 原封不动。</li>
+      <li><b>引用传递</b>（<code>int&amp;</code>）：形参是实参的<b>别名</b>，不另开内存；操作 <code>x/y</code> 就是操作 <code>a/b</code> 本体，交换真实生效。</li>
+      <li>易错点：要在函数里改变主调函数的变量，必须用<b>引用</b>或<b>指针</b>，否则像值传递版 <code>swap</code> 一样“白交换”。</li>
+    </ul>
+  </aside>
+
+  <script>/* CS1501 动画知识库 · 共享播放器 (Stepper)
+ *
+ * 统一的「单步 / 自动播放」控制器。每个动画只需定义一组 step：
+ *   { caption: "这一步在讲什么(可含 <b> <code>)", apply(stage, ctx){ ...改变 DOM 类/属性... } }
+ * Stepper 负责：注入控制条、进度、字幕、键盘(←/→/空格)、prefers-reduced-motion、自动播放。
+ *
+ * 用法：
+ *   import 不需要——直接 <script src="../shared/anim.js"><\/script>，然后：
+ *   CS.mount({
+ *     stage: '#stage',
+ *     steps: [ {caption:'…', apply(st){…}}, … ],
+ *     autoplayDelay: 1600,          // 可选，自动播放每步间隔(ms)
+ *     loop: false                   // 可选，自动播放到末尾是否回到开头
+ *   });
+ *
+ * 约定：apply(stage, ctx) 必须是「幂等」的——给定 step 索引，能从任何状态正确渲染该步的最终画面，
+ * 这样前进/后退/跳转都正确。不要在 apply 里做相对增量（除非自己处理回退）。
+ */
+(function () {
+  const prefersReduced = window.matchMedia &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  class Stepper {
+    constructor(opts) {
+      this.stage = typeof opts.stage === 'string' ? document.querySelector(opts.stage) : opts.stage;
+      this.steps = opts.steps || [];
+      this.autoplayDelay = opts.autoplayDelay || 1700;
+      this.loop = !!opts.loop;
+      this.ctx = opts.ctx || {};
+      this.i = -1;
+      this.playing = false;
+      this._timer = null;
+      this._build();
+      // 支持 ?step=N 深链到指定步（从1开始，便于截图/分享），?autoplay=1 自动播放
+      let start = 0;
+      try {
+        const p = new URLSearchParams(location.search);
+        const s = parseInt(p.get('step'), 10);
+        if (!isNaN(s)) start = Math.max(0, Math.min(this.steps.length - 1, s - 1));
+        this.go(start);
+        if (p.get('autoplay') === '1') this.play();
+        else return;
+      } catch (e) { /* ignore */ }
+      this.go(start);
+    }
+
+    _build() {
+      // 字幕区
+      this.captionEl = document.createElement('div');
+      this.captionEl.className = 'anim-caption';
+      this.captionEl.setAttribute('aria-live', 'polite');
+
+      // 控制条
+      const bar = document.createElement('div');
+      bar.className = 'anim-controls';
+      bar.innerHTML = `
+        <button class="anim-btn" data-act="restart" title="重新开始 (R)" aria-label="重新开始">↺</button>
+        <button class="anim-btn" data-act="prev" title="上一步 (←)" aria-label="上一步">‹ 上一步</button>
+        <button class="anim-btn anim-btn-primary" data-act="play" title="播放/暂停 (空格)" aria-label="播放">▶ 播放</button>
+        <button class="anim-btn" data-act="next" title="下一步 (→)" aria-label="下一步">下一步 ›</button>
+        <div class="anim-progress" role="progressbar" aria-label="进度"><div class="anim-progress-bar"></div></div>
+        <span class="anim-step-count"></span>`;
+      this.bar = bar;
+      this.barEl = {
+        restart: bar.querySelector('[data-act=restart]'),
+        prev: bar.querySelector('[data-act=prev]'),
+        play: bar.querySelector('[data-act=play]'),
+        next: bar.querySelector('[data-act=next]'),
+        progress: bar.querySelector('.anim-progress-bar'),
+        count: bar.querySelector('.anim-step-count'),
+      };
+
+      const card = this.stage.closest('.anim-card') || this.stage.parentElement;
+      card.appendChild(this.captionEl);
+      card.appendChild(bar);
+
+      this.barEl.restart.addEventListener('click', () => { this.pause(); this.go(0); });
+      this.barEl.prev.addEventListener('click', () => { this.pause(); this.prev(); });
+      this.barEl.next.addEventListener('click', () => { this.pause(); this.next(); });
+      this.barEl.play.addEventListener('click', () => this.toggle());
+
+      document.addEventListener('keydown', (e) => {
+        if (e.target.matches('input,textarea')) return;
+        if (e.key === 'ArrowLeft') { this.pause(); this.prev(); }
+        else if (e.key === 'ArrowRight') { this.pause(); this.next(); }
+        else if (e.key === ' ') { e.preventDefault(); this.toggle(); }
+        else if (e.key.toLowerCase() === 'r') { this.pause(); this.go(0); }
+      });
+    }
+
+    go(idx) {
+      if (idx < 0 || idx >= this.steps.length) return;
+      this.i = idx;
+      const step = this.steps[idx];
+      try { step.apply && step.apply(this.stage, this.ctx); }
+      catch (err) { console.error('[CS animation] step', idx, 'failed:', err); }
+      this.captionEl.innerHTML = step.caption || '';
+      const pct = this.steps.length <= 1 ? 100 : (idx / (this.steps.length - 1)) * 100;
+      this.barEl.progress.style.width = pct + '%';
+      this.barEl.count.textContent = `${idx + 1} / ${this.steps.length}`;
+      this.barEl.prev.disabled = idx === 0;
+      this.barEl.next.disabled = idx === this.steps.length - 1 && !this.loop;
+    }
+
+    next() {
+      if (this.i < this.steps.length - 1) this.go(this.i + 1);
+      else if (this.loop) this.go(0);
+      else this.pause();
+    }
+    prev() { if (this.i > 0) this.go(this.i - 1); }
+
+    toggle() { this.playing ? this.pause() : this.play(); }
+    play() {
+      if (this.i >= this.steps.length - 1 && !this.loop) this.go(0);
+      this.playing = true;
+      this.barEl.play.innerHTML = '❚❚ 暂停';
+      const tick = () => {
+        if (!this.playing) return;
+        if (this.i >= this.steps.length - 1 && !this.loop) { this.pause(); return; }
+        this.next();
+        if (this.playing) this._timer = setTimeout(tick, this.autoplayDelay);
+      };
+      this._timer = setTimeout(tick, prefersReduced ? this.autoplayDelay * 0.6 : this.autoplayDelay);
+    }
+    pause() {
+      this.playing = false;
+      this.barEl.play.innerHTML = '▶ 播放';
+      clearTimeout(this._timer);
+    }
+  }
+
+  // 便捷工厂
+  function mount(opts) { return new Stepper(opts); }
+
+  // 小工具：批量切换类
+  function setClass(el, cls, on) { el && el.classList.toggle(cls, !!on); }
+  function clearAll(nodeList, ...cls) {
+    nodeList.forEach(el => cls.forEach(c => el.classList.remove(c)));
+  }
+
+  window.CS = { Stepper, mount, setClass, clearAll, prefersReduced };
+})();
+</script><script>
+(() => {
+  const mount = CS.mount;
+  let player = null;
+  CS.mount = (options) => (player = mount(options));
+  addEventListener("message", (event) => {
+    const message = event.data;
+    if (message?.type !== "interax-component-event" || message.topic !== "lecture:cue") return;
+    const cue = message.payload ?? {};
+    const narrated = cue.mode === "step" && Number.isInteger(cue.step);
+    document.documentElement.classList.toggle("is-narrated", narrated);
+    if (narrated && player) { player.pause(); player.go(Math.max(0, cue.step - 1)); }
+  });
+})();
+</script>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const val = (id) => $(id).querySelector('.val');
+
+    // 值传递侧
+    const va = val('va'), vb = val('vb'), vx = val('vx'), vy = val('vy');
+    const cVa = $('va'), cVb = $('vb'), cVx = $('vx'), cVy = $('vy'), vframe = $('vframe');
+    // 引用传递侧
+    const ra = val('ra'), rb = val('rb');
+    const cRa = $('ra'), cRb = $('rb'), cRx = $('rx'), cRy = $('ry'), rframe = $('rframe');
+    const aliasX = $('alias-x'), aliasY = $('alias-y');
+
+    const lines = [$('L0'), $('L1'), $('L2')];
+    const allCells = [cVa, cVb, cVx, cVy, cRa, cRb, cRx, cRy];
+
+    function activeLine(...ns) { lines.forEach((l, k) => CS.setClass(l, 'is-active', ns.includes(k))); }
+    function reset() {
+      CS.clearAll(lines, 'is-active');
+      CS.clearAll(allCells, 'is-active', 'is-changed', 'is-ok');
+      // 引用形参恒为指针态
+      CS.setClass(cRx, 'is-pointer', true); CS.setClass(cRy, 'is-pointer', true);
+      CS.setClass(aliasX, 'show', false); CS.setClass(aliasY, 'show', false);
+      CS.setClass(vframe, 'is-destroyed', false);
+    }
+
+    CS.mount({
+      stage: '#stage',
+      autoplayDelay: 2100,
+      steps: [
+        {
+          caption: '初始：<code>main</code> 里 <code>a=5, b=8</code>。两侧用同一份数据、同一段交换逻辑，只是参数传递方式不同。',
+          apply() {
+            reset();
+            va.textContent='5'; vb.textContent='8'; vx.textContent='·'; vy.textContent='·';
+            ra.textContent='5'; rb.textContent='8';
+          }
+        },
+        {
+          caption: '调用 <code>swap(a, b)</code>。<b>值传递</b>：复制 a、b 的值给新变量 x、y（占独立内存，黄色）。<b>引用传递</b>：x、y 不复制，直接成为 a、b 的<b>别名</b>。',
+          apply() {
+            reset(); activeLine(2);
+            // 值：拷贝
+            va.textContent='5'; vb.textContent='8'; vx.textContent='5'; vy.textContent='8';
+            CS.setClass(cVx, 'is-changed', true); CS.setClass(cVy, 'is-changed', true);
+            // 引用：建立别名
+            ra.textContent='5'; rb.textContent='8';
+            CS.setClass(aliasX, 'show', true); CS.setClass(aliasY, 'show', true);
+            CS.setClass(cRx, 'is-active', true); CS.setClass(cRy, 'is-active', true);
+          }
+        },
+        {
+          caption: '交换第一步 <code>x = y;</code>（前面 <code>int t=x;</code> 已把旧 x=5 暂存进 t）。值侧：副本 x 被写成 8。引用侧：x 是 a 的别名，<b>等于直接改了 main 的 a</b>（a→8）。',
+          apply() {
+            reset(); activeLine(0, 1);
+            // 值侧：x = y，注意先 int t=x 已存 5，这里展示 x 变为 8
+            va.textContent='5'; vb.textContent='8'; vx.textContent='8'; vy.textContent='8';
+            CS.setClass(cVx, 'is-changed', true);
+            // 引用侧：x 即 a，a 被改
+            ra.textContent='8'; rb.textContent='8';
+            CS.setClass(aliasX, 'show', true); CS.setClass(aliasY, 'show', true);
+            CS.setClass(cRa, 'is-changed', true);
+          }
+        },
+        {
+          caption: '交换第二步 <code>y = t;</code>（t 里是原来的 x=5）。值侧：副本 y→5，至此两个副本换好了。引用侧：y 是 b 的别名，<b>main 的 b→5</b>。',
+          apply() {
+            reset(); activeLine(0, 1);
+            // 值侧完成形参交换：x=8, y=5
+            va.textContent='5'; vb.textContent='8'; vx.textContent='8'; vy.textContent='5';
+            CS.setClass(cVy, 'is-changed', true);
+            // 引用侧：b 被改
+            ra.textContent='8'; rb.textContent='5';
+            CS.setClass(aliasX, 'show', true); CS.setClass(aliasY, 'show', true);
+            CS.setClass(cRb, 'is-changed', true);
+          }
+        },
+        {
+          caption: '函数返回，<b>swap 栈帧销毁</b>。值侧：交换好的副本 x、y 随帧一起消失，<code>main</code> 的 a、b 从未被碰过。',
+          apply() {
+            reset(); activeLine(2);
+            // 值侧：形参回收
+            va.textContent='5'; vb.textContent='8'; vx.textContent='·'; vy.textContent='·';
+            CS.setClass(vframe, 'is-destroyed', true);
+            // 引用侧：别名也随帧消失，但改动已落在 a、b 上
+            ra.textContent='8'; rb.textContent='5';
+          }
+        },
+        {
+          caption: '结果对比：值传递 <code>a=5, b=8</code>（<b>没换</b>，反例）；引用传递 <code>a=8, b=5</code>（<b>真的换了</b>）。这就是引用传递的价值。',
+          apply() {
+            reset();
+            va.textContent='5'; vb.textContent='8'; vx.textContent='·'; vy.textContent='·';
+            CS.setClass(cVa, 'is-err', true); CS.setClass(cVb, 'is-err', true);
+            ra.textContent='8'; rb.textContent='5';
+            CS.setClass(cRa, 'is-ok', true); CS.setClass(cRb, 'is-ok', true);
+          }
+        }
+      ]
+    });
+  </script>
+</body>
+</html>

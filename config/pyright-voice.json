@@ -1,0 +1,9 @@
+{
+  "include": ["../src/interax_voice", "../tests/voice", "../src/voice_mem", "../src/voice_intent", "../tests/voice_mem", "../examples/live-lecture"],
+  "exclude": ["../src/interax_voice/web", "../src/voice_mem/vendor", "../examples/live-lecture/src/interax_live_lecture/web", "../examples/live-lecture/demo/web"],
+  "extraPaths": ["..", "../src/voice_mem/vendor", "../examples/live-lecture/src", "../examples/live-lecture/tests"],
+  "pythonVersion": "3.11",
+  "typeCheckingMode": "standard",
+  "venvPath": "..",
+  "venv": ".venv"
+}

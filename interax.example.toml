@@ -1,0 +1,253 @@
+default_provider = "deepseek"
+
+[providers.deepseek]
+api_key = ""
+api_key_env = "DEEPSEEK_API_KEY"
+base_url = "https://api.deepseek.com"
+api = "chat_completions"
+thinking = "deepseek"
+model = "deepseek-flash"
+timeout_seconds = 60
+max_retries = 0
+
+[agents.coding]
+model_settings = { reasoning = { effort = "none" } }
+
+[server]
+host = "0.0.0.0"
+port = 8081
+
+# Run: python -m interax_voice --config interax.toml --check-asr
+# For segment transcription, replace the entire [asr] block with:
+# [asr]
+# provider = "openai"
+# base_url = "http://127.0.0.1:8000/v1"
+# model = "Qwen/Qwen3-ASR-1.7B"
+# language = "zh"
+# health_url = "http://127.0.0.1:8000/health"
+# api_key = "your-asr-api-key"
+[asr]
+provider = "qwen_realtime"
+url = "http://127.0.0.1:8000/v1/realtime/sessions"
+health_url = "http://127.0.0.1:8000/health"
+# Detect the spoken language independently of the conversation language.
+language = "auto"
+
+# Local CustomVoice service started by ./scripts/start-tts.sh with built-in Vivian.
+[tts]
+provider = "qwen3_tts"
+base_url = "http://127.0.0.1:8006"
+model = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+voice = "Vivian"
+# Optional style override. An empty string disables style instructions.
+# instructions = "Speak calmly and naturally, with a neutral conversational tone and steady pace."
+language = "Auto"
+max_new_tokens = 600
+sample_rate = 24000
+max_pause_s = 0.25
+max_leading_pause_s = 0.1
+
+# Alibaba Cloud Bailian streaming speech. Local services above remain the defaults.
+# Replace the ENTIRE active [asr] or [tts] block with one corresponding block below.
+# Export DASHSCOPE_API_KEY on the server. A nonempty api_key takes precedence.
+# Recommended cloud ASR: Paraformer Realtime v2 (lowest latency among successful
+# ASR runs in our account comparison). The model owns sentence boundaries.
+# [asr]
+# provider = "bailian"
+# protocol = "inference"
+# url = "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
+# api_key_env = "DASHSCOPE_API_KEY"
+# model = "paraformer-realtime-v2"
+# language = "zh"
+# sample_rate = 16000
+# timeout = 120
+# Other inference ASR models: fun-asr-realtime,
+# qwen-audio-3.1-asr-flash-streaming, qwen-audio-3.0-asr-flash-streaming.
+# For paraformer-realtime-8k-v2 or fun-asr-flash-8k-realtime set sample_rate = 8000.
+
+# Recommended cloud TTS: CosyVoice v3 Flash, voice longanyang.
+# This was the lowest-latency TTS in our account comparison.
+# [tts]
+# provider = "bailian"
+# protocol = "inference"
+# url = "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
+# api_key_env = "DASHSCOPE_API_KEY"
+# model = "cosyvoice-v3-flash"
+# voice = "longanyang"
+# language = "Chinese"
+# sample_rate = 24000
+# timeout = 60
+# Alternative model = "cosyvoice-v3-plus" also supports voice = "longanyang".
+# cosyvoice-v3.5-plus and cosyvoice-v3.5-flash require a cloned or designed
+# voice ID created for that exact model. They have no system voices.
+# For qwen-audio-3.1-tts-plus or qwen-audio-3.1-tts-flash use
+# voice = "longanhuan_v3.1" with sample_rate = 24000.
+# Qwen Audio 3.0 and cosyvoice-v2 require voices supported by their own versions.
+# For sambert-zhichu-v1 omit voice. Sambert selects the voice through its model ID
+# and accepts a complete text segment per request while streaming audio output.
+
+# Alternative Qwen Realtime ASR: local VAD commits each utterance.
+# [asr]
+# provider = "bailian"
+# protocol = "realtime"
+# url = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
+# api_key_env = "DASHSCOPE_API_KEY"
+# model = "qwen3-asr-flash-realtime"
+# language = "zh"
+# sample_rate = 16000
+# timeout = 120
+
+# Alternative Qwen Realtime TTS. Voice names are case-sensitive.
+# [tts]
+# provider = "bailian"
+# protocol = "realtime"
+# url = "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
+# api_key_env = "DASHSCOPE_API_KEY"
+# model = "qwen3-tts-flash-realtime"
+# voice = "Cherry"
+# language = "Chinese"
+# sample_rate = 24000
+# timeout = 60
+# Omit url to use the public Beijing DashScope endpoint for the chosen protocol.
+# For a dedicated API Host use wss://<API Host>/api-ws/v1/inference or /realtime.
+# The HTTP compatible-mode/v1 and api/v1 addresses use different protocols.
+# Match endpoint region, model permissions, voice and sample rate to your account.
+# ASR timeout bounds connection setup and finalization. TTS timeout bounds
+# connection setup and event gaps. Increasing it allows longer waits.
+# Verify ASR with: python -m interax_voice --config interax.toml --check-asr
+# Full model list and configuration notes: docs/voice-models.md
+
+# Generic OpenAI-compatible API TTS alternative.
+# [tts]
+# provider = "openai"
+# base_url = "https://your-speech-api.example/v1"
+# api_key = "your-tts-api-key"
+# model = "your-tts-model"
+# voice = "your-voice"
+# speed = 1.0
+# stream_chunk_ms = 40
+# The endpoint must return 24 kHz mono signed 16-bit little-endian PCM.
+
+[llm]
+provider = "deepseek"
+base_url = "https://api.deepseek.com"
+model = "deepseek-flash"
+api_key = ""
+api_key_env = "DEEPSEEK_API_KEY"
+
+# To use GPT-Live, comment out the active fields above and enable this block.
+# These Live options apply when provider = "openai_live".
+# Live and DeepSeek share the framework's A2A tools, task lifecycle, and artifacts.
+# provider = "openai_live"
+# base_url = "https://api.openai.com/v1"
+# model = "gpt-live-1.1"
+# voice = "marin"
+# backend_agent = "interax"
+# delegation_model = "gpt-6-luna"
+# Responses uses this model for reasoning and structured A2A tool calls.
+# It uses the same OpenAI API key/base URL and has separate model usage charges.
+# New tasks select a matching Skill from the registered Agent Card.
+# Set backend_skill only for deployments dedicated to one advertised Skill.
+# backend_skill = "live-slides"
+# use_external_asr = true
+# The configured [asr] supplies Demo captions. Responses resolves the task and calls A2A
+# with a concise request, selected skill, and context_id/task_id for follow-ups.
+# Microphone audio also streams directly to GPT-Live for its spoken responses.
+# Set false to use GPT-Live native input transcripts instead.
+# api_key = ""
+# api_key_env = "OPENAI_API_KEY"
+
+[search]
+enabled = true
+base_url = "https://api.deepseek.com"
+count = 5
+timeout_s = 3.0
+
+[turn]
+vad_start_secs = 0.2
+vad_stop_secs = 0.2
+interrupt_min_chars = 2
+incomplete_timeout_s = 1.2
+speculative_reply = true
+question_min_score = 0.3
+lexical_hold_min_score = 0.05
+eot = "voxturn"
+barge_in = "voxturn"
+voxturn_url = "http://127.0.0.1:8007"
+voxturn_timeout_s = 0.3
+voxturn_eot_threshold = 0.8
+voxturn_incomplete_timeout_s = 1.5
+voxturn_recheck_s = 0.1
+voxturn_barge_interval_s = 0.1
+voxturn_barge_threshold = 0.7
+voxturn_barge_consecutive = 2
+
+[log]
+dir = "logs/interax_voice"
+level = "INFO"
+
+[memory]
+enabled = true
+dir = "data/voice_mem"
+space = "default"
+llm_base_url = "https://api.deepseek.com"
+llm_model = "deepseek-flash"
+api_key_env = "DEEPSEEK_API_KEY"
+llm_extra_body = { thinking = { type = "disabled" } }
+recall_timeout_s = 0.3
+top_k = 5
+emotion = false
+voiceprint = false
+allow_client_audio = true
+voiceprint_threshold = 0.5
+audio_device = "cpu"
+
+# Independent background preparation; ordinary delegation is unchanged when disabled.
+[intent]
+enabled = false
+# Compact older rounds above this character threshold; preserve the latest complete rounds.
+compact_trigger_chars = 192000
+compact_keep_rounds = 3
+compact_summary_chars = 8000
+# Compatibility for backends with one active Task per Context; release when idle.
+yield_context_on_main_use = true
+min_interval_s = 5
+timeout_s = 20
+base_url = "https://api.deepseek.com"
+model = "deepseek-flash"
+api_key_env = "DEEPSEEK_API_KEY"
+
+# Optional Markdown guides, relative to the process working directory.
+# Loaded once per session; keys must name configured A2A agents.
+# [intent.agent_guidance.interax]
+# preparation = ["src/voice_intent/guidance/work-preparation.md", "src/voice_intent/guidance/live-slides.md"]
+# handoff = ["src/voice_intent/guidance/work-handoff.md"]
+
+[conversation]
+dir = "data/conversations"
+seed_turns = 40
+per_visitor = false
+
+[recording]
+enabled = true
+allow_client_override = true
+dir = "data/recordings"
+retention_days = 31
+
+[a2a.agents.interax]
+url = "http://127.0.0.1:8766"
+# When A2A authentication is enabled, export INTERAX_TOKEN to both services and uncomment:
+# token_env = "INTERAX_TOKEN"
+
+[lecture]
+narration = true
+duck = true
+rejoin = "held"
+reader = ""
+material_chars = 12000
+# The courses a learner can load on the page, each as { id = "cs1501", title = "C++ 程序设计" }.
+# The id is the one the lecture clips carry in their course field.
+courses = []
+# The folder of the lecture clips, when this server can read it: the page then lists each
+# course's animations and plays one on a click.
+# clips = "examples/live-lecture/skills/live-lecture/clips"

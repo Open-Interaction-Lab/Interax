@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Interax 语音外壳预览</title>
+  <link rel="stylesheet" href="style.css">
+  <style>
+    body {
+      padding-top: 38px;
+      background: var(--color-surface-sunken);
+    }
+    .preview-toolbar {
+      position: absolute;
+      z-index: 10;
+      top: 6px;
+      right: 12px;
+    }
+    .preview-toolbar select {
+      max-width: 100%;
+      padding: 5px 8px;
+      border: 1px solid var(--color-line-strong);
+      border-radius: var(--radius-md);
+      background: var(--color-surface);
+      color: var(--color-accent-strong);
+      font: inherit;
+      font-size: var(--font-size-xs);
+    }
+    .preview-frame {
+      max-width: 100%;
+      margin-inline: auto;
+    }
+    .preview-frame .voice-shell {
+      height: min(calc(100dvh - 38px), 900px);
+      min-height: 590px;
+      --shell-gutter: clamp(18px, 3.2cqi, 46px);
+    }
+    .preview-frame[data-narrow="true"] {
+      width: 390px;
+      box-shadow: var(--shadow-raised);
+    }
+    .preview-toolbar select:focus-visible { outline: 2px solid var(--color-accent); }
+  </style>
+</head>
+<body>
+  <label class="preview-toolbar">
+    <select id="preview-state" aria-label="选择预览状态">
+      <option value="empty">空态 · 未连接</option>
+      <option value="board" selected>画板 · 正在聆听</option>
+      <option value="speaking">助手正在说话</option>
+      <option value="overlay">对话抽屉 · 悬浮</option>
+      <option value="pinned">对话抽屉 · 固定</option>
+      <option value="settings">设置 · 调试 · 提示</option>
+      <option value="narrow">窄屏 · 390px</option>
+    </select>
+  </label>
+
+  <div class="preview-frame" id="preview-frame"><div id="preview-shell"></div></div>
+
+  <template id="board-art">
+    <style>
+      .preview-board-art {
+        position: absolute;
+        inset: 0;
+        display: grid;
+        grid-template-columns: 55% 45%;
+        align-items: center;
+        overflow: hidden;
+        background: #f1f1e5;
+        color: #1b3f31;
+        container: preview-board / inline-size;
+      }
+      .preview-board-copy {
+        position: relative;
+        z-index: 1;
+        margin-left: 11%;
+      }
+      .preview-board-copy h1 {
+        margin: 0;
+        font-size: clamp(18px, 7cqi, 78px);
+        line-height: 1.06;
+        letter-spacing: -0.075em;
+      }
+      .preview-board-copy p {
+        max-width: 24ch;
+        margin: 4cqi 0 0;
+        padding-top: 2cqi;
+        border-top: 1px solid #a9b29b;
+        color: #496253;
+        font-size: clamp(8px, 1.75cqi, 19px);
+        line-height: 1.6;
+        text-wrap: balance;
+      }
+      .preview-forest {
+        position: absolute;
+        inset: 0 0 0 49%;
+        overflow: hidden;
+        background: #e8ebd9;
+      }
+      .preview-forest::before,
+      .preview-forest::after {
+        position: absolute;
+        content: "";
+        border-radius: 50%;
+      }
+      .preview-forest::before {
+        inset: 16% 12% 17% 8%;
+        border: 1px solid #bdc8ab;
+      }
+      .preview-forest::after {
+        inset: 24% 19% 25% 16%;
+        border: 1px solid #bdc8ab;
+      }
+      .preview-leaf {
+        position: absolute;
+        z-index: 1;
+        top: var(--top);
+        left: var(--left);
+        width: var(--size);
+        aspect-ratio: 1;
+        border-radius: 65% 4% 65% 42%;
+        transform: rotate(var(--angle));
+        transform-origin: bottom left;
+        background: var(--leaf-color);
+        box-shadow: inset 1px 1px 0 #ffffff24;
+      }
+      .preview-leaf::before {
+        position: absolute;
+        inset: 49% 14%;
+        height: 1px;
+        content: "";
+        transform: rotate(-43deg);
+        background: #ffffff35;
+      }
+      .preview-forest i:nth-child(1) { --top: 42%; --left: 38%; --size: 44%; --angle: -22deg; --leaf-color: #43664d; }
+      .preview-forest i:nth-child(2) { --top: 31%; --left: 38%; --size: 42%; --angle: -91deg; --leaf-color: #719366; }
+      .preview-forest i:nth-child(3) { --top: 36%; --left: 45%; --size: 29%; --angle: 18deg; --leaf-color: #aabb83; }
+      .preview-forest i:nth-child(4) { --top: 56%; --left: 50%; --size: 28%; --angle: 36deg; --leaf-color: #648761; }
+      .preview-forest i:nth-child(5) { --top: 43%; --left: 16%; --size: 34%; --angle: -39deg; --leaf-color: #b3c68e; }
+      .preview-stem {
+        position: absolute;
+        z-index: 2;
+        left: 50%;
+        top: 42%;
+        width: 1px;
+        height: 45%;
+        transform: rotate(15deg);
+        background: #37543d;
+      }
+    </style>
+    <div class="preview-board-art">
+      <div class="preview-board-copy">
+        <h1>城市里的<br>微型森林</h1>
+        <p>在一块社区空地上，种出乔木、亚乔木和灌木组成的三层树冠。</p>
+      </div>
+      <div class="preview-forest" aria-hidden="true">
+        <i class="preview-leaf"></i><i class="preview-leaf"></i><i class="preview-leaf"></i><i class="preview-leaf"></i><i class="preview-leaf"></i><i class="preview-stem"></i>
+      </div>
+    </div>
+  </template>
+  <template id="sample-transcript">
+    <li class="user">我们能在社区里种一片小森林吗？</li>
+    <li class="bot">可以。先选一块日照充足的地，再用本地树种搭配乔木、亚乔木和灌木。</li>
+    <li class="delegation-card"><button type="button" data-task-detail aria-expanded="false">
+      <span class="card-body"><span class="card-kicker">后台任务</span><span class="card-goal">整理耐阴的本地树种</span>
+        <span class="card-message" data-task-message hidden>按冠层和灌木层分类，并补充每种树的光照需求。</span>
+      </span>
+      <span class="state" data-tone="running">进行中</span>
+    </button></li>
+  </template>
+  <template id="sample-history">
+    <li><button type="button" class="history-entry" aria-current="true"><span class="history-title">社区微型森林</span><time datetime="2026-12-14">今天</time></button></li>
+    <li><button type="button" class="history-entry"><span class="history-title">步行路线与树荫</span><time datetime="2026-12-11">12 月 11 日</time></button></li>
+  </template>
+  <template id="sample-latency">
+    <div class="latency-turn-head"><span>首段应答</span><span>460 ms</span></div>
+    <div class="latency-bar"><span style="width: 33%; background: #a1bca6"></span><span style="width: 40%; background: #50765b"></span><span style="width: 27%; background: #c19458"></span></div>
+    <div class="latency-stages"><span>识别 150 ms</span><span>模型 185 ms</span><span>语音 125 ms</span></div>
+  </template>
+  <script src="dist/preview.js"></script>
+</body>
+</html>

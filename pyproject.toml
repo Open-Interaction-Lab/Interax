@@ -1,0 +1,181 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "interax-openai"
+version = "0.3.0"
+description = "An open framework for real-time interactive agent applications, with the Interax agent backend and the Interax Voice frontend."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "licenses/*.LICENSE"]
+requires-python = ">=3.10"
+keywords = ["agents", "visual", "renderboard", "streaming", "multi-agent", "orchestration"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Typing :: Typed",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = [
+  "openai>=3.37.0,<4",
+  "pydantic>=2.12.2,<3",
+  "griffelib>=2,<3",
+  "typing-extensions>=4.12.2,<5",
+  "tomli>=2.0.1; python_version < '3.11'",
+  "requests>=2,<3",
+  "websockets>=15,<17",
+  "mcp>=1.19.0,<3",
+  "httpx2>=2.12.0",
+  "pyjwt>=2.15.0",
+  "python-multipart>=0.0.31",
+  "starlette>=1.3.1",
+  "uvicorn>=0.30,<1",
+  "urllib3>=2.8.0",
+]
+
+[project.optional-dependencies]
+a2a = ["a2a-sdk[http-server,sqlite]==1.3.0"]
+dev = [
+  "build>=1.2",
+  "hatchling>=1.25",
+  "pytest>=8.0",
+  "pytest-asyncio>=0.23",
+  "ruff>=0.8",
+  "pyright>=1.1",
+  "playwright>=1.58,<2",
+  "ziamath>=0.13,<1",
+]
+lecture = ["ziamath>=0.13,<1"]
+voice = [
+  "a2a-sdk==1.3.0; python_version >= '3.11'",
+  "pipecat-ai[openai,silero,websocket]==1.14.0; python_version >= '3.11'",
+  "aiohttp>=3.14.4; python_version >= '3.11'",
+  "fastapi>=0.115.6; python_version >= '3.11'",
+  "loguru>=0.7.3; python_version >= '3.11'",
+  "numpy>=1.26.4; python_version >= '3.11'",
+]
+voice-mem = [
+  "huggingface_hub>=1.3.0",
+  "mem0ai>=2.2.1",
+  "qdrant-client>=1.20.0",
+  "sentence-transformers>=6.2.0",
+  "torch>=2.14.1",
+]
+voice-mem-audio = [
+  "sherpa-onnx>=2.0.1",
+]
+[tool.hatch.build]
+artifacts = ["src/interax_voice/web/dist/**"]
+# The vendored VoiceMem is imported as the top-level package `voicemem`.
+dev-mode-dirs = ["src", "src/voice_mem/vendor"]
+exclude = [
+  "**/node_modules",
+  "**/.interax-bundle*",
+  "**/__pycache__",
+  "**/.DS_Store",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/a2a_adapters", "src/interax_work", "src/interax_voice", "src/voice_mem", "src/voice_intent"]
+# scripts/hatch_build.py adds vendored VoiceMem as the top-level package `voicemem`.
+exclude = ["src/voice_mem/vendor"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "scripts/hatch_build.py"
+
+[tool.hatch.build.targets.wheel.force-include]
+"licenses/openai-agents-python.LICENSE" = "interax_work/licenses/openai-agents-python.LICENSE"
+"src/interax_sdk" = "interax_work/harness/browser"
+"skills" = "interax_work/skills_builtin"
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/src",
+  "/tests",
+  "/scripts",
+  "/docs",
+  "/.github",
+  "/.agents/skills",
+  "/interax.example.toml",
+  "/config/pyright-voice.json",
+  "/.gitignore",
+  "/src/interax_sdk",
+  "/skills",
+  "/demo",
+  "/examples",
+  "/README.md",
+  "/README.zh-CN.md",
+  "/LICENSE",
+  "/AGENTS.md",
+  "/CLAUDE.md",
+  "/pyproject.toml",
+  "/uv.lock",
+  "/package.json",
+  "/scripts/hatch_build.py",
+  "/licenses",
+]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+asyncio_mode = "auto"
+testpaths = ["tests", "examples"]
+pythonpath = [".", "examples/live-lecture/src"]
+markers = [
+  "integration: exercises Demo applications with the real DeepSeek API",
+  "voice_live: exercises a running voice frontend (INTERAX_VOICE_E2E_URL)",
+]
+junit_family = "legacy"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+extend-exclude = ["src/interax_work", "src/voice_mem/vendor", "docs"]
+# The voice frontend and model launchers require Python 3.11+ (pipecat-ai, sglang-omni).
+per-file-target-version = { "src/interax_voice/**" = "py311", "src/omni_serving/**" = "py311", "tests/voice/**" = "py311", "tests/omni_serving/**" = "py311", "src/voice_mem/**" = "py311", "src/voice_intent/**" = "py311", "tests/voice_mem/**" = "py311" }
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+# Voice tests call pytest.importorskip before importing optional extras.
+"tests/{voice,voice_mem,omni_serving}/**" = ["E402"]
+"examples/live-lecture/tests/**" = ["E402"]
+
+[tool.pyright]
+include = ["src", "tests", "skills", "demo", "scripts", "examples"]
+# The voice frontend needs the optional `voice` extra and has its own config
+# (config/pyright-voice.json), which also covers the voice memory adapter; the SGLang-Omni
+# launchers run in a separate environment.
+exclude = [
+  "src/interax_work",
+  "src/interax_voice",
+  "src/omni_serving",
+  "src/voice_mem",
+  "src/voice_intent",
+  "tests/voice",
+  "tests/voice_mem",
+  "tests/omni_serving",
+  "examples/live-lecture",
+]
+pythonVersion = "3.10"
+typeCheckingMode = "strict"
+
+# The memory embedder (E5) runs on CPU; the CPU wheel avoids a second CUDA stack.
+# The source applies to torch across the whole root project, not only the voice-mem extra.
+[tool.uv]
+required-version = "==0.11.7"
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]

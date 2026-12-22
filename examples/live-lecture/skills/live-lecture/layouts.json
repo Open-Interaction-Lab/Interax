@@ -1,0 +1,136 @@
+{
+  "version": 1,
+  "note": "讲课页面的版式清单。每页选一种版式；版式规定这一页由哪些内容块组成、各由谁来做、放在哪里。made_by：template=宿主按版式模板即时渲染；drawn=宿主按页面参数直接画（不调用模型）；worker=交给 Worker 生成，与其他内容块并行。新增版式时在这里加一项，并在 example.py 里补上它的字段校验与渲染；tests/test_lecture_course.py 会核对两边一致。",
+  "layouts": [
+    {
+      "name": "title",
+      "label": "标题页",
+      "use": "一堂课的开场：标题、一句副标题、一句开场白",
+      "points": [0, 0],
+      "items": [{"item": "slide", "made_by": "template"}]
+    },
+    {
+      "name": "points",
+      "label": "要点",
+      "use": "两到四条要点，一条一步",
+      "points": [1, 12],
+      "items": [
+        {"item": "slide", "made_by": "template"},
+        {"item": "figure", "made_by": "worker", "slot": "figure-right", "optional": true},
+        {"item": "demo", "made_by": "worker", "slot": "figure-wide", "optional": true, "when": "至多三条要点时与要点同页（左文右演示），否则另起一页"}
+      ]
+    },
+    {
+      "name": "steps",
+      "label": "步骤",
+      "use": "有先后顺序的做法，带序号",
+      "points": [1, 12],
+      "items": [
+        {"item": "slide", "made_by": "template"},
+        {"item": "figure", "made_by": "worker", "slot": "figure-right", "optional": true},
+        {"item": "demo", "made_by": "worker", "slot": "figure-wide", "optional": true, "when": "至多三条要点时与要点同页（左文右演示），否则另起一页"}
+      ]
+    },
+    {
+      "name": "compare",
+      "label": "对比",
+      "use": "左右两栏对照",
+      "points": [0, 0],
+      "items": [{"item": "slide", "made_by": "template"}]
+    },
+    {
+      "name": "formula",
+      "label": "公式",
+      "use": "一个公式和至多三条说明",
+      "points": [0, 3],
+      "items": [
+        {"item": "slide", "made_by": "template"},
+        {"item": "figure", "made_by": "worker", "slot": "figure-right", "optional": true}
+      ]
+    },
+    {
+      "name": "figure",
+      "label": "图示",
+      "use": "一幅整行的示意图，下面至多三条短标签",
+      "points": [0, 3],
+      "items": [
+        {"item": "slide", "made_by": "template"},
+        {"item": "figure", "made_by": "worker", "slot": "figure-full"}
+      ]
+    },
+    {
+      "name": "derive",
+      "label": "推导",
+      "use": "逐行推导，每行一步，可带一个定义或定理框",
+      "points": [0, 0],
+      "items": [{"item": "slide", "made_by": "template"}]
+    },
+    {
+      "name": "demo",
+      "label": "演示",
+      "use": "学习者能动手改参数的演示；有要点时左三分之一文字、右三分之二演示，没有要点时演示占满整行",
+      "points": [0, 3],
+      "items": [
+        {"item": "slide", "made_by": "template"},
+        {"item": "demo", "made_by": "worker", "slot": "figure-wide", "when": "有要点"},
+        {"item": "demo", "made_by": "worker", "slot": "figure-full", "when": "没有要点"}
+      ]
+    },
+    {
+      "name": "code",
+      "label": "代码",
+      "use": "一段完整程序和它的一次运行，逐语句显示调用栈、堆和输出",
+      "points": [0, 0],
+      "items": [{"item": "slide", "made_by": "template"}]
+    },
+    {
+      "name": "quiz",
+      "label": "选择题",
+      "use": "一道单选题，讲课停在这一页等学习者答对",
+      "points": [0, 0],
+      "items": [{"item": "slide", "made_by": "template"}]
+    },
+    {
+      "name": "plot",
+      "label": "函数图像",
+      "use": "平面直角坐标系里的一到四条函数曲线和至多四个标注点，一条一步",
+      "points": [0, 3],
+      "items": [{"item": "slide", "made_by": "drawn"}]
+    },
+    {
+      "name": "flow",
+      "label": "流程图",
+      "use": "二到八个节点的流程、算法或因果链，一个节点一步",
+      "points": [0, 3],
+      "items": [{"item": "slide", "made_by": "drawn"}]
+    },
+    {
+      "name": "forces",
+      "label": "受力图",
+      "use": "水平面或斜面上一个物体的受力分析，一个力一步",
+      "points": [0, 3],
+      "items": [{"item": "slide", "made_by": "drawn"}]
+    },
+    {
+      "name": "circuit",
+      "label": "电路图",
+      "use": "串联或并联电路的连接方式，用标准元件符号，一个元件一步",
+      "points": [0, 3],
+      "items": [{"item": "slide", "made_by": "drawn"}]
+    },
+    {
+      "name": "lens",
+      "label": "透镜成像",
+      "use": "凸透镜或凹透镜成像的光路，按焦距和物距算出像，一条光线一步，像最后出现",
+      "points": [0, 3],
+      "items": [{"item": "slide", "made_by": "drawn"}]
+    },
+    {
+      "name": "light",
+      "label": "反射与折射",
+      "use": "光在平面上的反射或折射，角度由宿主算出并标注，一条线一步",
+      "points": [0, 3],
+      "items": [{"item": "slide", "made_by": "drawn"}]
+    }
+  ]
+}

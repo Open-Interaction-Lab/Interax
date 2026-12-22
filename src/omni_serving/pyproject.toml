@@ -1,0 +1,29 @@
+[project]
+name = "omni-serving"
+version = "0.1.0"
+description = "SGLang-Omni deployment of Qwen3-ASR and Qwen3-TTS for the Interax voice frontend."
+requires-python = ">=3.11,<3.13"
+dependencies = [
+  "sglang-omni==0.1.9",
+  "qwen-tts==0.1.1",
+  # Only beta releases exist; listing it directly lets the resolver accept them.
+  "flash-attn-4>=4.0.0b18",
+  "peft==0.21.2",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+# qwen-tts pins an older transformers/accelerate and the CPU onnxruntime, which would
+# shadow the onnxruntime-gpu that sglang-omni installs. sglang pins cuda-tile 1.6.0rc5,
+# published only as a download stub; the 1.6.0 release ships real wheels. flashinfer JIT
+# needs nvcc to match the CUDA 13.0 runtime headers that torch cu130 brings.
+override-dependencies = [
+  "cuda-tile==1.6.0",
+  "nvidia-cuda-nvcc==13.0.88",
+  "nvidia-cuda-crt==13.0.88",
+  "nvidia-nvvm==13.0.88",
+  "transformers==5.19.0",
+  "accelerate>=1.12.0",
+  "onnxruntime; sys_platform == 'never'",
+]

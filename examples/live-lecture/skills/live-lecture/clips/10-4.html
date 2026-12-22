@@ -1,0 +1,723 @@
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>浅拷贝 vs 深拷贝 · CS1501</title>
+<style>/* CS1501 动画知识库 · 设计令牌 (Design Tokens)
+   风格方向：Swiss/编辑式技术风 —— 克制网格、强字阶对比、单一语义强调色 + 内存/代码语义色。
+   所有动画统一引用本文件，禁止在单个动画里硬编码调色板/字阶/间距。 */
+
+:root {
+  /* —— 表面与文字 —— */
+  --color-bg: oklch(98.5% 0.004 250);
+  --color-surface: oklch(100% 0 0);
+  --color-surface-2: oklch(96.5% 0.006 250);
+  --color-surface-sunken: oklch(94% 0.008 250);
+  --color-border: oklch(90% 0.01 250);
+  --color-border-strong: oklch(80% 0.02 250);
+  --color-text: oklch(22% 0.02 260);
+  --color-text-soft: oklch(45% 0.02 260);
+  --color-text-faint: oklch(62% 0.015 260);
+
+  /* —— 语义色 —— */
+  --color-accent: oklch(58% 0.19 260);          /* 主强调：当前焦点 / 激活 */
+  --color-accent-soft: oklch(93% 0.05 260);
+  --color-ok: oklch(62% 0.16 150);              /* 正确 / 命中 */
+  --color-ok-soft: oklch(93% 0.06 150);
+  --color-warn: oklch(72% 0.16 70);             /* 注意 / 改变中 */
+  --color-warn-soft: oklch(94% 0.07 70);
+  --color-err: oklch(60% 0.21 25);              /* 错误 / 越界 / 悬垂 */
+  --color-err-soft: oklch(94% 0.07 25);
+  --color-mem: oklch(55% 0.12 300);             /* 内存地址 / 指针 */
+  --color-mem-soft: oklch(94% 0.05 300);
+
+  /* —— 代码高亮 —— */
+  --code-bg: oklch(24% 0.02 260);
+  --code-text: oklch(92% 0.01 260);
+  --code-line-active: oklch(34% 0.06 260);
+  --code-comment: oklch(60% 0.03 150);
+  --code-kw: oklch(78% 0.12 300);
+  --code-num: oklch(80% 0.1 70);
+  --code-str: oklch(80% 0.1 140);
+
+  /* —— 字体 —— */
+  --font-sans: "Inter", system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", "SF Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
+
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-base: clamp(0.95rem, 0.9rem + 0.25vw, 1.0625rem);
+  --text-lg: clamp(1.1rem, 1rem + 0.5vw, 1.35rem);
+  --text-xl: clamp(1.4rem, 1.15rem + 1vw, 2rem);
+  --text-2xl: clamp(1.8rem, 1.3rem + 2vw, 2.75rem);
+  --text-mono: clamp(0.9rem, 0.82rem + 0.4vw, 1.05rem);
+
+  /* —— 间距 —— */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.5rem;
+  --space-6: 2rem;
+  --space-8: 3rem;
+
+  /* —— 圆角 / 阴影 —— */
+  --radius-sm: 6px;
+  --radius: 10px;
+  --radius-lg: 16px;
+  --shadow-sm: 0 1px 2px oklch(20% 0.02 260 / 0.06), 0 1px 1px oklch(20% 0.02 260 / 0.04);
+  --shadow: 0 4px 16px oklch(20% 0.02 260 / 0.08), 0 1px 3px oklch(20% 0.02 260 / 0.06);
+  --shadow-lg: 0 12px 40px oklch(20% 0.02 260 / 0.12);
+
+  /* —— 动效 —— */
+  --duration-fast: 180ms;
+  --duration-normal: 380ms;
+  --duration-slow: 620ms;
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+</style>
+<style>/* CS1501 动画知识库 · 共享组件样式
+   提供统一的页面骨架、舞台、内存格子、代码面板、控制条、徽章等可复用原语。
+   动画专属的元素样式写在各 .html 内联 <style> 里，但通用原语一律用这里的类。 */
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html { -webkit-text-size-adjust: 100%; }
+
+body.anim-page {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  line-height: 1.6;
+  color: var(--color-text);
+  background:
+    radial-gradient(120% 80% at 50% -10%, var(--color-surface-2), transparent 60%),
+    var(--color-bg);
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: clamp(var(--space-4), 4vw, var(--space-8)) var(--space-4);
+}
+
+/* —— 顶部信息条 —— */
+.anim-head {
+  width: min(100%, 920px);
+  margin-bottom: var(--space-5);
+}
+.anim-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-accent);
+  background: var(--color-accent-soft);
+  padding: var(--space-1) var(--space-3);
+  border-radius: 999px;
+}
+.anim-title {
+  font-size: var(--text-2xl);
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+  margin: var(--space-3) 0 var(--space-2);
+}
+.anim-subtitle {
+  font-size: var(--text-lg);
+  color: var(--color-text-soft);
+  margin: 0;
+  max-width: 60ch;
+}
+
+/* —— 主卡片 —— */
+.anim-card {
+  width: min(100%, 920px);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+
+/* 舞台：动画主体所在区域 */
+.stage {
+  position: relative;
+  padding: clamp(var(--space-4), 4vw, var(--space-6));
+  min-height: 280px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  background:
+    linear-gradient(var(--color-surface), var(--color-surface)) padding-box,
+    repeating-linear-gradient(0deg, var(--color-surface-sunken) 0 1px, transparent 1px 28px);
+}
+.stage-row { display: flex; flex-wrap: wrap; gap: var(--space-4); align-items: flex-start; }
+.stage-col { display: flex; flex-direction: column; gap: var(--space-3); }
+.stage-center { align-items: center; justify-content: center; }
+
+/* —— 内存格子（变量 / 数组 / 堆栈通用） —— */
+.mem-grid { display: flex; flex-wrap: wrap; gap: 0; }
+.mem-cell {
+  --cell-bg: var(--color-surface-2);
+  --cell-border: var(--color-border-strong);
+  position: relative;
+  min-width: 56px;
+  min-height: 56px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+  font-weight: 600;
+  background: var(--cell-bg);
+  border: 1.5px solid var(--cell-border);
+  margin: -0.75px;
+  transition: background var(--duration-normal) var(--ease-out-expo),
+              border-color var(--duration-normal) var(--ease-out-expo),
+              transform var(--duration-normal) var(--ease-spring),
+              color var(--duration-normal) var(--ease-out-expo);
+  will-change: transform;
+}
+.mem-cell .cell-name {
+  position: absolute; top: -1.4em; left: 0;
+  font-size: var(--text-xs); font-weight: 700; color: var(--color-text-soft);
+  font-family: var(--font-sans); letter-spacing: 0;
+}
+.mem-cell .cell-addr {
+  position: absolute; bottom: -1.4em; left: 0; right: 0;
+  font-size: 0.62rem; color: var(--color-mem);
+  font-family: var(--font-mono); text-align: center; white-space: nowrap;
+}
+.mem-cell.is-active { --cell-bg: var(--color-accent-soft); --cell-border: var(--color-accent); transform: translateY(-3px); z-index: 2; }
+.mem-cell.is-changed { --cell-bg: var(--color-warn-soft); --cell-border: var(--color-warn); }
+.mem-cell.is-ok { --cell-bg: var(--color-ok-soft); --cell-border: var(--color-ok); }
+.mem-cell.is-err { --cell-bg: var(--color-err-soft); --cell-border: var(--color-err); }
+.mem-cell.is-empty { color: var(--color-text-faint); font-weight: 400; }
+.mem-cell.is-pointer { --cell-bg: var(--color-mem-soft); --cell-border: var(--color-mem); color: var(--color-mem); }
+
+/* 索引标尺（数组下标） */
+.idx-label { font-size: var(--text-xs); color: var(--color-text-faint); text-align: center; font-family: var(--font-mono); margin-top: var(--space-1); }
+
+/* —— 指针箭头 —— */
+.arrow {
+  position: absolute;
+  stroke: var(--color-mem);
+  stroke-width: 2;
+  fill: none;
+  pointer-events: none;
+  transition: opacity var(--duration-normal) var(--ease-out-expo);
+}
+.arrow-head { fill: var(--color-mem); stroke: none; }
+
+/* —— 代码面板 —— */
+.code-panel {
+  background: var(--code-bg);
+  color: var(--code-text);
+  border-radius: var(--radius);
+  padding: var(--space-4);
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+  line-height: 1.7;
+  overflow-x: auto;
+  counter-reset: ln;
+  tab-size: 2;
+}
+.code-line {
+  display: block;
+  position: relative;
+  padding: 0 var(--space-3) 0 2.6em;
+  border-radius: var(--radius-sm);
+  white-space: pre;
+  transition: background var(--duration-fast) var(--ease-out-expo);
+}
+.code-line::before {
+  counter-increment: ln;
+  content: counter(ln);
+  position: absolute; left: 0; width: 2em; text-align: right;
+  color: oklch(60% 0.02 260); opacity: 0.6;
+}
+.code-line.is-active { background: var(--code-line-active); }
+.code-line.is-active::after {
+  content: "›"; position: absolute; left: 1.8em; color: var(--color-accent); font-weight: 700;
+}
+.tok-kw { color: var(--code-kw); }
+.tok-num { color: var(--code-num); }
+.tok-str { color: var(--code-str); }
+.tok-com { color: var(--code-comment); font-style: italic; }
+
+/* —— 徽章 / 标签 —— */
+.badge {
+  display: inline-flex; align-items: center; gap: 0.35em;
+  font-size: var(--text-xs); font-weight: 700;
+  padding: 0.2em 0.6em; border-radius: 999px;
+  font-family: var(--font-mono);
+}
+.badge-ok { color: var(--color-ok); background: var(--color-ok-soft); }
+.badge-warn { color: var(--color-warn); background: var(--color-warn-soft); }
+.badge-err { color: var(--color-err); background: var(--color-err-soft); }
+.badge-mem { color: var(--color-mem); background: var(--color-mem-soft); }
+.badge-accent { color: var(--color-accent); background: var(--color-accent-soft); }
+
+/* —— 控制条（由 anim.js 注入） —— */
+.anim-controls {
+  display: flex; align-items: center; gap: var(--space-3);
+  padding: var(--space-3) clamp(var(--space-4), 4vw, var(--space-6));
+  border-top: 1px solid var(--color-border);
+  background: var(--color-surface-2);
+  flex-wrap: wrap;
+}
+.anim-btn {
+  appearance: none; border: 1px solid var(--color-border-strong);
+  background: var(--color-surface); color: var(--color-text);
+  font-family: var(--font-sans); font-size: var(--text-sm); font-weight: 600;
+  padding: var(--space-2) var(--space-4); border-radius: var(--radius-sm);
+  cursor: pointer; display: inline-flex; align-items: center; gap: 0.4em;
+  transition: background var(--duration-fast), border-color var(--duration-fast), transform var(--duration-fast);
+}
+.anim-btn:hover { background: var(--color-surface-2); border-color: var(--color-accent); }
+.anim-btn:active { transform: scale(0.97); }
+.anim-btn:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.anim-btn[disabled] { opacity: 0.4; cursor: not-allowed; }
+.anim-btn-primary { background: var(--color-accent); color: oklch(100% 0 0); border-color: transparent; }
+.anim-btn-primary:hover { background: oklch(52% 0.19 260); }
+
+.anim-progress { flex: 1; min-width: 80px; height: 6px; border-radius: 999px; background: var(--color-surface-sunken); overflow: hidden; }
+.anim-progress-bar { height: 100%; width: 0; background: var(--color-accent); border-radius: 999px; transition: width var(--duration-normal) var(--ease-out-expo); }
+.anim-step-count { font-family: var(--font-mono); font-size: var(--text-sm); color: var(--color-text-soft); white-space: nowrap; }
+
+/* —— 解说字幕 —— */
+.anim-caption {
+  padding: var(--space-4) clamp(var(--space-4), 4vw, var(--space-6));
+  border-top: 1px solid var(--color-border);
+  font-size: var(--text-base);
+  color: var(--color-text);
+  min-height: 3.2em;
+  display: flex; align-items: center;
+}
+.anim-caption b, .anim-caption strong { color: var(--color-accent); }
+.anim-caption code { font-family: var(--font-mono); background: var(--color-surface-sunken); padding: 0.1em 0.4em; border-radius: 4px; font-size: 0.9em; }
+
+/* —— 底部要点 —— */
+.anim-takeaway {
+  width: min(100%, 920px);
+  margin-top: var(--space-5);
+  padding: var(--space-4) var(--space-5);
+  background: var(--color-accent-soft);
+  border: 1px solid var(--color-accent);
+  border-radius: var(--radius);
+  font-size: var(--text-base);
+}
+.anim-takeaway h3 { margin: 0 0 var(--space-2); font-size: var(--text-sm); text-transform: uppercase; letter-spacing: 0.06em; color: var(--color-accent); }
+.anim-takeaway ul { margin: 0; padding-left: 1.2em; }
+.anim-takeaway li { margin: var(--space-1) 0; }
+
+.anim-backlink { width: min(100%, 920px); margin-bottom: var(--space-4); }
+.anim-backlink a { color: var(--color-text-soft); text-decoration: none; font-size: var(--text-sm); }
+.anim-backlink a:hover { color: var(--color-accent); }
+
+/* —— 减少动效 —— */
+@media (prefers-reduced-motion: reduce) {
+  * { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; }
+}
+
+@media (max-width: 560px) {
+  .mem-cell { min-width: 46px; min-height: 46px; font-size: var(--text-sm); }
+  .anim-controls { gap: var(--space-2); }
+}
+</style>
+<style>
+  /* 仅本动画专属布局；通用原语一律复用 anim.css */
+  .copy-stage { gap: var(--space-6); align-items: stretch; }
+  .copy-side { flex: 1 1 240px; min-width: 220px; }
+  .copy-side > h4 {
+    margin: 0 0 var(--space-3); font-size: var(--text-sm); font-weight: 700;
+    color: var(--color-text-soft); letter-spacing: .02em;
+  }
+  /* 对象（栈上的 DoubleArray）：含 size 与 storage 指针成员 */
+  .obj-cell { width: 100%; box-sizing: border-box; }
+  .obj-cell .cell-name { font-size: var(--text-xs); }
+  .member-row {
+    display: flex; justify-content: space-between; align-items: center;
+    font-family: var(--font-mono); font-size: var(--text-sm);
+    padding: 2px 0; gap: var(--space-2);
+  }
+  .member-row .mk { color: var(--color-text-soft); }
+  .member-row .mv { font-weight: 700; }
+  .ptr-val { color: var(--color-mem); font-weight: 700; }
+  /* 堆区面板 */
+  .heap-zone {
+    margin-top: var(--space-5); padding: var(--space-4);
+    border: 1px dashed var(--color-mem); border-radius: var(--radius);
+    background: var(--color-mem-soft);
+  }
+  .heap-zone > .zone-label {
+    font-size: var(--text-xs); font-weight: 700; color: var(--color-mem);
+    letter-spacing: .04em; margin-bottom: var(--space-3); display: block;
+  }
+  .heap-blocks { gap: var(--space-5); }
+  .heap-set { display: flex; flex-direction: column; align-items: center; gap: var(--space-1); }
+  .heap-set .set-tag { font-size: 0.62rem; font-family: var(--font-mono); color: var(--color-mem); }
+  .heap-set .row { display: flex; gap: var(--space-1); }
+  .heap-set .mem-cell { min-width: 40px; padding: var(--space-2); }
+  /* 指针连线 SVG 覆盖整舞台 */
+  .wire-layer { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; z-index: 0; }
+  .wire { fill: none; stroke: var(--color-mem); stroke-width: 2; opacity: 0; transition: opacity var(--duration-normal) var(--ease); }
+  .wire.is-on { opacity: .85; }
+  .wire.is-danger { stroke: var(--color-err); }
+  .stage { position: relative; }
+  .copy-stage, .heap-zone, .verdict-row { position: relative; z-index: 1; }
+  .verdict-row { margin-top: var(--space-4); min-height: 1.6em; display: flex; gap: var(--space-2); flex-wrap: wrap; }
+  /* 窄屏：两对象上下堆叠时，SVG 连线端点会错位，故隐藏装饰性连线 */
+  @media (max-width: 560px) {
+    .copy-side { flex-basis: 100%; min-width: 0; }
+    .wire-layer { display: none; }
+    .heap-set .mem-cell { min-width: 34px; }
+  }
+</style>
+<style>
+.anim-backlink, .anim-head, .anim-takeaway { display: none !important; }
+body.anim-page { min-height: 0; padding: 0; background: transparent; }
+.anim-card { width: min(100%, 920px); margin: 0 auto; box-shadow: none; flex: none; }
+.is-narrated .anim-controls { display: none; }
+</style></head>
+<body class="anim-page">
+
+  <nav class="anim-backlink"><a href="../index.html">← 返回动画总览</a></nav>
+
+  <header class="anim-head">
+    <span class="anim-eyebrow">第10章 · 类与对象</span>
+    <h1 class="anim-title">浅拷贝 vs 深拷贝</h1>
+    <p class="anim-subtitle">含指针成员的类：浅拷贝只复制指针（两对象共享同一块堆内存），深拷贝复制所指内容（各自独立）。</p>
+  </header>
+
+  <main class="anim-card">
+    <div class="stage" id="stage">
+
+      <!-- 指针连线层 -->
+      <svg class="wire-layer" id="wires" viewBox="0 0 600 320" preserveAspectRatio="none" aria-hidden="true">
+        <path class="wire" id="wire-a" d="M 150 92 C 150 150, 215 150, 215 196"></path>
+        <path class="wire" id="wire-b" d="M 450 92 C 450 150, 385 150, 385 196"></path>
+      </svg>
+
+      <div class="stage-row copy-stage">
+        <!-- 源对象 a -->
+        <div class="copy-side">
+          <h4>源对象 <code>a</code>（栈）</h4>
+          <div class="mem-cell obj-cell is-active" id="obj-a">
+            <span class="cell-name">DoubleArray a</span>
+            <div class="member-row"><span class="mk">size</span><span class="mv" id="a-size">3</span></div>
+            <div class="member-row"><span class="mk">storage</span><span class="ptr-val" id="a-ptr">0x600</span></div>
+          </div>
+        </div>
+        <!-- 新对象 b -->
+        <div class="copy-side">
+          <h4>新对象 <code>b</code>（栈）</h4>
+          <div class="mem-cell obj-cell is-empty" id="obj-b">
+            <span class="cell-name">DoubleArray b</span>
+            <div class="member-row"><span class="mk">size</span><span class="mv" id="b-size">?</span></div>
+            <div class="member-row"><span class="mk">storage</span><span class="ptr-val" id="b-ptr">?</span></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 堆区 -->
+      <div class="heap-zone">
+        <span class="zone-label">堆 (heap) — new double[] 分配的内容</span>
+        <div class="stage-row heap-blocks stage-center">
+          <div class="heap-set" id="heap-a">
+            <div class="row">
+              <div class="mem-cell">10</div><div class="mem-cell">20</div><div class="mem-cell">30</div>
+            </div>
+            <span class="set-tag">@0x600（a 分配）</span>
+          </div>
+          <div class="heap-set" id="heap-b" style="visibility:hidden">
+            <div class="row">
+              <div class="mem-cell">10</div><div class="mem-cell">20</div><div class="mem-cell">30</div>
+            </div>
+            <span class="set-tag">@0x700（b 独立）</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="verdict-row" id="verdict"></div>
+
+      <pre class="code-panel" aria-label="示例代码"><code><span class="code-line" id="L1"><span class="tok-kw">class</span> DoubleArray { <span class="tok-kw">double</span>* storage; <span class="tok-kw">int</span> size; };</span><span class="code-line" id="L2">DoubleArray b(a);   <span class="tok-com">// 用 a 初始化 b → 调用拷贝构造</span></span><span class="code-line" id="L3"><span class="tok-com">// 浅： b.storage = a.storage;  （只拷指针）</span></span><span class="code-line" id="L4"><span class="tok-com">// 深： b.storage = new double[size]; 逐元素复制</span></span></code></pre>
+    </div>
+  </main>
+
+  <aside class="anim-takeaway">
+    <h3>要点</h3>
+    <ul>
+      <li><b>默认拷贝构造</b>是<b>逐位拷贝（浅拷贝）</b>：指针成员只复制地址，两对象的 <code>storage</code> 指向<b>同一块堆内存</b>。</li>
+      <li>浅拷贝隐患：① 改一个会影响另一个；② 析构时<b>二次 <code>delete</code></b>（double free）→ 崩溃，另一个变悬垂指针。</li>
+      <li><b>深拷贝</b>：自定义拷贝构造里 <code>new</code> 一块新内存并逐元素复制，两对象各自独立、互不干扰。</li>
+      <li>经验法则：类<b>含指向动态内存的指针成员</b>时，必须自定义拷贝构造（与赋值运算符、析构构成「三法则」）。</li>
+    </ul>
+  </aside>
+
+  <script>/* CS1501 动画知识库 · 共享播放器 (Stepper)
+ *
+ * 统一的「单步 / 自动播放」控制器。每个动画只需定义一组 step：
+ *   { caption: "这一步在讲什么(可含 <b> <code>)", apply(stage, ctx){ ...改变 DOM 类/属性... } }
+ * Stepper 负责：注入控制条、进度、字幕、键盘(←/→/空格)、prefers-reduced-motion、自动播放。
+ *
+ * 用法：
+ *   import 不需要——直接 <script src="../shared/anim.js"><\/script>，然后：
+ *   CS.mount({
+ *     stage: '#stage',
+ *     steps: [ {caption:'…', apply(st){…}}, … ],
+ *     autoplayDelay: 1600,          // 可选，自动播放每步间隔(ms)
+ *     loop: false                   // 可选，自动播放到末尾是否回到开头
+ *   });
+ *
+ * 约定：apply(stage, ctx) 必须是「幂等」的——给定 step 索引，能从任何状态正确渲染该步的最终画面，
+ * 这样前进/后退/跳转都正确。不要在 apply 里做相对增量（除非自己处理回退）。
+ */
+(function () {
+  const prefersReduced = window.matchMedia &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  class Stepper {
+    constructor(opts) {
+      this.stage = typeof opts.stage === 'string' ? document.querySelector(opts.stage) : opts.stage;
+      this.steps = opts.steps || [];
+      this.autoplayDelay = opts.autoplayDelay || 1700;
+      this.loop = !!opts.loop;
+      this.ctx = opts.ctx || {};
+      this.i = -1;
+      this.playing = false;
+      this._timer = null;
+      this._build();
+      // 支持 ?step=N 深链到指定步（从1开始，便于截图/分享），?autoplay=1 自动播放
+      let start = 0;
+      try {
+        const p = new URLSearchParams(location.search);
+        const s = parseInt(p.get('step'), 10);
+        if (!isNaN(s)) start = Math.max(0, Math.min(this.steps.length - 1, s - 1));
+        this.go(start);
+        if (p.get('autoplay') === '1') this.play();
+        else return;
+      } catch (e) { /* ignore */ }
+      this.go(start);
+    }
+
+    _build() {
+      // 字幕区
+      this.captionEl = document.createElement('div');
+      this.captionEl.className = 'anim-caption';
+      this.captionEl.setAttribute('aria-live', 'polite');
+
+      // 控制条
+      const bar = document.createElement('div');
+      bar.className = 'anim-controls';
+      bar.innerHTML = `
+        <button class="anim-btn" data-act="restart" title="重新开始 (R)" aria-label="重新开始">↺</button>
+        <button class="anim-btn" data-act="prev" title="上一步 (←)" aria-label="上一步">‹ 上一步</button>
+        <button class="anim-btn anim-btn-primary" data-act="play" title="播放/暂停 (空格)" aria-label="播放">▶ 播放</button>
+        <button class="anim-btn" data-act="next" title="下一步 (→)" aria-label="下一步">下一步 ›</button>
+        <div class="anim-progress" role="progressbar" aria-label="进度"><div class="anim-progress-bar"></div></div>
+        <span class="anim-step-count"></span>`;
+      this.bar = bar;
+      this.barEl = {
+        restart: bar.querySelector('[data-act=restart]'),
+        prev: bar.querySelector('[data-act=prev]'),
+        play: bar.querySelector('[data-act=play]'),
+        next: bar.querySelector('[data-act=next]'),
+        progress: bar.querySelector('.anim-progress-bar'),
+        count: bar.querySelector('.anim-step-count'),
+      };
+
+      const card = this.stage.closest('.anim-card') || this.stage.parentElement;
+      card.appendChild(this.captionEl);
+      card.appendChild(bar);
+
+      this.barEl.restart.addEventListener('click', () => { this.pause(); this.go(0); });
+      this.barEl.prev.addEventListener('click', () => { this.pause(); this.prev(); });
+      this.barEl.next.addEventListener('click', () => { this.pause(); this.next(); });
+      this.barEl.play.addEventListener('click', () => this.toggle());
+
+      document.addEventListener('keydown', (e) => {
+        if (e.target.matches('input,textarea')) return;
+        if (e.key === 'ArrowLeft') { this.pause(); this.prev(); }
+        else if (e.key === 'ArrowRight') { this.pause(); this.next(); }
+        else if (e.key === ' ') { e.preventDefault(); this.toggle(); }
+        else if (e.key.toLowerCase() === 'r') { this.pause(); this.go(0); }
+      });
+    }
+
+    go(idx) {
+      if (idx < 0 || idx >= this.steps.length) return;
+      this.i = idx;
+      const step = this.steps[idx];
+      try { step.apply && step.apply(this.stage, this.ctx); }
+      catch (err) { console.error('[CS animation] step', idx, 'failed:', err); }
+      this.captionEl.innerHTML = step.caption || '';
+      const pct = this.steps.length <= 1 ? 100 : (idx / (this.steps.length - 1)) * 100;
+      this.barEl.progress.style.width = pct + '%';
+      this.barEl.count.textContent = `${idx + 1} / ${this.steps.length}`;
+      this.barEl.prev.disabled = idx === 0;
+      this.barEl.next.disabled = idx === this.steps.length - 1 && !this.loop;
+    }
+
+    next() {
+      if (this.i < this.steps.length - 1) this.go(this.i + 1);
+      else if (this.loop) this.go(0);
+      else this.pause();
+    }
+    prev() { if (this.i > 0) this.go(this.i - 1); }
+
+    toggle() { this.playing ? this.pause() : this.play(); }
+    play() {
+      if (this.i >= this.steps.length - 1 && !this.loop) this.go(0);
+      this.playing = true;
+      this.barEl.play.innerHTML = '❚❚ 暂停';
+      const tick = () => {
+        if (!this.playing) return;
+        if (this.i >= this.steps.length - 1 && !this.loop) { this.pause(); return; }
+        this.next();
+        if (this.playing) this._timer = setTimeout(tick, this.autoplayDelay);
+      };
+      this._timer = setTimeout(tick, prefersReduced ? this.autoplayDelay * 0.6 : this.autoplayDelay);
+    }
+    pause() {
+      this.playing = false;
+      this.barEl.play.innerHTML = '▶ 播放';
+      clearTimeout(this._timer);
+    }
+  }
+
+  // 便捷工厂
+  function mount(opts) { return new Stepper(opts); }
+
+  // 小工具：批量切换类
+  function setClass(el, cls, on) { el && el.classList.toggle(cls, !!on); }
+  function clearAll(nodeList, ...cls) {
+    nodeList.forEach(el => cls.forEach(c => el.classList.remove(c)));
+  }
+
+  window.CS = { Stepper, mount, setClass, clearAll, prefersReduced };
+})();
+</script><script>
+(() => {
+  const mount = CS.mount;
+  let player = null;
+  CS.mount = (options) => (player = mount(options));
+  addEventListener("message", (event) => {
+    const message = event.data;
+    if (message?.type !== "interax-component-event" || message.topic !== "lecture:cue") return;
+    const cue = message.payload ?? {};
+    const narrated = cue.mode === "step" && Number.isInteger(cue.step);
+    document.documentElement.classList.toggle("is-narrated", narrated);
+    if (narrated && player) { player.pause(); player.go(Math.max(0, cue.step - 1)); }
+  });
+})();
+</script>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const objA = $('obj-a'), objB = $('obj-b');
+    const bSize = $('b-size'), bPtr = $('b-ptr');
+    const heapA = $('heap-a'), heapB = $('heap-b');
+    const wireA = $('wire-a'), wireB = $('wire-b');
+    const verdict = $('verdict');
+    const lines = [$('L1'), $('L2'), $('L3'), $('L4')];
+
+    function activeLine(n) { lines.forEach((l, k) => CS.setClass(l, 'is-active', k === n)); }
+    function setVerdict(html) { verdict.innerHTML = html; }
+
+    // 堆 a 的三个值格子（用于演示「改 b 即改 a」时数值真的变化）
+    const heapACells = heapA.querySelectorAll('.mem-cell');
+    const HEAP_A_INIT = ['10', '20', '30'];
+
+    // 绝对状态渲染：给定一组开关，幂等地画出该步画面
+    function render({ line = -1, bFilled = false, bPtrText = '?', heapBVisible = false,
+                      wireBOn = false, danger = false, heapAState = '', heapBState = '',
+                      objAErr = false, objBErr = false, mutated = false, verdict: v = '' } = {}) {
+      activeLine(line);
+
+      // 堆 a 的内容：mutated 时把中间格子改成 99（绝对状态，幂等）
+      heapACells.forEach((c, i) => { c.textContent = (mutated && i === 1) ? '99' : HEAP_A_INIT[i]; });
+
+      // 对象 b 的成员
+      bSize.textContent = bFilled ? '3' : '?';
+      bPtr.textContent = bPtrText;
+      CS.setClass(objB, 'is-empty', !bFilled);
+      CS.setClass(objB, 'is-active', bFilled && !objBErr);
+      CS.setClass(objB, 'is-err', objBErr);
+      CS.setClass(objA, 'is-err', objAErr);
+      CS.setClass(objA, 'is-active', !objAErr);
+
+      // 堆区 b
+      heapB.style.visibility = heapBVisible ? 'visible' : 'hidden';
+
+      // 连线：a 永远连到 0x600；b 浅拷贝时也连到 0x600，深拷贝时连到 0x700
+      CS.setClass(wireA, 'is-on', true);
+      CS.setClass(wireA, 'is-danger', danger);
+      CS.setClass(wireB, 'is-on', wireBOn);
+      CS.setClass(wireB, 'is-danger', danger);
+      // 浅拷贝：b 的线也指向 a 的堆块（@0x600，左侧）
+      // 深拷贝：b 的线指向自己的堆块（@0x700，右侧）—— 由不同 path 控制
+      wireB.setAttribute('d', danger
+        ? 'M 450 92 C 450 150, 215 150, 215 196'        // 浅：b → 0x600（左块）
+        : 'M 450 92 C 450 150, 385 150, 385 196');      // 深：b → 0x700（右块）
+
+      // 堆块染色
+      CS.clearAll(heapA.querySelectorAll('.mem-cell'), 'is-ok', 'is-err', 'is-changed');
+      CS.clearAll(heapB.querySelectorAll('.mem-cell'), 'is-ok', 'is-err', 'is-changed');
+      const tag = (zone, st) => {
+        if (!st) return;
+        zone.querySelectorAll('.mem-cell').forEach(c => CS.setClass(c, st, true));
+      };
+      // 仅在「改 b 即改 a」这步：只高亮真正变化的那个格子，其余保持原状，变化更醒目
+      if (mutated && heapAState === 'is-changed') {
+        CS.setClass(heapACells[1], 'is-changed', true);
+      } else {
+        tag(heapA, heapAState);
+      }
+      tag(heapB, heapBState);
+
+      setVerdict(v);
+    }
+
+    CS.mount({
+      stage: '#stage',
+      autoplayDelay: 2100,
+      steps: [
+        {
+          caption: '初始：对象 <code>a</code> 的 <code>storage</code> 指针指向堆上一块数组 <code>{10,20,30}</code>（地址 0x600）。<code>b</code> 还未创建。',
+          apply() { render({ line: 0, bFilled: false, bPtrText: '?', heapBVisible: false, wireBOn: false, v: '<span class="badge badge-mem">a.storage → @0x600</span>' }); }
+        },
+        {
+          caption: '执行 <code>DoubleArray b(a);</code> —— 用 <code>a</code> 初始化 <code>b</code>，触发<b>拷贝构造</b>。先看默认行为（浅拷贝）。',
+          apply() { render({ line: 1, bFilled: false, bPtrText: '…', heapBVisible: false, wireBOn: false, v: '<span class="badge badge-accent">调用拷贝构造函数</span>' }); }
+        },
+        {
+          caption: '<b>浅拷贝</b>：默认逐位复制，<code>b.storage = a.storage</code> —— 只把<b>地址</b> 0x600 抄过去，<b>不</b>另开内存。',
+          apply() { render({ line: 2, bFilled: true, bPtrText: '0x600', heapBVisible: false, wireBOn: true, danger: true, heapAState: 'is-active', v: '<span class="badge badge-warn">b.storage == a.storage（同一地址！）</span>' }); }
+        },
+        {
+          caption: '隐患①：执行 <code>b.storage[1] = 99</code> 只想改 <code>b</code>，可 <code>a</code> 的第 2 个元素也跟着变成 <code>99</code> —— 因为<b>两条指针指向同一块堆内存</b>。',
+          apply() { render({ line: 2, bFilled: true, bPtrText: '0x600', heapBVisible: false, wireBOn: true, danger: true, mutated: true, heapAState: 'is-changed', v: '<span class="badge badge-warn">改 b 即改 a：共享同一块内存</span>' }); }
+        },
+        {
+          caption: '隐患②：析构时各自 <code>delete[] storage</code> —— 同一块内存被<b>释放两次</b>（double free），另一指针变悬垂，程序崩溃。',
+          apply() { render({ line: 2, bFilled: true, bPtrText: '0x600', heapBVisible: false, wireBOn: true, danger: true, heapAState: 'is-err', objAErr: true, objBErr: true, v: '<span class="badge badge-err">double free → 悬垂指针 / 崩溃</span>' }); }
+        },
+        {
+          caption: '<b>修正：深拷贝</b>。自定义拷贝构造里 <code>storage = new double[size]</code> 另开一块独立内存（地址 0x700）。',
+          apply() { render({ line: 3, bFilled: true, bPtrText: '0x700', heapBVisible: true, wireBOn: true, danger: false, heapBState: 'is-active', v: '<span class="badge badge-mem">b 独立分配 @0x700</span>' }); }
+        },
+        {
+          caption: '逐元素复制 <code>storage[i] = a.storage[i]</code>：内容相同，但<b>各自独立</b>。改 <code>b</code> 不影响 <code>a</code>，析构各释放各的，安全。',
+          apply() { render({ line: 3, bFilled: true, bPtrText: '0x700', heapBVisible: true, wireBOn: true, danger: false, heapAState: 'is-ok', heapBState: 'is-ok', v: '<span class="badge badge-ok">两块独立内存：各释放各的 ✓</span>' }); }
+        }
+      ]
+    });
+  </script>
+</body>
+</html>

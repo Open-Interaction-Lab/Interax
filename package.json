@@ -1,0 +1,8 @@
+{
+  "name": "interax-open-source",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:sdk": "node --test tests/sdk.test.mjs examples/live-lecture/tests/demo_lecture.test.mjs"
+  }
+}

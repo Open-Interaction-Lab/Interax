@@ -1,0 +1,332 @@
+/* A blackboard: a deep green board, chalk-white writing and coloured chalk for emphasis. */
+:root {
+  --bg: #1d3a30;
+  --ink: #f2eee0;
+  --muted: #a8b9ad;
+  --accent: #f6d66b;
+  --accent-soft: rgba(246, 214, 107, .16);
+  --line: rgba(242, 238, 224, .26);
+  --card: #254a3d;
+  --chalk-blue: #9bd0ff;
+  --chalk-green: #a5e39a;
+  --chalk-red: #ff9f8e;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: var(--bg); }
+html { background: radial-gradient(120% 90% at 28% 18%, #26493d 0%, #1d3a30 55%, #17302a 100%); }
+body { background: transparent; }
+body {
+  color: var(--ink);
+  font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC",
+    "Source Han Sans SC", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+.lec { position: absolute; inset: 0; display: flex; flex-direction: column; padding: 40px 72px 44px; }
+.lec-head::before {
+  content: ""; display: block; width: 56px; height: 6px; margin-bottom: 14px;
+  border-radius: 3px; background: var(--accent);
+}
+.lec-head h1 { margin: 0; font-size: 46px; line-height: 1.2; font-weight: 700; }
+.lec-head .sub { margin: 10px 0 0; font-size: 24px; line-height: 1.4; color: var(--muted); }
+.lec-body {
+  flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: center;
+  gap: 18px; margin-top: 24px;
+}
+/* The host numbers pages by their place on the board, which a page added in the middle changes;
+   the number written into the page when it was made would then disagree with it. */
+.lec-no { display: none; }
+
+/* A point is one reveal step: a phrase on a card. */
+.pt {
+  display: flex; align-items: center; gap: 20px; padding: 20px 26px;
+  border: 1.5px solid var(--line); border-radius: 18px; background: var(--card);
+  font-size: 31px; line-height: 1.35; font-weight: 500;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .18);
+}
+.pt .mark { flex: none; width: 14px; height: 14px; border-radius: 50%; background: var(--accent); }
+.lec-steps .pt .mark {
+  width: 44px; height: 44px; display: grid; place-items: center;
+  color: var(--bg); font-size: 22px; font-weight: 700;
+}
+.n4 .pt { font-size: 28px; padding: 16px 24px; }
+.n5 .pt { font-size: 25px; padding: 12px 22px; }
+.n5 .lec-body { gap: 12px; }
+
+/* Text shares the page with a figure placed by the host in the right-hand slot. */
+.has-figure .lec-body { width: 560px; }
+.has-figure .pt { font-size: 27px; padding: 16px 22px; }
+.slot {
+  position: absolute; display: grid; place-items: center; border-radius: 22px;
+  border: 1.5px dashed var(--line); background: var(--card); color: var(--muted); font-size: 20px;
+}
+.slot-right { left: 672px; top: 168px; width: 536px; height: 472px; }
+/* A scene carries code and several things at once, and is read while the points are heard: it
+   gets more of the page than a figure does, and the points beside it a narrower column. */
+.slot-scene { left: 600px; top: 150px; width: 624px; height: 512px; }
+.has-scene .lec-body { width: 496px; }
+.has-scene .pt { font-size: 25px; padding: 14px 20px; }
+.has-scene .lead { font-size: 24px; }
+/* A question about a picture: the choices in one column beside it. */
+.lec-quiz.has-scene .qz-ask { font-size: 26px; }
+.lec-quiz.has-scene .qz-opts { grid-template-columns: 1fr; gap: 10px; }
+.lec-quiz.has-scene .qz-opt { min-height: 0; padding-top: 10px; padding-bottom: 10px; font-size: 22px; }
+.slot-full { left: 96px; top: 168px; width: 1088px; height: 440px; }
+.slot-wide { left: 448px; top: 150px; width: 760px; height: 500px; }
+.slot span::after { content: "…"; animation: lec-dots 1.4s steps(3, end) infinite; }
+@keyframes lec-dots { 0% { opacity: .2; } 100% { opacity: 1; } }
+
+/* Graphs and flowcharts the host draws itself: exact, and revealed a curve or a box at a time. */
+.chart {
+  position: absolute; border-radius: 22px; border: 1.5px solid var(--line);
+  background: var(--card); overflow: hidden;
+}
+.chart-right { left: 672px; top: 168px; width: 536px; height: 472px; }
+.chart-full { left: 96px; top: 168px; width: 1088px; height: 440px; }
+.chart svg { display: block; width: 100%; height: 100%; }
+.chart .is-hidden { transform: none; }
+.chart .grid { stroke: var(--line); stroke-width: 1; }
+.chart .axis { stroke: var(--ink); stroke-width: 2; }
+.chart .tick { fill: var(--muted); font-size: 17px; }
+.chart .axis-name { fill: var(--ink); font-size: 20px; font-style: italic; }
+.chart .curve { fill: none; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round; }
+.chart .is-current .curve { stroke-width: 6.5; }
+.chart .curve-name, .chart .mark-name, .chart .edge-name {
+  paint-order: stroke; stroke: var(--card); stroke-width: 6px; stroke-linejoin: round;
+}
+.chart .curve-name { font-size: 21px; font-weight: 700; }
+.chart .guide { stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 6 6; }
+.chart .mark { fill: var(--ink); }
+.chart .is-current .mark { fill: var(--accent); }
+.chart .mark-name { fill: var(--ink); font-size: 20px; font-weight: 600; }
+.chart .node rect { fill: var(--card); stroke: var(--ink); stroke-width: 2; }
+.chart .node text { fill: var(--ink); text-anchor: middle; font-weight: 600; }
+.chart .node.is-current rect { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 3; }
+.chart .edge { fill: none; stroke: var(--ink); stroke-width: 2; }
+.chart .arrow { fill: var(--ink); }
+.chart .edge-name { fill: var(--muted); font-size: 17px; text-anchor: middle; }
+.chart .ground { stroke: var(--ink); stroke-width: 3; }
+.chart .hatch { stroke: var(--muted); stroke-width: 1.5; }
+.chart .wedge { fill: var(--accent-soft); stroke: var(--ink); stroke-width: 2.5; stroke-linejoin: round; }
+.chart .angle { fill: none; stroke: var(--ink); stroke-width: 1.5; }
+.chart .angle-name { fill: var(--ink); font-size: 20px; }
+.chart .body { fill: rgba(155, 208, 255, .25); stroke: var(--ink); stroke-width: 2.5; }
+.chart .body-name { fill: var(--muted); font-size: 20px; }
+.chart .force { stroke-width: 4.5; stroke-linecap: round; }
+.chart .is-current .force { stroke-width: 7; }
+/* Circuits, lenses and light: symbols and rays the host draws from the page's own numbers. */
+.chart .wire { fill: none; stroke: var(--ink); stroke-width: 2.5; stroke-linejoin: round; }
+.chart .joint { fill: var(--ink); }
+.chart .part .gap { fill: var(--card); }
+.chart .part .shell { fill: var(--card); stroke: var(--ink); stroke-width: 2.5; }
+.chart .part .plate, .chart .part .lever { stroke: var(--ink); stroke-width: 2.5; stroke-linecap: round; }
+.chart .part .plate.short { stroke-width: 6; stroke-linecap: butt; }
+.chart .part .contact { fill: var(--card); stroke: var(--ink); stroke-width: 2; }
+.chart .part .sign { fill: none; stroke: var(--ink); stroke-width: 2; }
+.chart .part .meter { fill: var(--ink); font-size: 21px; font-weight: 700; text-anchor: middle; }
+.chart .part-name { fill: var(--ink); font-size: 19px; font-weight: 600; text-anchor: middle; }
+.chart .part.is-current .shell, .chart .part.is-current .plate, .chart .part.is-current .lever,
+.chart .part.is-current .sign { stroke: var(--accent); }
+.chart .part.is-current .part-name, .chart .part.is-current .meter { fill: var(--accent); }
+.chart .glass { fill: none; stroke: var(--chalk-blue); stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+.chart .spot { fill: var(--ink); }
+.chart .spot-name, .chart .given, .chart .medium-name { fill: var(--muted); font-size: 18px; }
+.chart .given { font-size: 19px; }
+.chart .thing { stroke: var(--ink); stroke-width: 4; }
+.chart .thing.back { stroke-dasharray: 7 6; }
+.chart .thing-name { fill: var(--ink); font-size: 19px; font-weight: 600; }
+.chart .ray { fill: none; stroke-width: 2.5; stroke-linejoin: round; }
+.chart .ray.back { stroke-width: 1.8; stroke-dasharray: 7 6; opacity: .75; }
+.chart .is-current .ray { stroke-width: 4; }
+.chart .is-current .ray.back { stroke-width: 2.4; }
+.chart .verdict { fill: var(--ink); font-size: 21px; font-weight: 700; }
+.chart .medium { fill: rgba(155, 208, 255, .22); }
+.chart .force-name {
+  font-size: 26px; font-weight: 700; font-style: italic;
+  paint-order: stroke; stroke: var(--card); stroke-width: 6px; stroke-linejoin: round;
+}
+.chart .pin { fill: var(--ink); }
+
+/* Title page */
+.lec-title { justify-content: center; padding: 72px 96px; overflow: hidden; }
+.lec-title .lec-body { display: none; }
+.lec-title .lec-head::before { width: 88px; height: 8px; margin-bottom: 30px; }
+.lec-title::after {
+  content: ""; position: absolute; right: -140px; bottom: -180px; width: 560px; height: 560px;
+  border-radius: 50%; background: var(--accent-soft); opacity: .7;
+}
+.lec-title .lec-head { position: relative; z-index: 1; }
+.lec-title .lec-head h1 { margin: 0; font-size: 82px; line-height: 1.15; }
+.lec-title .lec-head .sub { margin-top: 22px; font-size: 32px; }
+.lec-title .lec-no { display: none; }
+
+/* Comparison */
+.cols { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; }
+.col {
+  padding: 26px 30px; border: 1.5px solid var(--line); border-radius: 22px; background: var(--card);
+}
+.col h2 { margin: 0 0 14px; font-size: 30px; line-height: 1.3; color: var(--accent); }
+.col ul { margin: 0; padding: 0; list-style: none; }
+.col li { position: relative; padding-left: 24px; font-size: 27px; line-height: 1.55; }
+.col:has(li:nth-child(5)) li { font-size: 23px; line-height: 1.45; }
+.col li::before {
+  content: ""; position: absolute; left: 0; top: .62em; width: 10px; height: 10px;
+  border-radius: 50%; background: var(--line);
+}
+
+/* Formula */
+.fx {
+  align-self: center; max-width: 100%; padding: 30px 56px; border: 1.5px solid var(--line);
+  border-radius: 24px; background: var(--card); text-align: center;
+  font-family: "STIX Two Math", "Cambria Math", "Latin Modern Math", "Times New Roman", serif;
+  font-size: 66px; line-height: 1.25;
+}
+.has-figure .fx { align-self: stretch; padding: 24px 20px; font-size: 46px; }
+.lec-formula .pt { font-size: 26px; padding: 14px 22px; }
+
+/* Figure-led page: captions sit under the wide slot. */
+.lec-figure .lec-head h1 { font-size: 40px; }
+.lec-figure .lec-head .sub { margin-top: 6px; font-size: 22px; }
+.lec-figure .lec-body { flex-direction: row; flex-wrap: wrap; align-items: flex-end; justify-content: flex-start; gap: 12px; }
+.lec-figure .pt { font-size: 22px; padding: 8px 18px; border-radius: 999px; gap: 12px; }
+.lec-figure .pt .mark { width: 10px; height: 10px; }
+
+/* Demo-led page: like a figure-led page, the wide slot holds a live panel. */
+.lec-demo .lec-head h1 { font-size: 40px; }
+.lec-demo .lec-head .sub { margin-top: 6px; font-size: 22px; }
+.lec-demo .lec-body { flex-direction: row; flex-wrap: wrap; align-items: flex-end; justify-content: flex-start; gap: 12px; }
+.lec-demo .pt { font-size: 22px; padding: 8px 18px; border-radius: 999px; gap: 12px; }
+.lec-demo .pt .mark { width: 10px; height: 10px; }
+/* A demo with words beside it: the words in the left third, the live panel in the right two. */
+.lec-demo.has-side .lec-body {
+  flex-direction: column; flex-wrap: nowrap; align-items: stretch; justify-content: center;
+  width: 352px; gap: 14px;
+}
+.lec-demo.has-side .pt { font-size: 23px; line-height: 1.4; padding: 14px 18px; border-radius: 18px; }
+.lec-demo.has-side .pt .mark { width: 12px; height: 12px; }
+
+/* Code walkthrough: the program on the left, its state after the current step on the right. */
+.lec-code .lec-head h1 { font-size: 40px; }
+.lec-code .lec-body {
+  display: grid; grid-template-columns: 640px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr);
+  align-items: start; gap: 22px; margin-top: 18px;
+}
+.code {
+  overflow: hidden; padding: 14px 0; border: 1.5px solid var(--line); border-radius: 18px;
+  background: var(--card);
+  font: var(--code-size, 17px)/1.5 ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+}
+.ln { display: flex; padding-right: 16px; border-left: 4px solid transparent; white-space: pre; }
+.ln .no { flex: none; width: 2.8em; padding-right: 1em; text-align: right; color: var(--muted); }
+.ln code { font: inherit; }
+.ln.on { border-left-color: var(--accent); background: var(--accent-soft); }
+.tk-k { color: var(--accent); font-weight: 600; }
+.tk-s { color: var(--chalk-green); }
+.tk-n { color: var(--chalk-blue); }
+.tk-c { color: #8fa397; font-style: italic; }
+.run { min-width: 0; }
+.st { display: flex; flex-direction: column; gap: 12px; }
+.st[hidden] { display: none; }
+.idle { margin: 0; padding: 18px; border: 1.5px dashed var(--line); border-radius: 14px; color: var(--muted); font-size: 20px; }
+.pane { display: flex; flex-direction: column; gap: 8px; }
+.pane-title { font-size: 16px; font-weight: 700; letter-spacing: .1em; color: var(--muted); }
+.fr, .obj { padding: 8px 12px 10px; border: 1.5px solid var(--line); border-radius: 14px; background: var(--card); }
+.fr.top { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.pane:has(.obj) { flex-direction: row; flex-wrap: wrap; }
+.pane:has(.obj) .pane-title { flex-basis: 100%; }
+.fn { margin-bottom: 4px; font: 600 17px ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; color: var(--accent); }
+.fn small { font-weight: 400; color: var(--muted); }
+.var {
+  display: flex; justify-content: space-between; gap: 18px; padding: 2px 8px; border-radius: 8px;
+  font: 17px/1.5 ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
+.var.chg { background: rgba(246, 214, 107, .28); }
+.vn { color: var(--muted); }
+.ref { padding: 0 9px; border-radius: 999px; background: rgba(155, 208, 255, .2); color: var(--chalk-blue); }
+.ref::before { content: "→ "; }
+.nil { color: var(--muted); }
+.cell { display: inline-block; min-width: 1.7em; margin-left: -1.5px; padding: 0 5px; border: 1.5px solid var(--line); text-align: center; background: rgba(255, 255, 255, .06); }
+.out {
+  margin: 0; max-height: 92px; overflow: hidden; padding: 8px 14px; border-radius: 12px;
+  background: #12261f; color: var(--ink); white-space: pre-wrap;
+  font: 16px/1.45 ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
+.stepper {
+  position: absolute; top: 58px; right: 72px; display: none; align-items: center; gap: 10px;
+  font-size: 17px; color: var(--muted);
+}
+.lec-browse .stepper { display: flex; }
+.stepper button {
+  width: 38px; height: 34px; border: 1.5px solid var(--line); border-radius: 10px;
+  background: var(--card); color: var(--ink); font-size: 15px; cursor: pointer;
+}
+
+/* Reveal: hidden until its step, emphasised while it is being explained. */
+[data-step] { transition: opacity .45s ease, transform .45s ease, border-color .3s ease, box-shadow .3s ease; }
+html:not(.lec-ready) [data-step] { opacity: 0; }
+.is-hidden { opacity: 0 !important; transform: translateY(12px); pointer-events: none; }
+.pt.is-current, .col.is-current, .fx.is-current {
+  border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft);
+}
+
+/* Typeset formulas are inline SVG measured in em, so they follow the text size around them. */
+.mx { display: inline-block; overflow: visible; fill: currentColor; }
+.mx-keep { white-space: nowrap; }
+.mx text { font-family: inherit; }
+.mx-raw { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; font-size: .72em; }
+.fx .mx { display: block; margin: 0 auto; }
+
+/* An exact statement: a definition, a theorem or a law. */
+.lead {
+  display: flex; align-items: baseline; gap: 18px; padding: 16px 26px;
+  border-left: 6px solid var(--accent); border-radius: 6px 18px 18px 6px;
+  background: var(--accent-soft); font-size: 27px; line-height: 1.45;
+}
+.lead-label { flex: none; color: var(--accent); font-weight: 700; }
+.lead.is-current { box-shadow: 0 0 0 4px var(--accent-soft); }
+.lec-derive .lead { align-self: stretch; }
+
+/* Derivation: one formula per row, the reason for the step beside it. */
+.lec-derive .lec-body { align-items: center; gap: 8px; margin-top: 20px; }
+.dv {
+  display: grid; grid-template-columns: var(--dv-col, 640px) 300px; align-items: center;
+  column-gap: 40px; padding: 10px 22px; border: 1.5px solid transparent; border-radius: 16px;
+}
+.no-notes .dv { grid-template-columns: var(--dv-col, 940px); }
+.dv-math { font-size: var(--dv-size, 34px); line-height: 1; }
+.dv-math .mx { display: block; }
+.dv-note { font-size: 22px; line-height: 1.36; color: var(--muted); }
+.dv.is-current { border-color: var(--accent); background: var(--card); box-shadow: 0 0 0 4px var(--accent-soft); }
+.dv.is-current .dv-note { color: var(--ink); }
+
+/* Quiz: one question, its choices as buttons, and the verdict on the choice just picked. */
+.lec-quiz .lec-body { justify-content: flex-start; gap: 0; margin-top: 18px; }
+.qz { display: flex; flex-direction: column; gap: 18px; min-height: 0; }
+.qz-ask { margin: 0; font-size: 32px; line-height: 1.4; font-weight: 600; }
+.qz-opts { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.qz-opts.n3 { grid-template-columns: 1fr; gap: 12px; }
+.qz-opt {
+  display: flex; align-items: center; gap: 18px; min-height: 84px; padding: 14px 22px;
+  border: 2px solid var(--line); border-radius: 18px; background: var(--card); color: var(--ink);
+  font: inherit; font-size: 28px; line-height: 1.3; font-weight: 500; text-align: left;
+  cursor: pointer; transition: border-color .15s, background .15s, transform .1s;
+}
+.qz-opts.n3 .qz-opt { min-height: 70px; }
+.qz-opt:hover { border-color: var(--accent); }
+.qz-opt:active { transform: scale(.985); }
+.qz-key {
+  flex: none; width: 46px; height: 46px; display: grid; place-items: center; border-radius: 50%;
+  background: var(--accent-soft); color: var(--accent); font-size: 24px; font-weight: 700;
+}
+.qz-opt.is-wrong { border-color: var(--chalk-red); background: rgba(255, 159, 142, .16); color: #ffcabf; }
+.qz-opt.is-wrong .qz-key { background: var(--chalk-red); color: var(--bg); }
+.qz-opt.is-right { border-color: var(--chalk-green); background: rgba(165, 227, 154, .16); color: #cff3c8; }
+.qz-opt.is-right .qz-key { background: var(--chalk-green); color: var(--bg); }
+.qz.is-solved .qz-opt { cursor: default; }
+.qz.is-solved .qz-opt:not(.is-right):not(.is-wrong) { opacity: .55; }
+.qz-verdict {
+  margin: 0; min-height: 92px; padding: 16px 22px; border-radius: 16px;
+  background: rgba(242, 238, 224, .07); color: var(--muted); font-size: 25px; line-height: 1.45;
+}
+.qz-verdict.is-wrong { background: rgba(255, 159, 142, .16); color: #ffcabf; }
+.qz-verdict.is-right { background: rgba(165, 227, 154, .16); color: #cff3c8; }
+.qz.is-solved .qz-opt { pointer-events: none; }
