@@ -1,5 +1,5 @@
 import {
-  displayKey, HtmlDisplays, PageCache, pageRenderKey, resourceBase,
+  displayKey, fitViewport, HtmlDisplays, PageCache, pageRenderKey, resourceBase,
   type HtmlPage, type HtmlPageLocation, type HtmlUpdate,
 } from "./renderable-html";
 import type { mountVoiceShell } from "./shell/shell-view";
@@ -124,7 +124,7 @@ export function mountHtmlDisplay(
     if (!frame || !hostWidth || !hostHeight) return;
     const current = state.current;
     const page = current?.data.pages.find((p) => p.id === current.selected);
-    const { width, height } = page?.viewport ?? { width: hostWidth, height: hostHeight };
+    const { width, height } = fitViewport(page?.viewport, hostWidth, hostHeight);
     const ratio = Math.min(hostWidth / width, hostHeight / height);
     frame.style.width = `${width}px`;
     frame.style.height = `${height}px`;
@@ -182,7 +182,25 @@ export function mountHtmlDisplay(
         const authored = doc.querySelector("base[href]")?.getAttribute("href") ?? null;
         const base = doc.createElement("base");
         base.href = resourceBase(authored, page.baseUri);
-        doc.head.prepend(base);
+        const fragments = doc.createElement("script");
+        fragments.textContent = `document.addEventListener("click", event => {
+          const link = event.target instanceof Element
+            ? event.target.closest('a[href^="#"], area[href^="#"]')
+            : null;
+          if (!link) return;
+          event.preventDefault();
+          const raw = link.getAttribute("href").slice(1);
+          let fragment = raw;
+          try { fragment = decodeURIComponent(raw); } catch { /* Match a literal percent sign. */ }
+          if (!fragment) {
+            window.scrollTo(0, 0);
+            return;
+          }
+          const target = document.getElementById(fragment)
+            || document.getElementsByName(fragment)[0];
+          target?.scrollIntoView();
+        }, true);`;
+        doc.head.prepend(fragments, base);
 
         const replacement = document.createElement("iframe");
         replacement.setAttribute("sandbox", "allow-scripts");

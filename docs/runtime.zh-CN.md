@@ -6,7 +6,7 @@
 
 ## 安装框架
 
-以下命令均在仓库根目录运行。两种部署方式都需要 Linux x86_64、Python 3.12、uv 0.11.7 和 Node.js 22.18 及以上版本（含 npm）。
+以下命令均在仓库根目录运行。两种部署方式都需要 Linux x86_64、Python 3.12、uv 0.11.7～0.14.x 和 Node.js 22.18 及以上版本（含 npm）。运行 `install-cpu.sh` 前，请从 [Node.js 官方下载页](https://nodejs.org/en/download)或版本管理器安装 Node.js。
 
 | 部署方式 | 系统依赖 |
 | --- | --- |
@@ -19,6 +19,14 @@
 sudo apt-get install curl ffmpeg libc-bin libsndfile1
 sudo apt-get install sox g++  # 仅本机 GPU 需要
 ```
+
+### 轻量安装
+
+以下模式使用 Python 3.12 和上文的 uv 版本范围，并保留已有的 `interax.toml`。切换模式会执行 `uv sync --locked`，可能移除其他模式安装的可选依赖。
+
+- `./scripts/install.sh --profile backend` 只安装 A2A 扩展，首次运行会复制 [backend-a2a.toml](../config/presets/backend-a2a.toml)。设置 `DEEPSEEK_API_KEY` 后，按 [A2A 示例](../src/a2a_adapters/README.zh-CN.md#快速开始)启动和调用。此模式无需 Node.js 或 GPU。
+- `./scripts/install.sh --profile voice-api` 安装 Voice 和 A2A 扩展，构建浏览器前端，跳过 VoiceMem、GPU 安装和 ASR 探测。默认使用[百炼预设](../config/presets/voice-api-bailian.toml)。如需 [OpenAI Live](../config/presets/voice-api-openai-live.toml)，先运行 `python3 scripts/configure.py --preset openai-live --no-memory`。设置下表中的环境变量后，运行 `./scripts/start-interax.sh`。
+- 如需保留 CPU 安装脚本的 ASR 探测和开发依赖，生成预设时加 `--no-memory`，再执行 `./scripts/install-cpu.sh --skip-memory`。安装参数只跳过记忆依赖和权重下载，不修改运行配置。
 
 ## 生成 interax.toml
 
@@ -101,6 +109,10 @@ python3 scripts/configure.py --preset cloud-bailian
 
 完整安装脚本会准备全部三项服务。如需单独安装，运行 `./scripts/install-gpu.sh all`，或将 `all` 换成 `asr`、`tts` 或 `voxturn`。VoxTurn 权重采用 CC BY-NC 4.0 许可。商用时请在 `[turn]` 中选择 `eot = "smartturn"` 和 `barge_in = "lexicon"`，跳过 VoxTurn。
 
+安装脚本会检查 Linux x86_64 主机的 NVIDIA 驱动版本，CUDA 13 需要 580 或更高版本。设置 `MODEL_SOURCE=modelscope` 可从 ModelScope 下载 Qwen 权重。VoxTurn 权重仍从 Hugging Face 下载。
+
+单卡运行 `./scripts/model-services/start-gpu-single.sh 0`，启动静态显存比例为 0.3 的 ASR 和 TTS CustomVoice。在 `[turn]` 中设置 `eot = "smartturn"` 和 `barge_in = "lexicon"`，或在显存和许可允许时加 `--with-voxturn`。服务启动后，运行 `.venv/bin/python scripts/model-services/bench-latency.py --config interax.toml`，检查服务健康状态、ASR 会话建立耗时和 TTS 首包延迟。
+
 分别在三个终端启动服务。GPU 编号 0、1、2 仅为示例，请按可用显存调整。如果一张卡的显存足以同时运行三个服务，三个命令都可使用 0。
 
 ```bash
@@ -162,7 +174,7 @@ health_url = "http://127.0.0.1:8000/health"
 language = "auto"
 ```
 
-使用分段转写服务时，将整个 `[asr]` 配置段替换为以下内容。`base_url` 包含 `/v1`，`model` 选择已部署的模型；`language` 留空可自动检测，需要限制单语时填写 ISO 语言代码。
+使用分段转写服务时，将整个 `[asr]` 配置段替换为以下内容。`base_url` 包含 `/v1`，`model` 选择已部署的模型。`language` 可填默认的 ISO 语言代码。Voice 建立连接时优先使用会话语言。
 
 ```toml
 [asr]

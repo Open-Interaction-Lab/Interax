@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 from typing import Any, cast
 
@@ -38,6 +39,30 @@ async def test_http_selects_text_session_root(tmp_path: Path, agent_type: str) -
         await service.close()
 
 
+async def test_skill_catalog_ignores_only_removed_skill_cache(tmp_path: Path) -> None:
+    root = tmp_path / "skills"
+    shutil.copytree("skills/live-slides", root / "live-slides")
+    service = SessionService(root_config(), skill_root=root, workspace_parent=tmp_path / "work")
+    try:
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=create_app(service)), base_url="http://harness"
+        ) as client:
+            clean = await client.get("/v1/skills")
+            assert clean.status_code == 200
+            assert [skill["name"] for skill in clean.json()["skills"]] == ["live-slides"]
+            removed = root / "retired"
+            cache = removed / "__pycache__"
+            cache.mkdir(parents=True)
+            (cache / "example.cpython-312.pyc").touch()
+            upgraded = await client.get("/v1/skills")
+            assert upgraded.status_code == 200
+            assert upgraded.json() == clean.json()
+            (removed / "SKILL.md").write_text("invalid declaration", encoding="utf-8")
+            assert (await client.get("/v1/skills")).status_code == 400
+    finally:
+        await service.close()
+
+
 async def test_http_commands_and_read_only_observation(tmp_path: Path) -> None:
     service = SessionService(root_config(), skill_root="skills", workspace_parent=tmp_path)
     app = create_app(service, token="test-token", origins=("https://frontend.test",))
@@ -62,7 +87,8 @@ async def test_http_commands_and_read_only_observation(tmp_path: Path) -> None:
             assert preflight.headers["cache-control"] == "no-store"
             assert preflight.headers["x-content-type-options"] == "nosniff"
             catalog = await client.get("/v1/skills")
-            assert len(catalog.json()["skills"]) == 3
+            assert catalog.status_code == 200
+            assert [skill["name"] for skill in catalog.json()["skills"]] == ["live-slides"]
             response = await client.post("/v1/sessions", json={"skill": "live-slides"})
             assert response.status_code == 201
             descriptor = response.json()

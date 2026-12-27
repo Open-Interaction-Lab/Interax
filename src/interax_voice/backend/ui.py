@@ -5,6 +5,7 @@ out the content that has its own message, and a page's HTML is sent once and nam
 """
 
 import hashlib
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -17,11 +18,13 @@ from interax_voice.backend.interface import (
     OperationResolved,
     TaskUpdated,
 )
-from interax_voice.backend.protocol import state_name
+from interax_voice.backend.protocol import task_result
 from interax_voice.backend.renderable_html import HTML_EXTENSION, HtmlUpdated, RenderableHtml
 
 # Artifacts the browser gets through a message of their own, or does not show at all.
 _SEPARATE = frozenset({HTML_EXTENSION})
+# Match PageCache in web/src/renderable-html.ts. Only inline HTML changes the FIFO.
+_PAGE_CAPACITY = 400
 
 
 def task_summary(task: dict[str, Any], separate: frozenset[str] = _SEPARATE) -> dict[str, Any]:
@@ -51,7 +54,7 @@ class RtviBackendBridge:
         self.backend, self.html, self.emit = backend, html, emit
         self.separate = _SEPARATE | frozenset(separate_extensions)
         # Keys of the page HTML this connection has already been sent.
-        self._sent_pages: set[str] = set()
+        self._sent_pages: OrderedDict[str, None] = OrderedDict()
         self._backend_subscription: Subscription[BackendEvent] | None = None
         self._html_subscription: Subscription[HtmlUpdated] | None = None
 
@@ -83,22 +86,17 @@ class RtviBackendBridge:
             )
         elif isinstance(event, OperationResolved) and event.method == "send_message":
             if event.result is None:
-                return
-            if event.result["kind"] == "message":
+                if event.error_result is None:
+                    return
+                result = event.error_result
+            elif event.result["kind"] == "message":
                 result = {
                     "status": "result",
                     "agent": event.agent,
                     "message": event.result["message"],
                 }
             else:
-                task = event.result["task"]
-                result = {
-                    "status": "accepted",
-                    "agent": event.agent,
-                    "context_id": task["contextId"],
-                    "task_id": task["id"],
-                    "task_state": state_name(task),
-                }
+                result = task_result(event.agent, event.result["task"], submission=True)
             await self.emit(
                 {"type": "a2a_submission", "toolCallId": event.operation_id, "result": result}
             )
@@ -111,26 +109,26 @@ class RtviBackendBridge:
         }
         if event.error is not None:
             message.update(type="renderable_html_error", message=event.error)
-        else:
-            message.update(type="renderable_html", data=self._pages_once(event.data or {}))
-        await self.emit(message)
+            await self.emit(message)
+            return
 
-    def _pages_once(self, data: dict[str, Any]) -> dict[str, Any]:
-        """The collection with each page's HTML included only the first time it is sent.
-
-        Every page carries ``htmlKey``, a digest of its HTML. The page keeps what it received
-        under that key, so a page that did not change is named instead of sent again: one
-        changed page no longer resends the whole collection.
-        """
+        assert event.data is not None
+        # Subscription retries the whole event on failure. Commit only delivered keys.
+        sent = self._sent_pages.copy()
         pages = []
-        for page in data.get("pages", []):
+        for page in event.data["pages"]:
             key = hashlib.sha256(page["html"].encode()).hexdigest()[:20]
             entry = {**page, "htmlKey": key}
-            if key in self._sent_pages:
+            if key in sent:
                 del entry["html"]
-            self._sent_pages.add(key)
+            else:
+                sent[key] = None
+                if len(sent) > _PAGE_CAPACITY:
+                    sent.popitem(last=False)
             pages.append(entry)
-        return {**data, "pages": pages}
+        message.update(type="renderable_html", data={**event.data, "pages": pages})
+        await self.emit(message)
+        self._sent_pages = sent
 
     async def flush(self) -> None:
         if self._backend_subscription is not None:

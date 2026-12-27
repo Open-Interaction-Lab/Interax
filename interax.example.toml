@@ -30,7 +30,7 @@ port = 8081
 provider = "qwen_realtime"
 url = "http://127.0.0.1:8000/v1/realtime/sessions"
 health_url = "http://127.0.0.1:8000/health"
-# Detect the spoken language independently of the conversation language.
+# Voice uses the selected session language. This default applies without a session hint.
 language = "auto"
 
 # Local CustomVoice service started by ./scripts/start-tts.sh with built-in Vivian.
@@ -247,7 +247,9 @@ reader = ""
 material_chars = 12000
 # The courses a learner can load on the page, each as { id = "cs1501", title = "C++ 程序设计" }.
 # The id is the one the lecture clips carry in their course field.
-courses = []
 # The folder of the lecture clips, when this server can read it: the page then lists each
 # course's animations and plays one on a click.
-# clips = "examples/live-lecture/skills/live-lecture/clips"
+clips = "examples/live-lecture/skills/live-lecture/clips"
+[[lecture.courses]]
+id = "cs1501"
+title = "C++ 程序设计"

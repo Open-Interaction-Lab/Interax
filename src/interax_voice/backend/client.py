@@ -13,7 +13,7 @@ from a2a.client import Client, ClientConfig, ClientFactory
 from a2a.client.card_resolver import A2ACardResolver
 from a2a.client.errors import A2AClientError, A2AClientTimeoutError
 from a2a.types import a2a_pb2 as pb
-from a2a.utils.errors import InternalError, InvalidAgentResponseError
+from a2a.utils.errors import InternalError, InvalidAgentResponseError, UnsupportedOperationError
 from google.protobuf.json_format import MessageToDict, ParseDict
 from loguru import logger
 
@@ -24,6 +24,7 @@ from interax_voice.backend.protocol import (
     SendMessageTimeoutError,
     message_ids,
     state_name,
+    submission_snapshot,
     validate_task_reference,
 )
 
@@ -44,17 +45,27 @@ class A2AConnection:
         update: Update,
         event: Event,
         *,
+        stream_http: httpx.AsyncClient | None = None,
         tracks_context: Callable[[str, str], bool] | None = None,
         on_context_created: Callable[[str, str], None] | None = None,
     ):
         self.name, self.http, self.card = name, http, card
+        self.stream_http = stream_http
         self.config, self.update, self.event = config, update, event
         self.tracks_context = tracks_context
         self.on_context_created = on_context_created
         self.client: Client = ClientFactory(
             ClientConfig(httpx_client=http, streaming=True, polling=True)
         ).create(card)
-        # Sending is unary and returns immediately; subscription uses the streaming client.
+        # Dedicated streaming client when a separate stream_http (read=None) is supplied.
+        self.subscriber: Client | None = (
+            ClientFactory(
+                ClientConfig(httpx_client=stream_http, streaming=True, polling=True)
+            ).create(card)
+            if stream_http is not None
+            else None
+        )
+        # Sending is unary and returns immediately; unary reads keep bounded timeouts.
         self.sender: Client = ClientFactory(
             ClientConfig(httpx_client=http, streaming=False, polling=True)
         ).create(card)
@@ -191,6 +202,14 @@ class A2AConnection:
                             InvalidAgentResponseError,
                         ) as recovery_error:
                             raise SendMessageTimeoutError(outgoing.message_id) from recovery_error
+                    except (InternalError, A2AClientError) as error:
+                        # The SDK wraps a lost connection in A2AClientError. HTTP rejections
+                        # still propagate as failures. Neither case authorizes a second send.
+                        if isinstance(error, A2AClientError) and not isinstance(
+                            error.__cause__, httpx.TransportError
+                        ):
+                            raise
+                        raise SendMessageTimeoutError(outgoing.message_id) from error
                     if response.HasField("message"):
                         message_data = MessageToDict(response.message)
                         validate_task_reference(message_data, context_id=context_id)
@@ -213,6 +232,8 @@ class A2AConnection:
                     raise ValueError(f"Unknown A2A method: {method}")
                 snapshot = MessageToDict(task)
                 validate_task_reference(snapshot, task_id=task_id, context_id=context_id)
+                if method == "send_message":
+                    snapshot = submission_snapshot(snapshot, self.snapshots.get(snapshot["id"]))
                 self.unobserved.discard(snapshot["id"])
                 await self._store(snapshot)
                 return {"kind": "task", "task": snapshot}
@@ -229,10 +250,11 @@ class A2AConnection:
                     # a stream's own initial snapshot is a safe baseline for its deltas.
                     if streaming:
                         baseline = None
+                        subscriber = self.subscriber or self.client
                         async with aclosing(
                             cast(
                                 AsyncGenerator[pb.StreamResponse, None],
-                                self.client.subscribe(pb.SubscribeToTaskRequest(id=task_id)),
+                                subscriber.subscribe(pb.SubscribeToTaskRequest(id=task_id)),
                             )
                         ) as stream:
                             async for event in stream:
@@ -268,9 +290,23 @@ class A2AConnection:
                         return
                     delay = self.config.poll_interval_s
                 except Exception as error:
-                    logger.warning(
-                        "A2A {} task {} sync failed: {}", self.name, task_id, type(error).__name__
-                    )
+                    try:
+                        task = await self.client.get_task(pb.GetTaskRequest(id=task_id))
+                        if task.id != task_id:
+                            raise ValueError("GetTask returned another Task")
+                        if not await self._store(MessageToDict(task)):
+                            return
+                        if state_name(self.snapshots[task_id]) in TERMINAL:
+                            return
+                    except Exception:
+                        pass
+                    if not isinstance(error, UnsupportedOperationError):
+                        logger.warning(
+                            "A2A {} task {} sync failed: {}",
+                            self.name,
+                            task_id,
+                            type(error).__name__,
+                        )
                     await self.event(
                         {
                             "type": "a2a_connection",
@@ -282,16 +318,6 @@ class A2AConnection:
                     # A broken stream cannot be resumed from its last delta. The next
                     # iteration obtains a new baseline; it never marks the Task failed.
                     delay = min(max(delay * 2, 1.0), 30.0)
-                    try:
-                        task = await self.client.get_task(pb.GetTaskRequest(id=task_id))
-                        if task.id != task_id:
-                            raise ValueError("GetTask returned another Task")
-                        if not await self._store(MessageToDict(task)):
-                            return
-                        if state_name(self.snapshots[task_id]) in TERMINAL:
-                            return
-                    except Exception:
-                        pass
                 await asyncio.sleep(delay)
         finally:
             self.workers.pop(task_id, None)
@@ -302,7 +328,11 @@ class A2AConnection:
         self.closed = True
         await self._stop_workers()
         await self.sender.close()
+        if self.subscriber is not None:
+            await self.subscriber.close()
         await self.client.close()
+        if self.stream_http is not None:
+            await self.stream_http.aclose()
         await self.http.aclose()
 
 
@@ -369,6 +399,7 @@ class AgentRegistry:
                     raise ValueError(f"Agent {name} credential is not configured")
                 headers["Authorization"] = f"Bearer {token}"
             http = httpx.AsyncClient(headers=headers, timeout=self.config.timeout_s)
+            stream_http: httpx.AsyncClient | None = None
             try:
                 card = await A2ACardResolver(http, settings.url).get_agent_card()
                 extensions = {e.uri for e in card.capabilities.extensions}
@@ -378,6 +409,12 @@ class AgentRegistry:
                 if unsupported:
                     raise ValueError("Agent requires unsupported extensions")
                 http.headers["A2A-Extensions"] = ",".join(sorted(extensions & self.extensions))
+                # Long-lived SSE subscriptions keep connect/write/pool timeouts but disable read
+                # timeouts so silent stretches or proxy ping buffering do not sever healthy streams.
+                stream_http = httpx.AsyncClient(
+                    headers=dict(http.headers),
+                    timeout=httpx.Timeout(self.config.timeout_s, read=None),
+                )
                 connection = A2AConnection(
                     name,
                     http,
@@ -385,10 +422,13 @@ class AgentRegistry:
                     self.config,
                     self.update,
                     self.event,
+                    stream_http=stream_http,
                     tracks_context=self.tracks_context,
                     on_context_created=self.on_context_created,
                 )
             except BaseException:
+                if stream_http is not None:
+                    await stream_http.aclose()
                 await http.aclose()
                 raise
             self.connections[name] = connection

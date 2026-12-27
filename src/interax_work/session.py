@@ -94,13 +94,20 @@ class CodingSession:
 
     def _add_plan(self, items: Sequence[_PlanItem]) -> StatusDocument:
         """Persist the planner's validated DAG batch."""
-        self._validate_new_items(items)
-        return self.store.update(lambda document: {"plan_items": (*document.plan_items, *items)})
+        return self._revise_plan(items, ())
 
     def _revise_plan(self, items: Sequence[_PlanItem], supersede: Sequence[str]) -> StatusDocument:
         self._validate_new_items(items)
 
         def change(document: StatusDocument) -> dict[str, Any]:
+            # Independent planners share the workspace, so validate against each request's state.
+            ended_requests = {
+                request.request_id
+                for request in document.request_history
+                if request.state in {"completed", "failed", "cancelled", "superseded"}
+            }
+            if not ended_requests.isdisjoint(item.request_id for item in items):
+                raise ValueError("Cannot admit plan items for a terminal request")
             by_id = {item.id: item for item in document.plan_items}
             selected = set(supersede)
             if any(
@@ -433,27 +440,25 @@ class CodingSession:
         """Stop accepting new work; already-running atomic items finish first."""
         return self.store.update(lambda _: {"stop_requested": True})
 
-    def recover_interrupted(self) -> StatusDocument:
-        """Require an explicit decision before replaying a possibly side-effecting item."""
-        with self.run_lease():
-            return self._recover_interrupted()
+    def recover_interrupted(self, *, cancel_pending: bool = False) -> StatusDocument:
+        """Require explicit retry for interrupted items and, on cancellation, queued items."""
+        reason = "Work cancelled" if cancel_pending else "Interrupted execution"
 
-    def _recover_interrupted(self) -> StatusDocument:
         def change(document: StatusDocument) -> dict[str, Any]:
             items = tuple(
                 _PlanItem.model_validate(
                     {
                         **item.model_dump(),
                         "status": "pending",
-                        "last_error": (
-                            "Interrupted execution; inspect changes before explicit retry"
-                        ),
+                        "last_error": item.last_error
+                        or f"{reason}; inspect changes before explicit retry",
                         "requires_retry": True,
                         "finished_at": utc_now(),
                         "updated_at": utc_now(),
                     }
                 )
                 if item.status == "processing"
+                or (cancel_pending and item.status == "pending" and not item.requires_retry)
                 else item
                 for item in document.plan_items
             )
@@ -478,7 +483,8 @@ class CodingSession:
                 ),
             }
 
-        return self.store.update(change)
+        with self.run_lease():
+            return self.store.update(change)
 
     def retry(self, item_id: str) -> StatusDocument:
         with self.run_lease():

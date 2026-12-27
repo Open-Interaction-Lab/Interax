@@ -33,14 +33,19 @@ export function mountSettingsPanel(): SettingsPanel {
     input.max = String(spec.max);
     input.step = String(spec.step);
     const fromUrl = search.get(spec.key);
-    if (fromUrl !== null && fromUrl.trim() !== "" && inRange(spec, Number(fromUrl)) &&
-        (spec.key !== "voxturn_barge_consecutive" || Number.isInteger(Number(fromUrl)))) {
+    if (fromUrl !== null && fromUrl.trim() !== "" && inRange(spec, Number(fromUrl))) {
       locked.add(spec.key);
       input.value = String(Number(fromUrl));
       input.disabled = true;
       input.title = `地址里的 ${spec.key} 参数优先`;
     } else {
-      input.value = localStorage.getItem(`turn-setting-${spec.key}`) ?? "";
+      const stored = localStorage.getItem(`turn-setting-${spec.key}`);
+      if (stored !== null && stored.trim() !== "" && inRange(spec, Number(stored))) {
+        input.value = String(Number(stored));
+      } else {
+        input.value = "";
+        if (stored !== null) localStorage.removeItem(`turn-setting-${spec.key}`);
+      }
     }
     input.addEventListener("change", () => {
       const value = Number(input.value);

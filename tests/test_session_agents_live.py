@@ -132,7 +132,10 @@ async def test_deepseek_agent_replaces_scene_and_restores_hidden_content(
     tmp_path: Path, record_property: Any
 ) -> None:
     example = load_skill_example(
-        ROOT / "skills", "animation", load_config(ROOT / "interax.toml"), workspace_parent=tmp_path
+        ROOT / "skills",
+        "live-slides",
+        load_config(ROOT / "interax.toml"),
+        workspace_parent=tmp_path,
     )
     agent = example.initialize()
     metrics: list[dict[str, float]] = []

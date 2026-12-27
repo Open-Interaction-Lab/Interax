@@ -17,6 +17,8 @@ Qwen3-ASR、Qwen3-TTS CustomVoice（基于 SGLang-Omni 0.1.9）和 VoxTurn 轮�
 
 ## 安装与启动
 
+安装脚本检查 Linux x86_64 和 NVIDIA 驱动版本（至少 580）。[单卡启动与延迟检查](../../docs/runtime.zh-CN.md#启动本地-gpu-模型)使用 `./scripts/model-services/start-gpu-single.sh 0` 同时启动 ASR 和 CustomVoice。加 `--with-voxturn` 可一并启动 VoxTurn。
+
 环境安装、权重、远程节点配置、端口分配和健康检查见[运行指南](../../docs/runtime.zh-CN.md)。`scripts/install-gpu.sh` 只创建 `.venv-omni` 并准备 GPU 权重，不触碰 CPU `.venv`。三个服务脚本各自在前台运行对应服务；ASR 脚本同时启动本机 SGLang WebSocket 后端与 HTTP/SSE 适配器；底层环境配置由 `scripts/model-services/omni-serving/` 共用。
 
 `OMNI_PYTHON` 指定服务解释器。`env.sh` 从该解释器获取 site-packages 路径，在对应环境下创建 `cuda-home`，设置 CUDA 工具链；具体兼容处理见下文“CUDA 13 运行环境排障”。

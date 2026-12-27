@@ -10,7 +10,13 @@ from typing import Any
 from interax_voice.backend.client import AgentRegistry
 from interax_voice.backend.config import A2AConfig
 from interax_voice.backend.events import EventSource, Subscription
-from interax_voice.backend.protocol import message_ids, state_name, validate_task_reference
+from interax_voice.backend.protocol import (
+    message_ids,
+    operation_error,
+    state_name,
+    submission_snapshot,
+    validate_task_reference,
+)
 
 
 @dataclass(frozen=True)
@@ -36,6 +42,7 @@ class OperationResolved:
     method: str
     result: dict[str, Any] | None
     error_type: str | None = None
+    error_result: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -233,7 +240,8 @@ class BackendInterface:
         Additional metadata is merged by key while preserving the message's skill.
         An explicit skill selects the Agent Card skill to use. Embedded context/task
         IDs must agree with explicit arguments. The transport generates missing message IDs.
-        A timeout may raise SendMessageTimeoutError with the original wire message_id.
+        If a timeout, disconnect or server error leaves acceptance unconfirmed,
+        SendMessageTimeoutError carries the original wire message_id.
         Omitting both IDs creates new work; its returned context is automatically tracked.
         Explicit IDs never expand the tracking scope. A supplied context must match
         the returned result; a task/context pair is verified before sending.
@@ -313,7 +321,11 @@ class BackendInterface:
             ):
                 self.track_context(agent, data["contextId"])
             if result["kind"] == "task":
-                await self._update_task(agent, result["task"])
+                if method == "send_message":
+                    previous = self._tasks.get((agent, data["id"]))
+                    data = submission_snapshot(data, previous.task if previous else None)
+                    result = {"kind": "task", "task": data}
+                await self._update_task(agent, data)
         except Exception as error:
             context_id = arguments.get("context_id")
             if (
@@ -323,7 +335,14 @@ class BackendInterface:
                 or (method == "send_message" and not (context_id or arguments.get("task_id")))
             ):
                 self._events.publish(
-                    OperationResolved(operation_id, agent, method, None, type(error).__name__)
+                    OperationResolved(
+                        operation_id,
+                        agent,
+                        method,
+                        None,
+                        type(error).__name__,
+                        operation_error(agent, arguments, error),
+                    )
                 )
             raise
         if self.tracks_context(agent, data.get("contextId", "")):

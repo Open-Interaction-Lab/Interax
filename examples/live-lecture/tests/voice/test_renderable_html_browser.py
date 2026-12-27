@@ -197,3 +197,44 @@ async def test_pages_remain_in_context_after_the_lecture_ends(lecture_board: Pag
     await page.locator("[data-previous]").click()
     assert await page.evaluate("views.at(-1).pageId") == "5"
     await expect(page.locator("[data-notice]")).to_be_hidden()
+
+
+async def test_anim_stepper_rescues_collapsed_absolute_svg() -> None:
+    materials = Path(__file__).resolve().parents[2] / "skills/live-lecture/materials/anim"
+    anim_css = (materials / "anim.css").read_text(encoding="utf-8")
+    anim_js = (
+        (materials / "anim.js").read_text(encoding="utf-8").replace("</script>", "<\\/script>")
+    )
+    html = (
+        f"<!doctype html><html><head><style>{anim_css}\n"
+        ".anim-card .scene{position:relative;width:100%;height:100%;overflow:hidden;}\n"
+        ".anim-card #pano{position:absolute;inset:0;width:100%;height:100%;display:block;}\n"
+        "</style></head><body>"
+        '<main class="anim-card"><div class="stage" id="stage">'
+        '<svg class="links" viewBox="0 0 1088 440"></svg>'
+        '<div class="scene"><svg id="pano" viewBox="0 0 1088 440">'
+        '<rect width="1088" height="440" fill="#234"/></svg></div>'
+        "</div></main>"
+        f"<script>{anim_js}</script>"
+        "<script>CS.mount({stage:'#stage',steps:[{caption:'step 1',apply(){}}]});</script>"
+        "</body></html>"
+    )
+    async with async_playwright() as playwright:
+        try:
+            browser = await playwright.chromium.launch(args=["--disable-gpu"])
+        except Error as error:
+            if "Executable doesn't exist" in str(error):
+                pytest.skip("Install Playwright Chromium to run animation SVG tests")
+            raise
+        try:
+            page = await browser.new_page(viewport={"width": 1280, "height": 800})
+            await page.set_content(html, wait_until="load")
+            await page.wait_for_timeout(100)
+            rect = await page.evaluate(
+                "() => { const r = document.getElementById('pano').getBoundingClientRect();"
+                " return {w: Math.round(r.width), h: Math.round(r.height)}; }"
+            )
+            assert rect["w"] > 500
+            assert rect["h"] >= 280
+        finally:
+            await browser.close()

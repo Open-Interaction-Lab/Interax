@@ -534,3 +534,67 @@ async def test_send_message_merges_metadata_without_losing_skill(
     assert sent[0]["parts"][0]["text"] == "Make a page"
     assert message == original_message
     assert metadata == original_metadata
+
+
+async def test_late_submission_receipt_cannot_replace_a_queried_terminal_task():
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def command(method: str, **kwargs):
+        if method == "send_message":
+            started.set()
+            await release.wait()
+            return {"kind": "task", "task": task("working")}
+        return {"kind": "task", "task": task("failed")}
+
+    async with BackendInterface(config=A2AConfig()) as backend:
+        connection = AsyncMock()
+        connection.command.side_effect = command
+        backend._registry.connection = AsyncMock(return_value=connection)
+        events = AsyncMock()
+        subscription = backend.subscribe(events)
+        pending = asyncio.create_task(backend.send_message("slides", "revise", task_id="t"))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            terminal = await backend.get_task("slides", "t")
+        finally:
+            release.set()
+        assert await pending == terminal
+        assert backend.snapshot("slides", "t") == terminal["task"]
+        await subscription.flush()
+        assert [
+            c.args[0].task for c in events.call_args_list if isinstance(c.args[0], TaskUpdated)
+        ] == [terminal["task"]]
+
+
+async def test_stale_submission_over_http_does_not_reopen_a_finished_task() -> None:
+    requests = []
+
+    async def send(request: httpx.Request) -> httpx.Response:
+        rpc = json.loads(request.content)
+        requests.append(rpc["method"])
+        if rpc["method"] == "GetTask":
+            result = task("failed")
+        else:
+            result = {"task": task("working")}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": rpc["id"], "result": result})
+
+    card = pb.AgentCard(
+        name="Slides",
+        supported_interfaces=[
+            pb.AgentInterface(
+                url="http://test/a2a", protocol_binding="JSONRPC", protocol_version="1.0"
+            )
+        ],
+    )
+    config = A2AConfig()
+    async with BackendInterface(config=config) as backend:
+        http = httpx.AsyncClient(transport=httpx.MockTransport(send))
+        backend._registry.connections["slides"] = A2AConnection(
+            "slides", http, card, config, backend._update_task, backend._connection_event
+        )
+        terminal = await backend.get_task("slides", "t")
+        receipt = await backend.send_message("slides", "revise", message_id="original")
+        assert receipt == terminal
+        assert backend.snapshot("slides", "t") == terminal["task"]
+        assert requests == ["GetTask", "SendMessage"]

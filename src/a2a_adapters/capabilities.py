@@ -7,20 +7,13 @@ from interax_work.applications import AgentApplication
 # Built-in Skill guidance is keyed by the registered Skill, including aliased apps.
 SKILL_GUIDANCE = {
     "live-slides": (
-        "Slides and presentation pages",
-        "Create and edit HTML slides, illustrated explanations and tables for display. "
-        "Preserve the requested page count and topic order. Individual pages can be revised.",
-        ["Make two slides on the solar system", "Show eight restaurants in a one-page table"],
-    ),
-    "mini-game": (
-        "Browser games",
-        "Build a playable game with controls, state and scoring. Adjust rules or difficulty.",
-        ["Make a maze game with arrow keys"],
-    ),
-    "animation": (
-        "Animated explanations",
-        "Explain a concept or process with browser animation. Render video on request.",
-        ["Animate Earth's orbit around the Sun"],
+        "Interactive slide decks",
+        "Create and revise an editable HTML presentation through conversation. Preserve page "
+        "order, keep one subject per page, and make requested page-level changes precise.",
+        [
+            "Make two slides on the solar system",
+            "Revise the Earth diagram without changing the title",
+        ],
     ),
 }
 

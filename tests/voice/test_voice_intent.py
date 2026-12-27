@@ -191,6 +191,9 @@ async def test_inflight_events_coalesce_and_never_overlap():
 
 async def test_operation_list_manages_multiple_agents_contexts_tasks_privately():
     intent, connection = engine()
+    intent.backend.describe = AsyncMock(
+        return_value=[{"agent": "a", "name": "Agent A"}, {"agent": "b", "name": "Agent B"}]
+    )
     connection.command.side_effect = [
         {"kind": "task", "task": task("t1", "c1")},
         {"kind": "task", "task": task("t2", "c1")},
@@ -1187,6 +1190,9 @@ async def test_late_preparation_result_holds_context_and_does_not_regain_task():
 
 async def test_two_main_submissions_hold_context_until_both_return_and_agent_scope_isolated():
     intent, connection = engine()
+    intent.backend.describe = AsyncMock(
+        return_value=[{"agent": "a", "name": "Agent A"}, {"agent": "b", "name": "Agent B"}]
+    )
     first_started, second_started, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     try:
         await intent.start()
@@ -1753,3 +1759,870 @@ def test_english_intent_prompts(yield_context: bool) -> None:
         assert prompt(config) == prompt(config, language="zh")
     assert re.search(r"[\u4e00-\u9fff]", compact_prompt(language="en")) is None
     assert compact_prompt() == compact_prompt(language="zh")
+
+
+async def test_unknown_agent_display_name_is_rejected_deterministically_and_retried_immediately():
+    snapshots = []
+
+    async def decide(snapshot):
+        snapshots.append(snapshot)
+        if len(snapshots) == 1:
+            return Decision(
+                operations=[operation(agent="Interax Work", message="Prepare material")]
+            )
+        if len(snapshots) == 2:
+            return Decision(operations=[operation(agent="interax", message="Prepare material")])
+        return Decision()
+
+    intent, connection = engine(decide, interval=30)
+    intent.backend.describe = AsyncMock(return_value=[{"agent": "interax", "name": "Interax Work"}])
+    try:
+        await intent.start()
+        intent.turn("user", "Prepare something")
+        await settle(lambda: ("interax", "c", "t") in intent.work)
+        assert len(snapshots) >= 2
+        assert snapshots[1]["work"] == []
+        (error,) = snapshots[1]["operation_errors"]
+        assert error["agent"] == "Interax Work"
+        assert "interax" in error["error"]
+        assert "Valid agent keys: interax" in error["error"]
+        assert ("Interax Work", "", "") not in intent.work
+        assert not any(entry.get("uncertain") for entry in intent.work.values())
+        connection.command.assert_awaited_once()
+        assert intent.work[("interax", "c", "t")]["uncertain"] is False
+    finally:
+        await close(intent)
+
+
+async def test_backend_local_validation_error_does_not_mark_work_uncertain():
+    intent, _ = engine()
+    intent.backend._registry.connection = AsyncMock(
+        side_effect=ValueError("Unknown agent: Interax Work")
+    )
+    try:
+        await intent.start()
+        with pytest.raises(ValueError, match="Unknown agent: Interax Work"):
+            await intent._operate(operation(agent="Interax Work", message="Prepare material"))
+        assert intent.work == {}
+    finally:
+        await close(intent)
+
+
+def _html_artifact(artifact_id: str, version: int, pages: list[dict[str, str]]) -> dict:
+    from interax_voice.backend.renderable_html import HTML_EXTENSION
+
+    return {
+        "artifactId": artifact_id,
+        "extensions": [HTML_EXTENSION],
+        "parts": [
+            {
+                "mediaType": "application/json",
+                "data": {
+                    "htmlId": "deck",
+                    "htmlVersion": version,
+                    "pages": pages,
+                },
+            }
+        ],
+    }
+
+
+async def test_working_task_first_usable_artifact_wakes_immediately_and_debounces_followup_chunks():
+    snapshots = []
+
+    async def decide(snapshot):
+        snapshots.append(snapshot)
+        if len(snapshots) == 1:
+            return Decision(operations=[operation(message="Start streaming work")])
+        return Decision()
+
+    intent, connection = engine(decide, interval=30)
+    initial = {
+        "id": "t",
+        "contextId": "c",
+        "status": {"state": "working"},
+        "artifacts": [_html_artifact("board", 1, [])],
+    }
+    connection.command.return_value = {"kind": "task", "task": initial}
+    try:
+        await intent.start()
+        intent.turn("user", "Prepare pages")
+        await settle(lambda: ("a", "c", "t") in intent.work)
+        await asyncio.sleep(0.05)
+        # Empty collection must not wake early before usable content exists.
+        assert len(snapshots) == 1
+
+        first_page = {
+            **initial,
+            "artifacts": [
+                _html_artifact("board", 2, [{"id": "p1", "title": "Intro", "html": "<h1>1</h1>"}])
+            ],
+        }
+        await intent.backend._update_task("a", first_page)
+        await settle(lambda: len(snapshots) == 2)
+        assert snapshots[1]["work"][0]["reference"]["artifacts"]["board"][0]["pages"] == [
+            {"id": "p1", "title": "Intro"}
+        ]
+
+        second_page = {
+            **initial,
+            "artifacts": [
+                _html_artifact(
+                    "board",
+                    3,
+                    [
+                        {"id": "p1", "title": "Intro", "html": "<h1>1</h1>"},
+                        {"id": "p2", "title": "Details", "html": "<h1>2</h1>"},
+                    ],
+                )
+            ],
+        }
+        await intent.backend._update_task("a", second_page)
+        await settle(
+            lambda: (
+                len(intent.work[("a", "c", "t")]["reference"]["artifacts"]["board"][0]["pages"])
+                == 2
+            )
+        )
+        await asyncio.sleep(0.08)
+        # Follow-up chunks on the already-woken artifact stay debounced by min_interval_s.
+        assert len(snapshots) == 2
+    finally:
+        await close(intent)
+
+
+@pytest.mark.parametrize("kind", ["html", "text_parts", "structured_progress"])
+async def test_working_prefix_report_succeeds_across_monotonic_artifact_append(kind):
+    in_flight = asyncio.Event()
+    resumed = asyncio.Event()
+    reporter = AsyncMock()
+    prefix_report = Report(
+        agent="a",
+        context_id="c",
+        task_id="t",
+        text="First item ready",
+        artifact_ids=["content"],
+    )
+
+    async def decide(snapshot):
+        if snapshot["work"] and snapshot["work"][0]["last_report"] is None:
+            in_flight.set()
+            await resumed.wait()
+            return Decision(memo="Reported first item", reports=[prefix_report])
+        return Decision()
+
+    intent, _ = engine(decide, interval=30)
+    intent.set_reporter(reporter)
+    try:
+        intent.backend.track_context("a", "c")
+        await intent.start()
+        if kind == "html":
+            first = {
+                "id": "t",
+                "contextId": "c",
+                "status": {"state": "working"},
+                "artifacts": [
+                    _html_artifact(
+                        "content",
+                        1,
+                        [{"id": "p1", "title": "Intro", "html": "<h1>Intro</h1>"}],
+                    )
+                ],
+            }
+            appended = {
+                "id": "t",
+                "contextId": "c",
+                "status": {"state": "working"},
+                "artifacts": [
+                    _html_artifact(
+                        "content",
+                        2,
+                        [
+                            {"id": "p1", "title": "Intro", "html": "<h1>Intro</h1>"},
+                            {"id": "p2", "title": "Next", "html": "<h1>Next</h1>"},
+                        ],
+                    )
+                ],
+            }
+        elif kind == "text_parts":
+            first = {
+                "id": "t",
+                "contextId": "c",
+                "status": {"state": "working"},
+                "artifacts": [{"artifactId": "content", "parts": [{"text": "part 1"}]}],
+            }
+            appended = {
+                "id": "t",
+                "contextId": "c",
+                "status": {"state": "working"},
+                "artifacts": [
+                    {
+                        "artifactId": "content",
+                        "parts": [{"text": "part 1"}, {"text": "part 2"}],
+                    }
+                ],
+            }
+        else:
+            first = {
+                "id": "t",
+                "contextId": "c",
+                "status": {"state": "working"},
+                "artifacts": [
+                    {
+                        "artifactId": "content",
+                        "parts": [
+                            {
+                                "mediaType": "application/json",
+                                "data": {"items": ["a"], "steps": 2, "complete": False},
+                            }
+                        ],
+                    }
+                ],
+            }
+            appended = {
+                "id": "t",
+                "contextId": "c",
+                "status": {"state": "working"},
+                "artifacts": [
+                    {
+                        "artifactId": "content",
+                        "parts": [
+                            {
+                                "mediaType": "application/json",
+                                "data": {"items": ["a", "b"], "steps": 4, "complete": True},
+                            }
+                        ],
+                    }
+                ],
+            }
+
+        await intent.backend._update_task("a", first)
+        await asyncio.wait_for(in_flight.wait(), timeout=2)
+        initial_revision = intent.work[("a", "c", "t")]["revision"]
+        await intent.backend._update_task("a", appended)
+        await settle(lambda: intent.work[("a", "c", "t")]["revision"] > initial_revision)
+        resumed.set()
+        await settle(lambda: reporter.await_count == 1)
+        assert intent.work[("a", "c", "t")]["last_report"]["text"] == "First item ready"
+        assert not intent.work[("a", "c", "t")].get("report_pending")
+        assert intent.memo == "Reported first item"
+    finally:
+        resumed.set()
+        await close(intent)
+
+
+@pytest.mark.parametrize("change", ["mutated", "deleted", "removed_artifact", "canceled"])
+async def test_working_report_is_rejected_when_referenced_content_changes_or_task_cancels(change):
+    intent, _ = engine()
+    reporter = AsyncMock()
+    intent.set_reporter(reporter)
+    try:
+        intent.backend.track_context("a", "c")
+        await intent.start()
+        initial = {
+            "id": "t",
+            "contextId": "c",
+            "status": {"state": "working"},
+            "artifacts": [
+                _html_artifact(
+                    "content",
+                    1,
+                    [
+                        {"id": "p1", "title": "Intro", "html": "<h1>Intro</h1>"},
+                        {"id": "p2", "title": "Body", "html": "<h1>Body</h1>"},
+                    ],
+                )
+            ],
+        }
+        await intent.backend._update_task("a", initial)
+        await intent._timeline.flush()
+        assert intent._subscription is not None
+        await intent._subscription.flush()
+        snapshot = intent.snapshot()
+
+        if change == "mutated":
+            updated = {
+                **initial,
+                "artifacts": [
+                    _html_artifact(
+                        "content",
+                        2,
+                        [
+                            {"id": "p1", "title": "Intro Revised", "html": "<h1>New</h1>"},
+                            {"id": "p2", "title": "Body", "html": "<h1>Body</h1>"},
+                        ],
+                    )
+                ],
+            }
+        elif change == "deleted":
+            updated = {
+                **initial,
+                "artifacts": [
+                    _html_artifact(
+                        "content",
+                        2,
+                        [{"id": "p1", "title": "Intro", "html": "<h1>Intro</h1>"}],
+                    )
+                ],
+            }
+        elif change == "removed_artifact":
+            updated = {**initial, "artifacts": []}
+        else:
+            updated = {**initial, "status": {"state": "canceled"}}
+
+        await intent.backend._update_task("a", updated)
+        await intent._timeline.flush()
+        await intent._subscription.flush()
+
+        delivered = await intent._report(
+            Report(
+                agent="a",
+                context_id="c",
+                task_id="t",
+                text="Pages ready",
+                artifact_ids=["content"],
+            ),
+            snapshot,
+        )
+        assert delivered is False
+        reporter.assert_not_awaited()
+        assert intent.work[("a", "c", "t")].get("report_pending") is True
+    finally:
+        await close(intent)
+
+
+def test_is_monotonic_append_handles_integer_floats_and_rejects_invalid_numbers():
+    from voice_intent.engine import _is_monotonic_append
+
+    def pair(old_ver: object, new_ver: object) -> bool:
+        return _is_monotonic_append(
+            {"htmlVersion": old_ver, "pages": ["a"]},
+            {"htmlVersion": new_ver, "pages": ["a", "b"]},
+        )
+
+    assert pair(1.0, 2.0)
+    assert pair(1, 2.0)
+    assert pair(1.0, 2)
+    assert not pair(2.0, 1.0)
+    assert not pair(1.0, 1.5)
+    assert not pair(2.0, 1.5)
+    assert not pair(1.0, True)
+    assert not pair(False, True)
+    assert not pair(1.0, float("nan"))
+    assert not pair(1.0, float("inf"))
+    assert not pair(float("inf"), float("inf"))
+
+
+async def test_working_prefix_report_succeeds_across_real_protobuf_html_artifact_roundtrip():
+    from google.protobuf.json_format import MessageToDict, ParseDict
+
+    from a2a_adapters.artifacts import html_artifact
+
+    def roundtrip(version: int, pages: list[dict[str, str]]) -> dict:
+        proto = html_artifact("session-proto", "content", pages)
+        data = MessageToDict(proto.parts[0].data)
+        data["htmlVersion"] = version
+        ParseDict(data, proto.parts[0].data)
+        result = MessageToDict(proto)
+        assert isinstance(result["parts"][0]["data"]["htmlVersion"], float)
+        return result
+
+    intent, _ = engine()
+    reporter = AsyncMock()
+    intent.set_reporter(reporter)
+    try:
+        intent.backend.track_context("a", "c")
+        await intent.start()
+        first = {
+            "id": "t",
+            "contextId": "c",
+            "status": {"state": "working"},
+            "artifacts": [roundtrip(1, [{"id": "p1", "title": "Intro", "html": "<h1>1</h1>"}])],
+        }
+        appended = {
+            "id": "t",
+            "contextId": "c",
+            "status": {"state": "working"},
+            "artifacts": [
+                roundtrip(
+                    2,
+                    [
+                        {"id": "p1", "title": "Intro", "html": "<h1>1</h1>"},
+                        {"id": "p2", "title": "Next", "html": "<h1>2</h1>"},
+                    ],
+                )
+            ],
+        }
+        await intent.backend._update_task("a", first)
+        await intent._timeline.flush()
+        assert intent._subscription is not None
+        await intent._subscription.flush()
+        snapshot = intent.snapshot()
+
+        await intent.backend._update_task("a", appended)
+        await intent._timeline.flush()
+        await intent._subscription.flush()
+
+        delivered = await intent._report(
+            Report(
+                agent="a",
+                context_id="c",
+                task_id="t",
+                text="First page ready",
+                artifact_ids=["content"],
+            ),
+            snapshot,
+        )
+        assert delivered is True
+        reporter.assert_awaited_once()
+    finally:
+        await close(intent)
+
+
+async def test_report_with_display_name_records_error_and_retries_immediately():
+    snapshots = []
+    reporter = AsyncMock()
+
+    async def decide(snapshot):
+        snapshots.append(snapshot)
+        if len(snapshots) == 1:
+            return Decision(
+                memo="Should not commit on bad report",
+                reports=[
+                    Report(
+                        agent="Interax Work",
+                        context_id="c",
+                        task_id="t",
+                        text="Ready",
+                    )
+                ],
+            )
+        if len(snapshots) == 2:
+            return Decision(
+                memo="Delivered after correction",
+                reports=[
+                    Report(
+                        agent="interax",
+                        context_id="c",
+                        task_id="t",
+                        text="Ready",
+                    )
+                ],
+            )
+        return Decision()
+
+    intent, _ = engine(decide, interval=30)
+    intent.set_reporter(reporter)
+    intent.backend.describe = AsyncMock(return_value=[{"agent": "interax", "name": "Interax Work"}])
+    try:
+        intent.backend.track_context("interax", "c")
+        await intent.start()
+        await intent.backend._update_task(
+            "interax",
+            {
+                "id": "t",
+                "contextId": "c",
+                "status": {"state": "completed"},
+                "artifacts": [{"artifactId": "answer", "parts": [{"text": "done"}]}],
+            },
+        )
+        await settle(lambda: reporter.await_count == 1)
+        assert len(snapshots) == 2
+        (error,) = snapshots[1]["operation_errors"]
+        assert error["agent"] == "Interax Work"
+        assert error["method"] == "report"
+        assert "Valid agent keys: interax" in error["error"]
+        assert intent.memo == "Delivered after correction"
+    finally:
+        await close(intent)
+
+
+async def test_alternating_unknown_agent_errors_trigger_at_most_one_fast_correction_per_state():
+    snapshots = []
+    wrong_agents = ["Wrong A", "Wrong B", "Wrong A", "Wrong B"]
+
+    async def decide(snapshot):
+        idx = len(snapshots)
+        snapshots.append(snapshot)
+        agent_name = wrong_agents[idx % len(wrong_agents)]
+        return Decision(operations=[operation(agent=agent_name, message="Prepare")])
+
+    intent, connection = engine(decide, interval=30)
+    intent.backend.describe = AsyncMock(return_value=[{"agent": "interax", "name": "Interax Work"}])
+    try:
+        await intent.start()
+        intent.turn("user", "Prepare topic")
+        await settle(lambda: len(snapshots) == 2)
+        await asyncio.sleep(0.12)
+        # At most one immediate correction for unchanged external state, even with alternating keys.
+        assert len(snapshots) == 2
+        assert snapshots[1]["operation_errors"][0]["agent"] == "Wrong A"
+        connection.command.assert_not_awaited()
+    finally:
+        await close(intent)
+
+
+async def test_invalid_artifact_does_not_consume_first_usable_wakeup():
+    snapshots = []
+
+    async def decide(snapshot):
+        snapshots.append(snapshot)
+        if len(snapshots) == 1:
+            return Decision(operations=[operation(message="Start streaming work")])
+        return Decision()
+
+    intent, connection = engine(decide, interval=30)
+    invalid_html = {
+        "artifactId": "board",
+        "extensions": ["urn:interax:a2a:renderable-html:v1"],
+        "parts": [{"mediaType": "application/json", "data": {"htmlId": "", "htmlVersion": 0}}],
+    }
+    initial = {
+        "id": "t",
+        "contextId": "c",
+        "status": {"state": "working"},
+        "artifacts": [invalid_html],
+    }
+    connection.command.return_value = {"kind": "task", "task": initial}
+    try:
+        await intent.start()
+        intent.turn("user", "Prepare pages")
+        await settle(lambda: ("a", "c", "t") in intent.work)
+        await asyncio.sleep(0.08)
+        # Invalid artifact must not wake immediately or consume the first-usable slot.
+        assert len(snapshots) == 1
+        assert "board" not in intent._woken_artifacts.get(("a", "c", "t"), set())
+
+        valid_page = {
+            **initial,
+            "artifacts": [
+                _html_artifact("board", 1, [{"id": "p1", "title": "Intro", "html": "<h1>1</h1>"}])
+            ],
+        }
+        await intent.backend._update_task("a", valid_page)
+        await settle(lambda: len(snapshots) == 2)
+        assert "board" in intent._woken_artifacts[("a", "c", "t")]
+    finally:
+        await close(intent)
+
+
+async def test_invalid_string_sentinel_artifact_does_not_consume_first_usable_wakeup():
+    from voice_intent.engine import _value_has_usable_content
+
+    assert not _value_has_usable_content("invalid")
+    assert not _value_has_usable_content("  INVALID  ")
+    assert not _value_has_usable_content(["invalid"])
+    assert not _value_has_usable_content(["  Invalid ", ""])
+    assert _value_has_usable_content(["invalid", "usable"])
+
+    snapshots = []
+
+    async def decide(snapshot):
+        snapshots.append(snapshot)
+        if len(snapshots) == 1:
+            return Decision(operations=[operation(message="Start streaming work")])
+        return Decision()
+
+    def custom_reference(artifact: dict) -> list | None:
+        if "urn:example:custom:v1" not in artifact.get("extensions", []):
+            return None
+        parts = artifact.get("parts", [])
+        data = parts[0].get("data", {}) if parts else {}
+        return ["invalid"] if not data.get("ok") else [{"summary": data["summary"]}]
+
+    intent, connection = engine(decide, interval=30)
+    intent.artifact_reference = custom_reference
+    invalid_custom = {
+        "artifactId": "custom",
+        "extensions": ["urn:example:custom:v1"],
+        "parts": [{"mediaType": "application/json", "data": {"ok": False}}],
+    }
+    initial = {
+        "id": "t",
+        "contextId": "c",
+        "status": {"state": "working"},
+        "artifacts": [invalid_custom],
+    }
+    connection.command.return_value = {"kind": "task", "task": initial}
+    try:
+        await intent.start()
+        intent.turn("user", "Prepare custom output")
+        await settle(lambda: ("a", "c", "t") in intent.work)
+        await asyncio.sleep(0.08)
+        assert len(snapshots) == 1
+        assert "custom" not in intent._woken_artifacts.get(("a", "c", "t"), set())
+
+        valid_custom = {
+            **initial,
+            "artifacts": [
+                {
+                    "artifactId": "custom",
+                    "extensions": ["urn:example:custom:v1"],
+                    "parts": [
+                        {"mediaType": "application/json", "data": {"ok": True, "summary": "ready"}}
+                    ],
+                }
+            ],
+        }
+        await intent.backend._update_task("a", valid_custom)
+        await settle(lambda: len(snapshots) == 2)
+        assert "custom" in intent._woken_artifacts[("a", "c", "t")]
+    finally:
+        await close(intent)
+
+
+@pytest.mark.asyncio
+async def test_stale_skipped_submission_does_not_commit_memo_and_retriggers():
+    """Skipping a new send_message on a concurrent user turn must not persist a submitted memo."""
+    snapshots: list[dict] = []
+    first_deciding = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def decide(snapshot):
+        snapshots.append(snapshot)
+        if len(snapshots) == 1:
+            first_deciding.set()
+            await release_first.wait()
+            return Decision(
+                operations=[operation(message="Prepare topic")],
+                memo="Submitted topic preparation",
+            )
+        assert snapshot["memo"] != "Submitted topic preparation"
+        if len(snapshots) == 2:
+            return Decision(
+                operations=[operation(message="Prepare refined topic")],
+                memo="Submitted refined topic",
+            )
+        return Decision(memo=snapshot["memo"])
+
+    intent, connection = engine(decide, interval=0.02)
+    connection.command.return_value = {
+        "kind": "task",
+        "task": {"id": "t2", "contextId": "c2", "status": {"state": "working"}},
+    }
+    try:
+        await intent.start()
+        intent.turn("user", "Help me review topic A")
+        await first_deciding.wait()
+        # Concurrent user turn increments submission_revision while first decision is in flight.
+        intent.turn("user", "Actually focus on subtopic A1")
+        release_first.set()
+        await settle(lambda: ("a", "c2", "t2") in intent.work)
+        assert len(snapshots) >= 2
+        assert snapshots[1]["memo"] == ""
+        assert intent.memo == "Submitted refined topic"
+        assert connection.command.call_count == 1
+    finally:
+        await close(intent)
+
+
+async def test_partial_decision_deduplicates_after_unrelated_main_submission():
+    retry = asyncio.Event()
+    checked_retry = asyncio.Event()
+    decisions = 0
+
+    async def decide(snapshot):
+        nonlocal decisions
+        if any(t["content"] == "Repeat A" for t in snapshot["dialogue"]):
+            if snapshot["memo"] == "repeat submitted":
+                return Decision(memo="repeat submitted")
+            return Decision(operations=[operation(message="A")], memo="repeat submitted")
+        decisions += 1
+        if decisions == 2:
+            await retry.wait()
+        if decisions >= 4:
+            checked_retry.set()
+            return Decision()
+        return Decision(
+            operations=[operation(message="A"), operation(agent="unknown", message="B")],
+            memo="both submitted",
+        )
+
+    intent, conn = engine(decide, interval=0.04)
+    conn.command.side_effect = [
+        {"kind": "task", "task": task("ta", "ca")},
+        {"kind": "task", "task": task("ta2", "ca2")},
+    ]
+    try:
+        await intent.start()
+        intent.turn("user", "Run A and B")
+        await settle(lambda: bool(intent.snapshot().get("operation_errors")))
+        await intent.begin_main_operation(
+            "send_message", {"agent": "a", "context_id": "unrelated", "message": "Other work"}
+        )
+        retry.set()
+        await asyncio.wait_for(checked_retry.wait(), timeout=2)
+        assert conn.command.await_count == 1
+
+        intent.turn("user", "Repeat A")
+        await settle(lambda: intent.memo == "repeat submitted")
+        assert conn.command.await_count == 2
+    finally:
+        await close(intent)
+
+
+@pytest.mark.asyncio
+async def test_handed_off_uncertain_and_partial_decision_deduplication():
+    """Handed-off skips and uncertain failures must not commit memo; partial retries deduplicate."""
+
+    # 1. Handed-off task skip does not commit "Submitted" memo.
+    async def decide_handed(_snapshot):
+        return Decision(
+            operations=[operation(context_id="c-main", task_id="t-main", message="Continue")],
+            memo="Submitted handed-off update",
+        )
+
+    intent_h, conn_h = engine(decide_handed, interval=0.02)
+    intent_h._handed_tasks.add(("a", "t-main"))
+    try:
+        await intent_h.start()
+        intent_h.turn("user", "Keep going")
+        await asyncio.sleep(0.08)
+        assert conn_h.command.call_count == 0
+        assert intent_h.memo == ""
+    finally:
+        await close(intent_h)
+
+    # 2. Backend connection failure marks uncertain and does not commit "Submitted" memo.
+    async def decide_err(_snapshot):
+        return Decision(
+            operations=[operation(message="Prepare uncertain task")],
+            memo="Submitted despite connection error",
+        )
+
+    intent_e, conn_e = engine(decide_err, interval=0.02)
+    conn_e.command.side_effect = RuntimeError("backend unreachable")
+    try:
+        await intent_e.start()
+        intent_e.turn("user", "Prepare something")
+        await settle(lambda: any(w.get("uncertain") for w in intent_e.work.values()))
+        assert intent_e.memo == ""
+    finally:
+        await close(intent_e)
+
+    # 3. Partial decision (A succeeds, B fails validation) deduplicates A if retried next turn.
+    calls = 0
+
+    async def decide_partial(_snapshot):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return Decision(
+                operations=[
+                    operation(message="Valid job A"),
+                    operation(agent="nonexistent", message="Invalid job B"),
+                ],
+                memo="Submitted both A and B",
+            )
+        return Decision(
+            operations=[
+                operation(message="Valid job A"),
+                operation(message="Valid job B"),
+            ],
+            memo="Submitted A and repaired B",
+        )
+
+    intent_p, conn_p = engine(decide_partial, interval=0.02)
+    seq = iter(
+        [
+            {
+                "kind": "task",
+                "task": {"id": "ta", "contextId": "ca", "status": {"state": "working"}},
+            },
+            {
+                "kind": "task",
+                "task": {"id": "tb", "contextId": "cb", "status": {"state": "working"}},
+            },
+        ]
+    )
+    conn_p.command.side_effect = lambda *_a, **_kw: next(seq)
+    try:
+        await intent_p.start()
+        intent_p.turn("user", "Run two jobs")
+        await settle(lambda: intent_p.memo == "Submitted A and repaired B")
+        # Job A was deduplicated on retry: total backend send_message calls must be 2, not 3.
+        assert conn_p.command.call_count == 2
+        assert ("a", "ca", "ta") in intent_p.work
+        assert ("a", "cb", "tb") in intent_p.work
+    finally:
+        await close(intent_p)
+
+    # 4. New user turn clears partial dedup so an explicit repeat of A is sent to backend.
+    async def decide_repeat(snapshot):
+        has_repeat = any("again" in t.get("content", "") for t in snapshot.get("dialogue", []))
+        if not has_repeat:
+            return Decision(
+                operations=[
+                    operation(message="Repeat job A"),
+                    operation(agent="nonexistent", message="Bad B"),
+                ],
+                memo="first attempt",
+            )
+        return Decision(
+            operations=[operation(message="Repeat job A")],
+            memo="second submitted",
+        )
+
+    intent_r, conn_r = engine(decide_repeat, interval=0.02)
+    r_seq = iter(
+        [
+            {
+                "kind": "task",
+                "task": {"id": "tr1", "contextId": "cr1", "status": {"state": "working"}},
+            },
+            {
+                "kind": "task",
+                "task": {"id": "tr2", "contextId": "cr2", "status": {"state": "working"}},
+            },
+        ]
+    )
+    conn_r.command.side_effect = lambda *_a, **_kw: next(r_seq)
+    try:
+        await intent_r.start()
+        intent_r.turn("user", "Run job A once")
+        await settle(lambda: ("a", "cr1", "tr1") in intent_r.work)
+        await asyncio.sleep(0.05)
+        assert conn_r.command.call_count == 1
+        intent_r.turn("user", "Please run job A again")
+        await settle(lambda: intent_r.memo == "second submitted")
+        assert conn_r.command.call_count == 2
+    finally:
+        await close(intent_r)
+
+    # 5. Undelivered report in same turn keeps dedup so retrying report+A sends A only once.
+    rep_calls = 0
+
+    async def decide_report_retry(_snapshot: dict[str, object]) -> Decision:
+        nonlocal rep_calls
+        rep_calls += 1
+        if rep_calls == 1:
+            intent_u.turn("assistant", "好，我来处理一下。")
+            return Decision(
+                operations=[operation(message="Submit with missing report")],
+                reports=[
+                    Report(
+                        agent="nonexistent",
+                        context_id="cx",
+                        task_id="tx",
+                        text="bad agent report",
+                    )
+                ],
+                memo="should not commit yet",
+            )
+        return Decision(
+            operations=[operation(message="Submit with missing report")],
+            memo="clean retry committed",
+        )
+
+    intent_u, conn_u = engine(decide_report_retry, interval=0.02)
+    conn_u.command.return_value = {
+        "kind": "task",
+        "task": {"id": "tu1", "contextId": "cu1", "status": {"state": "working"}},
+    }
+    try:
+        await intent_u.start()
+        intent_u.turn("user", "Submit and report")
+        await settle(lambda: intent_u.memo == "clean retry committed")
+        assert conn_u.command.call_count == 1
+    finally:
+        await close(intent_u)

@@ -6,13 +6,15 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+import threading
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import uuid4
 
 import pytest
+from anyio import fail_after
 
 pytest.importorskip("a2a")
 pytest.importorskip("sqlalchemy")
@@ -23,6 +25,7 @@ from a2a.client import ClientConfig, create_client
 from a2a.server.context import ServerCallContext
 from a2a.server.events import Event
 from a2a.types import (
+    Artifact,
     GetTaskRequest,
     ListTasksRequest,
     Message,
@@ -38,6 +41,7 @@ from a2a.types import (
 )
 from a2a.utils.errors import (
     ContentTypeNotSupportedError,
+    InternalError,
     InvalidParamsError,
     TaskNotCancelableError,
     UnsupportedOperationError,
@@ -48,17 +52,19 @@ from starlette.applications import Starlette
 from a2a_adapters import MESSAGE_IDEMPOTENCY_EXTENSION
 from a2a_adapters.__main__ import load_backend_config
 from a2a_adapters.artifacts import HTML_EXTENSION, PROFILE_EXTENSION, content_projection
-from a2a_adapters.extensions import ArtifactPublisher
+from a2a_adapters.extensions import ArtifactPublisher, PublicationContext
 from a2a_adapters.handler import InteraxRequestHandler
 from a2a_adapters.inputs import parse_input
 from a2a_adapters.notifications import EXTENSION, MEDIA_TYPE, timeline
 from a2a_adapters.runtime import TERMINAL_TASK_STATES, AdapterRuntime
 from a2a_adapters.server import create_app
 from a2a_adapters.source import read_snapshot
-from a2a_adapters.store import AdapterStore
-from interax_work import TaskContext
+from a2a_adapters.store import AdapterStore, ArtifactWrite
+from interax_work import StreamingEvent, TaskContext
 from interax_work.applications import AgentApplication, ApplicationRegistry
 from interax_work.harness import SessionDescriptor, SessionService
+from interax_work.harness.catalog import SessionCatalog
+from interax_work.skill_runtime import SessionExample
 from interax_work.status import render_status
 from interax_work.status_view import (
     BoardStatus,
@@ -70,7 +76,7 @@ from interax_work.status_view import (
     SessionStatus,
     StatusSnapshot,
 )
-from interax_work.streaming import EventEmitter
+from interax_work.streaming import EventEmitter, SessionAgent
 from interax_work.testing import ScriptedModel, assistant_message
 
 from .helpers import CallbackExecutor, item
@@ -199,7 +205,7 @@ class MemoryBackend:
             }
         )
 
-    async def close_session(self, session_id: str) -> None:
+    async def close_session(self, session_id: str, *, cancel_pending: bool = False) -> None:
         self.closed.append(session_id)
 
     async def close(self) -> None:
@@ -340,6 +346,329 @@ async def test_steering_receipts_and_task_boundary(tmp_path: Path) -> None:
         assert "presentation" not in {artifact.artifact_id for artifact in final.artifacts}
 
 
+@pytest.mark.parametrize("action", ["followup", "cancel", "failed_read"])
+async def test_slow_snapshot_does_not_block_other_contexts_or_commit_stale_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    async with runtime_fixture(tmp_path) as (runtime, backend):
+        first = await runtime.submit(message("First"))
+        session = backend.submissions[-1][0]
+        other = await runtime.submit(message("Other"))
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_read(service: SessionService, session_id: str) -> StatusSnapshot:
+            current = backend.snapshots[session_id]
+            if session_id != session or entered.is_set():
+                return current
+            backend.finish(session_id, html="<p>Obsolete page</p>")
+            stale = backend.snapshots[session_id]
+            backend.snapshots[session_id] = current
+            entered.set()
+            await release.wait()
+            if action == "failed_read":
+                raise OSError("stale failure")
+            return stale
+
+        monkeypatch.setattr("a2a_adapters.runtime.read_snapshot", slow_read)
+        stopped = None
+        await asyncio.wait_for(entered.wait(), 5)
+        try:
+            with fail_after(3):
+                canceled, third = await asyncio.gather(
+                    runtime.cancel(other.id), runtime.submit(message("Independent"))
+                )
+                assert canceled.status.state == TaskState.TASK_STATE_CANCELED
+                assert third.context_id not in {first.context_id, other.context_id}
+                if action == "cancel":
+                    stopped = await runtime.cancel(first.id)
+                    assert stopped.status.state == TaskState.TASK_STATE_CANCELED
+                else:
+                    updated = await runtime.submit(message("Latest", task_id=first.id))
+                    assert updated.id == first.id
+                    backend.finish(session, html="<p>Current page</p>")
+        finally:
+            release.set()
+        final = await terminal(runtime, first.id)
+        if action == "cancel":
+            assert stopped is not None and final == stopped
+        else:
+            assert final.status.state == TaskState.TASK_STATE_COMPLETED
+            assert "Current page" in presentation(final)["pages"][0]["html"]
+        assert "Obsolete page" not in json.dumps(MessageToDict(final))
+
+
+@pytest.mark.parametrize("action", ["independent", "cancel", "followup", "handoff_cancel"])
+async def test_slow_application_publisher_does_not_block_task_control(
+    tmp_path: Path,
+    action: str,
+) -> None:
+    loop = asyncio.get_running_loop()
+    started, release = asyncio.Event(), threading.Event()
+
+    class SlowPublisher:
+        uri = "https://test/slow"
+        description = "Slow projection"
+        media_type = "application/json"
+
+        def initialize(self, snapshot: StatusSnapshot) -> list[str]:
+            return []
+
+        def followup_baseline(
+            self, snapshot: StatusSnapshot, context: PublicationContext
+        ) -> list[str]:
+            return []
+
+        def project(
+            self,
+            snapshot: StatusSnapshot,
+            baseline: object,
+            *,
+            session_id: str,
+            requests: Sequence[str],
+            complete: bool,
+            published: frozenset[str],
+        ) -> Sequence[Artifact]:
+            assert isinstance(baseline, list)
+            entries = cast(list[str], baseline)
+            if len(requests) == (2 if action == "handoff_cancel" else 1):
+                entries.append("stale")
+                loop.call_soon_threadsafe(started.set)
+                if not release.wait(10):
+                    raise TimeoutError("Publisher blocked the event loop")
+            return (
+                Artifact(
+                    artifact_id="projection",
+                    parts=[Part(text=",".join(entries) or "fresh", media_type="text/plain")],
+                ),
+            )
+
+    async with runtime_fixture(tmp_path, (SlowPublisher(),)) as (runtime, backend):
+        first = message(metadata={"preparation": action == "handoff_cancel"})
+        task = await runtime.send(first, frozenset({SlowPublisher.uri}))
+        assert isinstance(task, Task)
+        handoff = None
+        canceled = None
+        if action == "handoff_cancel":
+            handoff = asyncio.create_task(runtime.submit(message("Take over", task_id=task.id)))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            other = await asyncio.wait_for(runtime.submit(message("Other task")), 3)
+            assert other.context_id != task.context_id
+            if action in {"cancel", "handoff_cancel"}:
+                canceled = await asyncio.wait_for(runtime.cancel(task.id), 3)
+                assert canceled.status.state == TaskState.TASK_STATE_CANCELED
+            elif action == "followup":
+                updated = await asyncio.wait_for(
+                    runtime.submit(message("Latest", task_id=task.id)), 3
+                )
+                assert updated.id == task.id
+        finally:
+            release.set()
+        if action in {"cancel", "handoff_cancel"}:
+            assert canceled is not None
+            if action == "handoff_cancel":
+                assert handoff is not None
+                assert await handoff == canceled
+            await runtime.cancel(other.id)
+            assert await runtime.get(task.id) == canceled
+            return
+        backend.finish(backend.submissions[0][0])
+        done = await terminal(runtime, task.id)
+        assert done.status.state == TaskState.TASK_STATE_COMPLETED
+        if action == "followup":
+            artifact = next(a for a in done.artifacts if a.artifact_id == "projection")
+            assert artifact.parts[0].text == "fresh"
+
+
+@pytest.mark.parametrize("pause", ["save", "version", "initialize", "notify", "followup"])
+async def test_cancel_during_publication_does_not_commit_late_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pause: str
+) -> None:
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), asyncio.Event()
+    allow_init = threading.Event()
+
+    class Publisher:
+        uri = "https://test/paused"
+        description = "Controlled publication"
+        media_type = "text/plain"
+
+        def initialize(self, snapshot: StatusSnapshot) -> None:
+            if pause == "initialize":
+                loop.call_soon_threadsafe(entered.set)
+                if not allow_init.wait(10):
+                    raise TimeoutError("Initialization was not released")
+
+        def project(
+            self,
+            snapshot: StatusSnapshot,
+            baseline: object,
+            *,
+            session_id: str,
+            requests: Sequence[str],
+            complete: bool,
+            published: frozenset[str],
+        ) -> Sequence[Artifact]:
+            text = "late" if len(requests) == 1 else "current"
+            return [
+                Artifact(artifact_id="paused", parts=[Part(text=text, media_type="text/plain")])
+            ]
+
+    async with runtime_fixture(tmp_path, (Publisher(),)) as (runtime, backend):
+        save = runtime.store.tasks.save
+        version = runtime.store.html_version
+        resumed = asyncio.Event()
+
+        async def slow_save(task: Task, context: ServerCallContext) -> None:
+            if not entered.is_set() and any(a.artifact_id == "paused" for a in task.artifacts):
+                entered.set()
+                await release.wait()
+                await save(task, context)
+                resumed.set()
+            else:
+                await save(task, context)
+
+        async def slow_version(html_id: str, digest: str) -> int:
+            entered.set()
+            await release.wait()
+            value = await version(html_id, digest)
+            resumed.set()
+            return value
+
+        if pause in {"save", "notify", "followup"}:
+            monkeypatch.setattr(runtime.store.tasks, "save", slow_save)
+        if pause == "version":
+            monkeypatch.setattr(runtime.store, "html_version", slow_version)
+        request = message()
+        extensions: frozenset[str] = (
+            frozenset() if pause == "version" else frozenset({Publisher.uri})
+        )
+        sending = asyncio.create_task(runtime.send(request, extensions))
+        try:
+            if pause == "version":
+                await sending
+                backend.finish(backend.submissions[-1][0])
+            await asyncio.wait_for(entered.wait(), 5)
+            [task] = await runtime.store.all_tasks()
+            with fail_after(5):
+                async with aclosing(runtime.watch(task.id)) as events:
+                    assert isinstance(await anext(events), Task)
+                    if pause in {"notify", "followup"}:
+                        await runtime.publish_notification(
+                            task.id, "info", "keep this notification"
+                        )
+                        if pause == "followup":
+                            updated = await runtime.submit(message("Latest", task_id=task.id))
+                            assert updated.id == task.id
+                        backend.finish(backend.submissions[-1][0])
+                        release.set()
+                        published = [
+                            event.artifact.parts[0].text
+                            async for event in events
+                            if isinstance(event, TaskArtifactUpdateEvent)
+                            and event.artifact.artifact_id == "paused"
+                            and not event.last_chunk
+                        ]
+                        assert published == ["current" if pause == "followup" else "late"]
+                        done = await runtime.get(task.id)
+                        assert done.status.state == TaskState.TASK_STATE_COMPLETED
+                        assert any(
+                            note["text"] == "keep this notification" for note in notices(done)
+                        )
+                        return
+                    canceled = await asyncio.wait_for(runtime.cancel(task.id), 3)
+                    assert canceled.status.state == TaskState.TASK_STATE_CANCELED
+                    assert backend.closed == list(backend.snapshots)
+                    assert not any(
+                        a.artifact_id in {"paused", "presentation"} for a in canceled.artifacts
+                    )
+                    assert not [
+                        event
+                        async for event in events
+                        if isinstance(event, TaskArtifactUpdateEvent)
+                        and event.artifact.artifact_id in {"paused", "presentation"}
+                    ]
+        finally:
+            allow_init.set()
+            release.set()
+            await sending
+        if pause == "initialize":
+            assert not backend.submissions
+        else:
+            await asyncio.wait_for(resumed.wait(), 5)
+        assert await runtime.submit(request) == canceled
+    # Shutdown has drained all monitor writes. Check the durable snapshot independently.
+    store = AdapterStore(tmp_path / "state.sqlite3")
+    try:
+        assert await store.tasks.get(task.id, store.context) == canceled
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize("action", ["cancel", "followup", "notify", "reference"])
+async def test_committed_page_survives_concurrent_task_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    committed, release = asyncio.Event(), asyncio.Event()
+    async with runtime_fixture(tmp_path) as (runtime, backend):
+        save = runtime.store.tasks.save
+
+        async def pause_after_commit(task: Task, context: ServerCallContext) -> None:
+            await save(task, context)
+            if isinstance(context, ArtifactWrite) and context.saved and not committed.is_set():
+                committed.set()
+                await release.wait()
+
+        monkeypatch.setattr(runtime.store.tasks, "save", pause_after_commit)
+        request = message()
+        task = await runtime.submit(request)
+        session = backend.submissions[0][0]
+        with fail_after(8):
+            async with aclosing(runtime.watch(task.id)) as existing:
+                assert isinstance(await anext(existing), Task)
+                try:
+                    set_page(backend, session, 0, text="Already visible")
+                    await committed.wait()
+                    visible = presentation(await runtime.get(task.id))
+                    assert "Already visible" in visible["pages"][0]["html"]
+                    async with aclosing(runtime.watch(task.id)) as late:
+                        first = await anext(late)
+                        assert isinstance(first, Task) and presentation(first) == visible
+                        if action == "followup":
+                            updated = await runtime.submit(message("Keep this", task_id=task.id))
+                            assert presentation(updated) == visible
+                        elif action in {"notify", "reference"}:
+                            references = ("presentation",) if action == "reference" else ()
+                            await runtime.publish_notification(
+                                task.id, "info", "Page saved", references
+                            )
+                            updated = await runtime.get(task.id)
+                            assert presentation(updated) == visible
+                            assert notices(updated)[-1]["text"] == "Page saved"
+                        canceled = await runtime.cancel(task.id)
+                        assert canceled.status.state == TaskState.TASK_STATE_CANCELED
+                        assert presentation(canceled) == visible
+                        for stream in (existing, late):
+                            events = [event async for event in stream]
+                            assert isinstance(events[-1], TaskStatusUpdateEvent)
+                            assert events[-1].status.state == TaskState.TASK_STATE_CANCELED
+                            pages = [
+                                MessageToDict(event.artifact.parts[0].data)
+                                for event in events
+                                if isinstance(event, TaskArtifactUpdateEvent)
+                                and event.artifact.artifact_id == "presentation"
+                            ]
+                            assert pages == [visible]
+                finally:
+                    release.set()
+        assert await runtime.submit(request) == canceled
+    store = AdapterStore(tmp_path / "state.sqlite3")
+    try:
+        assert await store.tasks.get(task.id, store.context) == canceled
+    finally:
+        await store.close()
+
+
 async def test_concurrent_acceptance_and_validation(tmp_path: Path) -> None:
     async with runtime_fixture(tmp_path) as (runtime, backend):
         request = message()
@@ -348,6 +677,7 @@ async def test_concurrent_acceptance_and_validation(tmp_path: Path) -> None:
         messages = [message(str(i), context_id=first.context_id) for i in range(5)]
         tasks = await asyncio.gather(*(runtime.submit(entry) for entry in messages))
         assert {task.id for task in tasks} == {first.id}
+        assert [goal for _, _, goal in backend.submissions[1:]] == ["0", "1", "2", "3", "4"]
         other = await runtime.submit(message("Different context"))
         assert other.context_id != first.context_id and len(runtime.runs) == 2
         with pytest.raises(InvalidParamsError):
@@ -492,6 +822,34 @@ async def test_cancel_stops_backend_and_context_survives(tmp_path: Path) -> None
         assert followup.id != task.id
 
 
+async def test_slow_cancel_does_not_block_other_submissions_or_subscriptions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with runtime_fixture(tmp_path) as (runtime, backend):
+        first = await runtime.submit(message("First"))
+        entered, release = asyncio.Event(), asyncio.Event()
+        original_close = backend.close_session
+
+        async def slow_close(session_id: str, *, cancel_pending: bool = False) -> None:
+            entered.set()
+            await release.wait()
+            await original_close(session_id, cancel_pending=cancel_pending)
+
+        monkeypatch.setattr(backend, "close_session", slow_close)
+        canceling = asyncio.create_task(runtime.cancel(first.id))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            second = await asyncio.wait_for(runtime.submit(message("Second")), 2)
+            assert second.id != first.id
+            async with aclosing(runtime.watch(second.id, require_active=True)) as events:
+                snapshot = await asyncio.wait_for(anext(events), 2)
+                assert isinstance(snapshot, Task)
+                assert snapshot.id == second.id
+        finally:
+            release.set()
+            await asyncio.wait_for(canceling, 2)
+
+
 async def test_disconnected_acceptance_is_durable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -523,8 +881,9 @@ async def test_disconnected_acceptance_is_durable(
         assert (await terminal(runtime, task.id)).status.state == TaskState.TASK_STATE_COMPLETED
 
 
+@pytest.mark.parametrize("cleanup_fails", [False, True])
 async def test_submission_failure_is_queryable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cleanup_fails: bool
 ) -> None:
     async with runtime_fixture(tmp_path) as (runtime, backend):
 
@@ -533,13 +892,91 @@ async def test_submission_failure_is_queryable(
         ) -> str:
             raise RuntimeError("private provider details")
 
+        async def fail_close(session_id: str, *, cancel_pending: bool = False) -> None:
+            raise OSError("workspace unavailable")
+
         monkeypatch.setattr(backend, "delegate", fail)
         request = message()
-        task = await runtime.submit(request)
+        with monkeypatch.context() as fault:
+            if cleanup_fails:
+                fault.setattr(backend, "close_session", fail_close)
+            task = await runtime.submit(request)
         assert task.status.state == TaskState.TASK_STATE_FAILED
         assert not runtime.runs and not runtime.active_contexts
         assert (await runtime.submit(request)).id == task.id
         assert "private provider details" not in json.dumps(MessageToDict(task))
+
+
+async def test_initial_snapshot_failure_is_saved_before_work_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with runtime_fixture(tmp_path) as (runtime, backend):
+        request = message()
+
+        async def unavailable(service: SessionService, session_id: str) -> StatusSnapshot:
+            raise OSError("workspace unavailable")
+
+        with monkeypatch.context() as fault:
+            fault.setattr("a2a_adapters.runtime.read_snapshot", unavailable)
+            failed = await runtime.submit(request)
+            assert failed.status.state == TaskState.TASK_STATE_FAILED
+            assert await runtime.submit(request) == failed
+            assert await runtime.get(failed.id) == failed
+            assert not backend.submissions
+        continued = await runtime.submit(message("Retry", context_id=failed.context_id))
+        assert continued.id != failed.id
+        backend.finish(backend.submissions[-1][0])
+        assert (
+            await terminal(runtime, continued.id)
+        ).status.state == TaskState.TASK_STATE_COMPLETED
+
+
+async def test_unwritable_message_receipt_never_starts_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with runtime_fixture(tmp_path) as (runtime, backend):
+
+        async def reject_receipt(message_id: str, digest: str, task_id: str) -> None:
+            raise OSError("state storage unavailable")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(runtime.store, "remember", reject_receipt)
+            with pytest.raises(InternalError, match="unconfirmed"):
+                await runtime.submit(message())
+        assert not backend.submissions
+        assert backend.closed == list(backend.snapshots)
+        tasks = await runtime.store.all_tasks()
+        assert [task.status.state for task in tasks] == [TaskState.TASK_STATE_FAILED]
+
+
+async def test_unwritable_terminal_state_is_unconfirmed_for_watch_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with runtime_fixture(tmp_path) as (runtime, backend):
+        request = message()
+        task = await runtime.submit(request)
+        saved = runtime.store.tasks.save
+
+        async def reject_terminal(task: Task, context: ServerCallContext) -> None:
+            if task.status.state in TERMINAL_TASK_STATES:
+                raise OSError("state storage unavailable")
+            await saved(task, context)
+
+        async with aclosing(runtime.watch(task.id)) as events:
+            assert isinstance(await anext(events), Task)
+            with monkeypatch.context() as fault:
+                fault.setattr(runtime.store.tasks, "save", reject_terminal)
+                backend.finish(backend.submissions[-1][0])
+                with pytest.raises(InternalError, match="unconfirmed"):
+                    with fail_after(5):
+                        async for event in events:
+                            if isinstance(event, TaskStatusUpdateEvent):
+                                assert event.status.state not in TERMINAL_TASK_STATES
+                with pytest.raises(InternalError, match="unconfirmed"):
+                    await runtime.get(task.id)
+                with pytest.raises(InternalError, match="unconfirmed"):
+                    await runtime.submit(request)
+                assert len(backend.submissions) == 1
 
 
 async def test_restart_fails_interrupted_tasks_and_preserves_history(tmp_path: Path) -> None:
@@ -747,6 +1184,65 @@ async def test_official_client_and_actual_sse_disconnect(tmp_path: Path) -> None
                 await client.close()
 
 
+async def test_empty_completion_cannot_reuse_previous_task_results(tmp_path: Path) -> None:
+    async with runtime_fixture(tmp_path) as (runtime, backend):
+        first = await runtime.submit(message())
+        session = backend.submissions[-1][0]
+        backend.finish(session)
+        assert (await terminal(runtime, first.id)).status.state == TaskState.TASK_STATE_COMPLETED
+        followup = await runtime.submit(message("Add another page", context_id=first.context_id))
+        snapshot = backend.snapshots[session]
+        latest = snapshot.requests[-1].model_copy(update={"state": "completed"})
+        backend.snapshots[session] = snapshot.model_copy(
+            update={
+                "requests": (*snapshot.requests[:-1], latest),
+                "plan_items": snapshot.plan_items[:-1],
+            }
+        )
+        finished = await terminal(runtime, followup.id)
+        assert finished.status.state == TaskState.TASK_STATE_FAILED
+        assert all(artifact.artifact_id != "answer" for artifact in finished.artifacts)
+
+
+@pytest.mark.parametrize("application", ["default", "live-slides"])
+async def test_control_only_plan_fails_after_bounded_correction(
+    tmp_path: Path, application: str
+) -> None:
+    model = ScriptedModel([[assistant_message('{"supersede":[]}')] for _ in range(2)])
+
+    def configure(agent: SessionAgent) -> None:
+        agent.model = model
+        agent.max_planning_retries = 1
+
+    registry = ApplicationRegistry()
+    registry.register(
+        AgentApplication(
+            name=application,
+            skill=None if application == "default" else application,
+            configure=configure,
+        )
+    )
+    service = SessionService(
+        root_config(), skill_root="skills", workspace_parent=tmp_path, application_registry=registry
+    )
+    runtime = AdapterRuntime(
+        service,
+        AdapterStore(tmp_path / "state.sqlite3"),
+        public_url="http://test",
+        application=application,
+        poll_interval=0.01,
+    )
+    await runtime.start()
+    try:
+        task = await runtime.submit(message("Create three pages"))
+        finished = await terminal(runtime, task.id)
+        assert finished.status.state == TaskState.TASK_STATE_FAILED
+        assert all(artifact.artifact_id != "answer" for artifact in finished.artifacts)
+        model.assert_complete()
+    finally:
+        await runtime.close()
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_real_interax_steering_replaces_pending_work(tmp_path: Path, cancel: bool) -> None:
     service = SessionService(root_config(), skill_root="skills", workspace_parent=tmp_path / "work")
@@ -837,6 +1333,163 @@ async def test_real_interax_steering_replaces_pending_work(tmp_path: Path, cance
         assert not (agent.workspace_root / "stale.py").exists()
         model.assert_complete()
     finally:
+        release.set()
+        await runtime.close()
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["continue", "reopen", "planning", "unavailable", "unavailable_reopen", "cancel_read_error"],
+)
+async def test_real_interax_cancel_keeps_old_work_from_running_again(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: Literal[
+        "continue", "reopen", "planning", "unavailable", "unavailable_reopen", "cancel_read_error"
+    ],
+) -> None:
+    initial_plan = (
+        item("saved", kind="interactive"),
+        item("first", kind="interactive", depends_on=("saved",)),
+        item("old", kind="interactive", depends_on=("saved",)),
+    )
+    continued_plan = (item("new", kind="interactive"),)
+    model = ScriptedModel(
+        [
+            [
+                assistant_message(
+                    json.dumps({"plan_items": [entry.model_dump(mode="json") for entry in plan]})
+                )
+            ]
+            for plan in (initial_plan, continued_plan)
+        ]
+    )
+    entered, release = asyncio.Event(), asyncio.Event()
+    validating, allow_admission = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    executed: list[str] = []
+
+    def validate_plan(_items: tuple[object, ...], _document: object) -> None:
+        loop.call_soon_threadsafe(validating.set)
+        if not allow_admission.wait(10):
+            raise TimeoutError("Timed out waiting to admit the old plan")
+
+    async def execute(context: TaskContext, emit: EventEmitter) -> str:
+        identity = context.item.id
+        executed.append(identity)
+        if identity == "first":
+            entered.set()
+            await release.wait()
+        context.workspace.write_file(f"{identity}.py", "result = 1\n")
+        return "verified"
+
+    async def delegate(
+        example: SessionExample,
+        goal: str,
+        *,
+        request_id: str | None = None,
+        conversation_language: str | None = None,
+    ) -> AsyncIterator[StreamingEvent]:
+        agent = example.initialize()
+        agent.model = model
+        agent.max_concurrency = 1
+        if scenario == "planning" and goal == "Initial work":
+            agent.plan_validator = validate_plan
+        async for event in agent.run_streamed(
+            request=goal, _request_id=request_id, executor=CallbackExecutor(execute)
+        ):
+            yield event
+
+    monkeypatch.setattr(SessionExample, "delegate", delegate)
+
+    def new_runtime() -> AdapterRuntime:
+        service = SessionService(
+            root_config(), skill_root="skills", workspace_parent=tmp_path / "work"
+        )
+        return AdapterRuntime(
+            service,
+            AdapterStore(tmp_path / "state.sqlite3"),
+            public_url="http://test",
+            application="live-slides",
+            poll_interval=0.01,
+        )
+
+    runtime = new_runtime()
+    await runtime.start()
+    try:
+        request = message("Initial work")
+        started = await runtime.submit(request)
+        await asyncio.wait_for((validating if scenario == "planning" else entered).wait(), 5)
+        session_id = await runtime.store.session(started.context_id)
+        assert session_id is not None
+        root, status = await runtime.service.status_source(session_id)
+        if scenario == "planning":
+            assert not status.plan_items
+        else:
+            assert {entry.id: entry.status for entry in status.plan_items} == {
+                "saved": "done",
+                "first": "processing",
+                "old": "pending",
+            }
+            assert (root / "saved.py").read_text() == "result = 1\n"
+
+        if scenario == "cancel_read_error":
+
+            def unavailable_workspace(catalog: SessionCatalog, identity: str) -> Path:
+                raise OSError("cancel workspace read failed")
+
+            with monkeypatch.context() as fault:
+                fault.setattr(SessionCatalog, "workspace", unavailable_workspace)
+                with pytest.raises(OSError, match="cancel workspace read failed"):
+                    await runtime.cancel(started.id)
+            canceled = await terminal(runtime, started.id)
+            assert canceled.status.state == TaskState.TASK_STATE_CANCELED
+        elif scenario.startswith("unavailable"):
+
+            def unavailable(catalog: SessionCatalog, identity: str) -> None:
+                raise OSError("workspace unavailable")
+
+            async with aclosing(runtime.watch(started.id)) as events:
+                assert isinstance(await anext(events), Task)
+                with monkeypatch.context() as fault:
+                    fault.setattr(SessionCatalog, "load", unavailable)
+                    with fail_after(5):
+                        terminal_states = [
+                            event.status.state
+                            async for event in events
+                            if isinstance(event, TaskStatusUpdateEvent)
+                            and event.status.state in TERMINAL_TASK_STATES
+                        ]
+                    assert terminal_states == [TaskState.TASK_STATE_FAILED]
+                    failed = await runtime.get(started.id)
+                    assert failed.status.state == TaskState.TASK_STATE_FAILED
+                    assert await runtime.submit(request) == failed
+        else:
+            canceled = await runtime.cancel(started.id)
+            assert canceled.status.state == TaskState.TASK_STATE_CANCELED
+        release.set()
+        allow_admission.set()
+        if scenario in {"reopen", "unavailable_reopen", "cancel_read_error"}:
+            await runtime.close()
+            runtime = new_runtime()
+            await runtime.start()
+        if not scenario.startswith("unavailable"):
+            assert (await runtime.get(started.id)).status.state == TaskState.TASK_STATE_CANCELED
+
+        continued = await runtime.submit(message("Only do new work", context_id=started.context_id))
+        assert continued.id != started.id
+        finished = await terminal(runtime, continued.id)
+        assert finished.status.state == TaskState.TASK_STATE_COMPLETED
+        if scenario == "planning":
+            assert executed == ["new"]
+            assert sorted(path.name for path in root.glob("*.py")) == ["new.py"]
+        else:
+            assert executed == ["saved", "first", "new"]
+            assert sorted(path.name for path in root.glob("*.py")) == ["new.py", "saved.py"]
+            assert (root / "saved.py").read_text() == "result = 1\n"
+        model.assert_complete()
+    finally:
+        allow_admission.set()
         release.set()
         await runtime.close()
 
@@ -1416,3 +2069,66 @@ async def test_official_client_asgi_extensions_snapshots_and_sse(
                 assert responses == 1
             finally:
                 await client.close()
+
+
+async def test_lifespan_runs_all_shutdown_hooks_when_runtime_close_or_hook_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+
+    async def failing_hook() -> None:
+        events.append("hook1")
+        raise RuntimeError("hook1 boom")
+
+    async def second_hook() -> None:
+        events.append("hook2")
+
+    app = create_app(
+        cast(SessionService, MemoryBackend()),
+        database=tmp_path / "state.sqlite3",
+        public_url="http://test",
+        poll_interval=0.01,
+        on_shutdown=(failing_hook, second_hook),
+    )
+    runtime = cast(AdapterRuntime, app.state.a2a_runtime)
+    real_close = runtime.close
+
+    async def failing_close() -> None:
+        events.append("runtime.close")
+        await real_close()
+        raise RuntimeError("runtime close boom")
+
+    monkeypatch.setattr(runtime, "close", failing_close)
+    with pytest.raises(RuntimeError, match="runtime close boom"):
+        async with app.router.lifespan_context(app):
+            pass
+
+    assert events == ["runtime.close", "hook1", "hook2"]
+
+
+@pytest.mark.parametrize("error_type", [asyncio.CancelledError, RuntimeError])
+async def test_lifespan_propagates_first_hook_failure_after_remaining_hooks(
+    tmp_path: Path, error_type: type[BaseException]
+) -> None:
+    events: list[str] = []
+    failure = error_type("first hook failed")
+
+    async def failing_hook() -> None:
+        events.append("first")
+        raise failure
+
+    async def second_hook() -> None:
+        events.append("second")
+
+    app = create_app(
+        cast(SessionService, MemoryBackend()),
+        database=tmp_path / "state.sqlite3",
+        public_url="http://test",
+        on_shutdown=(failing_hook, second_hook),
+    )
+    with pytest.raises(error_type) as caught:
+        async with app.router.lifespan_context(app):
+            pass
+
+    assert caught.value is failure
+    assert events == ["first", "second"]

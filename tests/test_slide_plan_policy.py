@@ -102,3 +102,38 @@ def test_slide_policy_allows_page_creation_record_then_block() -> None:
     internal_renderboard(agent).create_item(0, "title", "<h1>Solar System</h1>")
     proposal_value = proposal("earth-title", pageid=1, page_title="Earth")
     slide_module().validate_slide_plan(proposal_value, agent.read_status())
+
+
+def test_two_subjects_cannot_share_a_new_slide() -> None:
+    first = proposal("orbit", pageid=1, page_title="Orbit")
+    second = proposal("gravity", pageid=1, page_title="Gravity")
+    with pytest.raises(ValueError, match="requires a new pageid"):
+        slide_module().validate_slide_plan(
+            PlanProposal(items=first.items + second.items), StatusDocument(session_id="slides")
+        )
+
+
+def test_chart_edit_preserves_page_subject(tmp_path: Path) -> None:
+    agent = StreamingAgent(
+        name="edit", skill_root=Path("skills"), skill_name="live-slides", workspace_parent=tmp_path
+    )
+    board = internal_renderboard(agent)
+    board.create_item(0, "chart", "<p>Revenue</p>")
+    document = agent.read_status()
+    plan = proposal("chart", pageid=0, page_title=None)
+    operation = plan.items[0].renderboard_operation
+    assert operation is not None
+    edit = operation.model_copy(update={"action": "update_item", "content": "<p>Revenue ($)</p>"})
+    validate = slide_module().validate_slide_plan
+    for title in (None, "Different subject"):
+        block = plan.items[0].model_copy(
+            update={
+                "kind": "diagram",
+                "renderboard_operation": edit.model_copy(update={"page_title": title}),
+            }
+        )
+        if title is None:
+            validate(PlanProposal(items=(block,)), document)
+        else:
+            with pytest.raises(ValueError, match="requires a new pageid"):
+                validate(PlanProposal(items=(block,)), document)

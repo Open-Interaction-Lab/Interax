@@ -7,8 +7,10 @@ import base64
 import json
 from collections.abc import AsyncIterator
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
+import aiohttp
+from openai.types.live.error_event import ErrorEvent
 from openai.types.live.input_transcript_delta_event import InputTranscriptDeltaEvent
 from openai.types.live.output_audio_delta_event import OutputAudioDeltaEvent
 from openai.types.live.output_transcript_delta_event import OutputTranscriptDeltaEvent
@@ -16,6 +18,8 @@ from openai.types.live.response_event import ResponseEvent
 from openai.types.live.session_closed_event import SessionClosedEvent
 from openai.types.live.session_started_event import SessionStartedEvent
 from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
     EndFrame,
     FunctionCallCancelFrame,
     FunctionCallResultFrame,
@@ -47,6 +51,20 @@ from interax_voice.live import (
     LiveTranscriptionBridge,
     LLMResponsePendingFrame,
     OpenAILiveLLMService,
+)
+from interax_voice.pipeline import create_pipeline
+from interax_voice.services import OpenAILiveLLMConfig
+
+from .test_pipeline import (
+    CONNECT_WAIT,
+    LLM_KEY_ENV,
+    PIPELINE_PARAMS,
+    FakeASR,
+    FakeInterax,
+    FakeModels,
+    FakeTransport,
+    fake_upstreams,
+    utterance,
 )
 
 
@@ -190,6 +208,115 @@ class FakeLiveClient:
         self.closed = True
 
 
+@pytest.mark.parametrize("quick_answer", [False, True], ids=["after-idle", "before-idle"])
+@pytest.mark.parametrize("prefix", ["", "<answer> "], ids=["single-tag", "adjacent-tags"])
+async def test_live_clarification_blocks_until_the_user_answers(
+    monkeypatch: pytest.MonkeyPatch,
+    quick_answer: bool,
+    prefix: str,
+) -> None:
+    class ClarifyingConnection(FakeLiveConnection):
+        async def emit_live_turn(self) -> None:
+            async def user_input(text: str) -> None:
+                await self.events.put(
+                    InputTranscriptDeltaEvent.model_construct(
+                        type="session.input_transcript.delta",
+                        delta=text,
+                    )
+                )
+
+            async def delegate(call_id: str, message: str) -> None:
+                for event in [
+                    {"type": "response.created", "response": {"id": call_id}},
+                    {
+                        "type": "response.output_item.done",
+                        "item": {
+                            "type": "function_call",
+                            "call_id": call_id,
+                            "name": "send_message",
+                            "arguments": json.dumps({"agent": "interax", "message": message}),
+                        },
+                    },
+                    {"type": "response.completed", "response": {"id": call_id}},
+                ]:
+                    await self.events.put(
+                        ResponseEvent.model_construct(
+                            type="response.event",
+                            delegation_id=call_id,
+                            event=event,
+                        )
+                    )
+
+            await user_input("Make a chart")
+            await asyncio.sleep(0.1 if quick_answer else 1.3)
+            for delta in (prefix + "<needs_", "clarification>Who is it for?"):
+                await self.events.put(
+                    OutputTranscriptDeltaEvent.model_construct(
+                        type="session.output_transcript.delta",
+                        delta=delta,
+                    )
+                )
+            await asyncio.sleep(0.15)
+            await delegate("during-question", "Too early")
+            if not quick_answer:
+                await asyncio.sleep(2.05)
+                await delegate("after-idle", "Still too early")
+                await asyncio.sleep(0.15)
+                await user_input(" ")
+                await delegate("after-empty-transcript", "Still too early")
+            await asyncio.sleep(0.1)
+            await user_input("For beginners")
+            await delegate("after-answer", "Prepare it for beginners")
+
+    connection = ClarifyingConnection()
+    monkeypatch.setattr("interax_voice.live.AsyncOpenAI", lambda **_: FakeLiveClient(connection))
+    monkeypatch.setenv(LLM_KEY_ENV, "test-key")
+    backend = FakeInterax()
+    backend.completed = False
+    async with (
+        fake_upstreams(FakeASR([], {}), FakeModels([]), backend) as config,
+        aiohttp.ClientSession() as http,
+    ):
+        config.llm = OpenAILiveLLMConfig(api_key_env=LLM_KEY_ENV, use_external_asr=False)
+        await run_test(
+            create_pipeline(config, FakeTransport(), http, "client:1"),
+            frames_to_send=[
+                SleepFrame(CONNECT_WAIT),
+                *utterance(),
+                SleepFrame(1.0 if quick_answer else 4.3),
+            ],
+            pipeline_params=PIPELINE_PARAMS,
+        )
+
+    expected = {
+        "during-question": "blocked_by_clarification",
+        "after-answer": "accepted",
+    }
+    if not quick_answer:
+        expected.update(
+            {
+                "after-idle": "blocked_by_clarification",
+                "after-empty-transcript": "blocked_by_clarification",
+            }
+        )
+    assert {
+        item["call_id"]: json.loads(item["output"])["status"]
+        for event in connection.sent
+        if event["type"] == "response.item.create"
+        and (item := event["item"])["type"] == "function_call_output"
+    } == expected
+    assert backend.calls == [
+        (
+            "SendMessage",
+            {
+                "agent": "interax",
+                "message": "Prepare it for beginners",
+                "metadata": {"conversation_language": "en"},
+            },
+        ),
+    ]
+
+
 async def test_gpt_live_streams_audio_transcripts_and_a2a_delegations(monkeypatch):
     connection = FakeLiveConnection()
     client = FakeLiveClient(connection)
@@ -248,7 +375,7 @@ async def test_gpt_live_streams_audio_transcripts_and_a2a_delegations(monkeypatc
         and event["item"]["type"] == "function_call_output"
     ]
     assert json.loads(tool_outputs[0]["output"])["task_id"] == "task-1"
-    assert not any(event["type"] == "response.create" for event in connection.sent)
+    assert sum(event["type"] == "response.create" for event in connection.sent) == 1
     assert not commentary
     transcripts = [
         frame
@@ -331,7 +458,7 @@ async def test_live_reports_pending_response_before_the_first_output(
         monkeypatch.setattr(live_service, "schedule_response_end", AsyncMock())
         await live_service.process_output_transcript_delta("回答。")
     elif release == "silence":
-        await live_service._pending_response_task
+        await live_service._pending_response.timer
     elif release in {"interrupt", "upstream_interrupt"}:
         direction = (
             FrameDirection.UPSTREAM
@@ -394,6 +521,31 @@ async def test_long_live_context_preserves_text_with_bounded_events(live_service
     ) + ["session.commentary.append" if should_speak else "session.thinking.append"]
 
 
+async def test_live_is_not_sent_its_own_conversation(live_service, monkeypatch, live_timers):
+    connection = AsyncMock()
+    live_service._connection = connection
+    monkeypatch.setattr(live_service, "push_frame", AsyncMock())
+    monkeypatch.setattr(live_service, "broadcast_frame", AsyncMock())
+    for delta in ("Show me", " a heat pump"):
+        await live_service.process_input_transcript_delta(delta)
+    for delta in ("Sure — a diagram", " or an animation?"):
+        await live_service.process_output_transcript_delta(delta)
+    await live_service.append_new_context(
+        [
+            {"role": "user", "content": "The user likes animations.\n\nShow me a heat pump"},
+            {"role": "assistant", "content": "Sure — a diagram or an animation?"},
+            {"role": "user", "content": "Show me a heat pump"},
+            {"role": "assistant", "content": "Narration from the lecture."},
+        ]
+    )
+    sent = [
+        call.args[0]["content"]
+        for call in connection.send.await_args_list
+        if call.args[0]["type"] == "session.thinking.append"
+    ]
+    assert sent == ["user: The user likes animations.", "assistant: Narration from the lecture."]
+
+
 async def test_failed_context_send_can_be_retried(live_service):
     connection = AsyncMock()
     live_service._connection = connection
@@ -417,11 +569,13 @@ async def test_tool_continuation_is_pending_until_the_next_response_or_terminal_
     connection = FakeLiveConnection()
     live_service._connection = connection
     live_service._received_output_for_input = True
-    live_service._pending_calls = {"call1": "r1"}
-    live_service._response_calls = {"r1": {"call1"}}
+    monkeypatch.setattr(live_service, "run_function_calls", AsyncMock())
+    await emit_response_event(live_service, "r1", "response.created")
+    await emit_tool_call(live_service, "r1", "call1")
     frames = AsyncMock()
+    errors = AsyncMock()
     monkeypatch.setattr(live_service, "push_frame", frames)
-    monkeypatch.setattr(live_service, "push_error", AsyncMock())
+    monkeypatch.setattr(live_service, "push_error", errors)
     if release == "timeout":
         monkeypatch.setattr("interax_voice.live.FIRST_OUTPUT_TIMEOUT_SECONDS", 0)
 
@@ -442,12 +596,7 @@ async def test_tool_continuation_is_pending_until_the_next_response_or_terminal_
         await send(event)
 
     monkeypatch.setattr(connection, "send", send_with_check)
-    await live_service.process_response_event(
-        ResponseEvent.model_construct(
-            type="response.event",
-            event={"type": "response.completed", "response": {"id": "r1"}},
-        )
-    )
+    await emit_response_event(live_service, "r1", "response.completed")
     result = FunctionCallResultFrame(
         function_name="get_task", tool_call_id="call1", arguments={}, result={"message": ""}
     )
@@ -461,25 +610,32 @@ async def test_tool_continuation_is_pending_until_the_next_response_or_terminal_
             monkeypatch.setattr(live_service, "schedule_response_end", AsyncMock())
             await live_service.process_output_transcript_delta("补充说明。")
         elif release == "failed":
-            await live_service.process_response_event(
-                ResponseEvent.model_construct(
-                    type="response.event",
-                    event={"type": "response.failed", "response": {"id": "r2"}},
-                )
-            )
+            await emit_response_event(live_service, "r2", "response.created", delegation_id="r1")
+            await emit_response_event(live_service, "r2", "response.failed", delegation_id="r1")
         elif release == "interrupt":
             await live_service.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
         elif release == "eof":
             await connection.events.put(None)
             await live_service.receive_events()
         else:
-            await live_service._pending_response_task
+            await live_service._pending_response.timer
     assert pending() == [True, False]
+    assert sum(event["type"] == "response.create" for event in connection.sent) == (
+        0 if release == "send_error" else 2 if release == "timeout" else 1
+    )
+    if release == "timeout":
+        errors.assert_awaited_once_with("OpenAI Live response timed out after retry")
+    elif release == "send_error":
+        assert errors.await_count == 1
+        assert errors.await_args is not None
+        assert errors.await_args.args == ("OpenAI Live response continuation failed",)
+    elif release in {"output", "interrupt"}:
+        errors.assert_not_awaited()
 
 
 @pytest.mark.parametrize("result_first", [True, False])
 @pytest.mark.parametrize(
-    "run_llm, should_continue",
+    "run_llm, expects_reply",
     [
         ((None, None), True),
         ((False,), False),
@@ -490,20 +646,18 @@ async def test_tool_continuation_is_pending_until_the_next_response_or_terminal_
     ],
 )
 async def test_tool_results_resume_responses_once_after_all_calls_finish(
-    live_service, monkeypatch, live_timers, result_first, run_llm, should_continue
+    live_service, monkeypatch, live_timers, result_first, run_llm, expects_reply
 ):
     connection = AsyncMock()
     live_service._connection = connection
     monkeypatch.setattr(live_service, "push_frame", AsyncMock())
+    monkeypatch.setattr(live_service, "run_function_calls", AsyncMock())
     call_ids = [f"call{index}" for index in range(len(run_llm))]
-    live_service._pending_calls = dict.fromkeys(call_ids, "r1")
-    live_service._response_calls = {"r1": set(call_ids)}
-    completed = ResponseEvent.model_construct(
-        type="response.event",
-        event={"type": "response.completed", "response": {"id": "r1"}},
-    )
+    await emit_response_event(live_service, "r1", "response.created")
+    for call_id in call_ids:
+        await emit_tool_call(live_service, "r1", call_id)
     if not result_first:
-        await live_service.process_response_event(completed)
+        await emit_response_event(live_service, "r1", "response.completed")
     for call_id, preference in zip(call_ids, run_llm, strict=True):
         result = FunctionCallResultFrame(
             function_name="get_task",
@@ -515,12 +669,12 @@ async def test_tool_results_resume_responses_once_after_all_calls_finish(
         await live_service.send_delegation_result(result)
         await live_service.send_delegation_result(result)
     if result_first:
-        await live_service.process_response_event(completed)
+        await emit_response_event(live_service, "r1", "response.completed")
     events = [call.args[0] for call in connection.send.call_args_list]
     assert [event["type"] for event in events] == (
-        ["response.item.create"] * len(call_ids) + ["response.create"] * should_continue
+        ["response.item.create"] * len(call_ids) + ["response.create"]
     )
-    assert (live_service._pending_response_task is not None) == should_continue
+    assert (live_service._pending_response is not None) == expects_reply
     assert json.loads(events[0]["item"]["output"]) == {"message": ""}
 
 
@@ -533,15 +687,11 @@ async def test_silent_tool_handoff_clears_the_existing_first_output_wait(
     live_service._connection = connection
     output = AsyncMock()
     monkeypatch.setattr(live_service, "push_frame", output)
-    live_service._pending_calls = {"call1": "r1"}
-    live_service._response_calls = {"r1": {"call1"}}
+    monkeypatch.setattr(live_service, "run_function_calls", AsyncMock())
     await live_service.expect_pending_response()
-    await live_service.process_response_event(
-        ResponseEvent.model_construct(
-            type="response.event",
-            event={"type": "response.completed", "response": {"id": "r1"}},
-        )
-    )
+    await emit_response_event(live_service, "r1", "response.created")
+    await emit_tool_call(live_service, "r1", "call1")
+    await emit_response_event(live_service, "r1", "response.completed")
     await live_service.send_delegation_result(
         FunctionCallResultFrame(
             function_name="get_task",
@@ -554,7 +704,270 @@ async def test_silent_tool_handoff_clears_the_existing_first_output_wait(
     assert [call.args[0].pending for call in output.await_args_list] == [True, False]
     assert [call.args[0]["type"] for call in connection.send.await_args_list] == [
         "response.item.create",
+        "response.create",
     ]
+
+
+async def emit_response_event(
+    service: OpenAILiveLLMService,
+    response_id: str,
+    event_type: str,
+    *,
+    delegation_id: str | None = None,
+) -> None:
+    await service.process_response_event(
+        ResponseEvent.model_construct(
+            type="response.event",
+            delegation_id=delegation_id or response_id,
+            event={"type": event_type, "response": {"id": response_id}},
+        )
+    )
+
+
+async def emit_tool_call(service: OpenAILiveLLMService, response_id: str, call_id: str) -> None:
+    await service.process_response_event(
+        ResponseEvent.model_construct(
+            type="response.event",
+            delegation_id=response_id,
+            event={
+                "type": "response.output_item.done",
+                "response_id": response_id,
+                "item": {
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": "get_task",
+                    "arguments": "{}",
+                },
+            },
+        )
+    )
+
+
+def tool_result(
+    call_id: str, *, run_llm: bool = True, is_final: bool = True
+) -> FunctionCallResultFrame:
+    return FunctionCallResultFrame(
+        function_name="get_task",
+        tool_call_id=call_id,
+        arguments={},
+        result={"status": "result"},
+        properties=FunctionCallResultProperties(run_llm=run_llm, is_final=is_final),
+    )
+
+
+@pytest.fixture
+def live_wire(live_service, monkeypatch, live_timers):
+    connection = FakeLiveConnection()
+    live_service._connection = connection
+    live_service.use_external_asr = True
+    # The tool bridge replies by publishing Pipecat result frames in these tests.
+    monkeypatch.setattr(live_service, "run_function_calls", AsyncMock())
+    output = AsyncMock()
+    monkeypatch.setattr(LLMService, "push_frame", output)
+    return connection, output
+
+
+def pending_updates(output: AsyncMock) -> list[bool]:
+    return [
+        call.args[0].pending
+        for call in output.await_args_list
+        if isinstance(call.args[0], LLMResponsePendingFrame)
+    ]
+
+
+async def emit_vad_turn(service: OpenAILiveLLMService) -> None:
+    await service.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    await service.process_frame(VADUserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+
+
+@pytest.mark.parametrize("completed_first", [True, False])
+async def test_live_waits_past_first_output_timeout_for_tool_result(
+    live_service, live_wire, monkeypatch, completed_first
+):
+    connection, output = live_wire
+    monkeypatch.setattr("interax_voice.live.FIRST_OUTPUT_TIMEOUT_SECONDS", 0)
+    await emit_vad_turn(live_service)
+    await emit_response_event(live_service, "r1", "response.created")
+    await emit_tool_call(live_service, "r1", "call1")
+    if completed_first:
+        await emit_response_event(live_service, "r1", "response.completed")
+
+    await asyncio.wait_for(live_service._pending_response.timer, timeout=2)
+    assert connection.sent == []
+    assert pending_updates(output) == [True]
+
+    await live_service.push_frame(tool_result("call1"))
+    if not completed_first:
+        assert [event["type"] for event in connection.sent] == ["response.item.create"]
+        await emit_response_event(live_service, "r1", "response.completed")
+    await live_service.process_output_transcript_delta("工具已返回。")
+    assert [event["type"] for event in connection.sent] == [
+        "response.item.create",
+        "response.create",
+    ]
+    assert pending_updates(output) == [True, False]
+
+
+async def test_late_silent_tool_result_leaves_next_turn_free_to_retry_once(
+    live_service, live_wire, monkeypatch
+):
+    connection, output = live_wire
+    monkeypatch.setattr("interax_voice.live.FIRST_OUTPUT_TIMEOUT_SECONDS", 0)
+    await emit_vad_turn(live_service)
+    await emit_response_event(live_service, "old", "response.created")
+    await emit_tool_call(live_service, "old", "old-call")
+    await emit_response_event(live_service, "old", "response.completed")
+    await emit_vad_turn(live_service)
+
+    await live_service.push_frame(tool_result("old-call", run_llm=False))
+    await emit_response_event(
+        live_service, "old-continuation", "response.created", delegation_id="old"
+    )
+    silence = base64.b64encode(b"\x00\x00" * 480).decode("ascii")
+    await live_service.process_output_audio_delta(silence)
+    assert pending_updates(output) == [True, False, True]
+    await asyncio.wait_for(live_service._pending_response.timer, timeout=2)
+    assert [event["type"] for event in connection.sent] == [
+        "response.item.create",
+        "response.create",
+        "response.create",
+    ]
+    assert pending_updates(output) == [True, False, True, False]
+
+
+async def test_live_does_not_retry_while_sending_tool_continuation(
+    live_service, live_wire, monkeypatch
+):
+    connection, output = live_wire
+    monkeypatch.setattr("interax_voice.live.FIRST_OUTPUT_TIMEOUT_SECONDS", 0)
+    await emit_vad_turn(live_service)
+    await emit_response_event(live_service, "r1", "response.created")
+    await emit_tool_call(live_service, "r1", "call1")
+    await emit_response_event(live_service, "r1", "response.completed")
+
+    send = connection.send
+    sending = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold_continuation(event: dict[str, Any]) -> None:
+        await send(event)
+        if event["type"] == "response.create" and not sending.is_set():
+            sending.set()
+            await release.wait()
+
+    monkeypatch.setattr(connection, "send", hold_continuation)
+    delivery = asyncio.create_task(live_service.push_frame(tool_result("call1")))
+    try:
+        await asyncio.wait_for(sending.wait(), timeout=2)
+        assert live_service._pending_response.timer is None
+        assert [event["type"] for event in connection.sent] == [
+            "response.item.create",
+            "response.create",
+        ]
+        assert pending_updates(output) == [True]
+    finally:
+        release.set()
+        await delivery
+    await live_service.process_output_transcript_delta("工具已返回。")
+    assert pending_updates(output) == [True, False]
+
+
+@pytest.mark.parametrize("completed_first", [True, False])
+async def test_live_submits_out_of_order_final_results_once_before_continuing(
+    live_service, live_wire, monkeypatch, completed_first
+):
+    connection, _ = live_wire
+    await emit_vad_turn(live_service)
+    await emit_response_event(live_service, "r1", "response.created")
+    await emit_tool_call(live_service, "r1", "call1")
+    await emit_tool_call(live_service, "r1", "call2")
+    if completed_first:
+        await emit_response_event(live_service, "r1", "response.completed")
+
+    sending = asyncio.Event()
+    release = asyncio.Event()
+    send = connection.send
+
+    async def hold_first_send(event: dict[str, Any]) -> None:
+        if not sending.is_set():
+            sending.set()
+            await release.wait()
+        await send(event)
+
+    monkeypatch.setattr(connection, "send", hold_first_send)
+    second_result = asyncio.create_task(live_service.push_frame(tool_result("call2")))
+    try:
+        await asyncio.wait_for(sending.wait(), timeout=2)
+        await live_service.push_frame(tool_result("call1", is_final=False))
+        await live_service.push_frame(tool_result("call2"))
+        await live_service.push_frame(tool_result("call1"))
+        if not completed_first:
+            await emit_response_event(live_service, "r1", "response.completed")
+        sent_before_release = connection.sent.copy()
+    finally:
+        release.set()
+        await second_result
+    await live_service.push_frame(tool_result("call2"))
+    await emit_response_event(live_service, "r1", "response.completed")
+    assert [event["type"] for event in sent_before_release] == ["response.item.create"]
+    assert sent_before_release[0]["item"]["call_id"] == "call1"
+    assert [event["type"] for event in connection.sent] == [
+        "response.item.create",
+        "response.item.create",
+        "response.create",
+    ]
+    assert [event["item"]["call_id"] for event in connection.sent[:2]] == ["call1", "call2"]
+
+
+async def test_silent_audio_does_not_count_as_speech(live_service, monkeypatch, live_timers):
+    output = AsyncMock()
+    monkeypatch.setattr(live_service, "push_frame", output)
+    monkeypatch.setattr("interax_voice.live.RESPONSE_IDLE_SECONDS", 0.05)
+    silent = base64.b64encode(b"\x00\x00" * 480).decode("ascii")
+    speech = base64.b64encode(b"\x00\x10" * 480).decode("ascii")
+
+    def speaking_changes() -> list[type]:
+        return [
+            type(call.args[0])
+            for call in output.await_args_list
+            if isinstance(call.args[0], (BotStartedSpeakingFrame, BotStoppedSpeakingFrame))
+        ]
+
+    await live_service.process_output_audio_delta(silent)
+    assert speaking_changes() == []
+    await live_service.process_output_audio_delta(speech)
+    for _ in range(10):
+        await asyncio.sleep(0.02)
+        await live_service.process_output_audio_delta(silent)
+    assert speaking_changes() == [BotStartedSpeakingFrame, BotStoppedSpeakingFrame]
+    audio = [c for c in output.await_args_list if isinstance(c.args[0], OutputAudioRawFrame)]
+    assert len(audio) == 12
+
+
+async def test_failed_live_response_retry_is_reported(
+    live_service, monkeypatch, live_timers
+) -> None:
+    connection = AsyncMock()
+    connection.send.side_effect = OSError("Live connection closed")
+    frames = AsyncMock()
+    errors = AsyncMock()
+    live_service._connection = connection
+    monkeypatch.setattr(live_service, "push_frame", frames)
+    monkeypatch.setattr(live_service, "push_error", errors)
+    monkeypatch.setattr("interax_voice.live.FIRST_OUTPUT_TIMEOUT_SECONDS", 0)
+
+    await live_service.expect_pending_response()
+    await live_service._pending_response.timer
+
+    errors.assert_awaited_once()
+    assert errors.await_args is not None
+    assert errors.await_args.args == ("OpenAI Live response retry failed",)
+    assert isinstance(errors.await_args.kwargs["exception"], OSError)
+    assert [
+        frame.args[0].pending
+        for frame in frames.call_args_list
+        if isinstance(frame.args[0], LLMResponsePendingFrame)
+    ] == [True, False]
 
 
 @pytest.mark.parametrize("timeout", [True, False])
@@ -564,25 +977,23 @@ async def test_cancelled_tool_settles_response(
 ):
     connection = AsyncMock()
     live_service._connection = connection
-    live_service._pending_calls = {"call1": "r1"}
-    live_service._response_calls = {"r1": {"call1"}}
     monkeypatch.setattr(LLMService, "push_frame", AsyncMock())
-    completed = ResponseEvent.model_construct(
-        type="response.event",
-        event={"type": "response.completed", "response": {"id": "r1"}},
-    )
+    monkeypatch.setattr(live_service, "run_function_calls", AsyncMock())
+    await emit_response_event(live_service, "r1", "response.created")
+    await emit_tool_call(live_service, "r1", "call1")
     if completed_first:
-        await live_service.process_response_event(completed)
+        await emit_response_event(live_service, "r1", "response.completed")
     await live_service.push_frame(
         FunctionCallCancelFrame(function_name="send_message", tool_call_id="call1", run_llm=timeout)
     )
     if not completed_first:
-        await live_service.process_response_event(completed)
+        await emit_response_event(live_service, "r1", "response.completed")
     events = [call.args[0] for call in connection.send.call_args_list]
     assert json.loads(events[0]["item"]["output"])["status"] == "cancelled"
-    assert sum(event["type"] == "response.create" for event in events) == int(timeout)
+    assert sum(event["type"] == "response.create" for event in events) == 1
+    assert (live_service._pending_response is not None) == timeout
     assert not live_service._pending_calls
-    assert not live_service._response_calls
+    assert not live_service._responses
 
 
 @pytest.mark.parametrize("terminal", ["response.failed", "response.incomplete"])
@@ -591,8 +1002,9 @@ async def test_failed_response_can_retire_while_tool_output_is_sending(
 ):
     connection = AsyncMock()
     live_service._connection = connection
-    live_service._pending_calls = {"call1": "r1"}
-    live_service._response_calls = {"r1": {"call1"}}
+    monkeypatch.setattr(live_service, "run_function_calls", AsyncMock())
+    await emit_response_event(live_service, "r1", "response.created")
+    await emit_tool_call(live_service, "r1", "call1")
     sending = asyncio.Event()
     release = asyncio.Event()
 
@@ -613,15 +1025,11 @@ async def test_failed_response_can_retire_while_tool_output_is_sending(
         )
     )
     await sending.wait()
-    await live_service.process_response_event(
-        ResponseEvent.model_construct(
-            type="response.event", event={"type": terminal, "response": {"id": "r1"}}
-        )
-    )
+    await emit_response_event(live_service, "r1", terminal)
     release.set()
     await delivery
     assert not live_service._pending_calls
-    assert not live_service._response_calls
+    assert not live_service._responses
     assert connection.send.await_count == 1
 
 
@@ -850,8 +1258,9 @@ async def test_final_transcript_survives_base_speaking_flag_changes(live_service
     live_service._user_speaking = False
     monkeypatch.setattr(live_service, "create_task", asyncio.create_task)
     await live_service.finish_user_turn_now()
-    live_service._pending_response_task.cancel()
-    await asyncio.gather(live_service._pending_response_task, return_exceptions=True)
+    timer = live_service._pending_response.timer
+    timer.cancel()
+    await asyncio.gather(timer, return_exceptions=True)
     transcripts = [
         call for call in pushed.call_args_list if isinstance(call.args[0], TranscriptionFrame)
     ]
@@ -865,32 +1274,170 @@ async def test_final_transcript_survives_base_speaking_flag_changes(live_service
 
 
 async def test_tool_continuation_resets_pending_timer_instead_of_reusing_round_one(
-    live_service, monkeypatch
+    live_service, live_wire
 ):
+    connection, output = live_wire
+    await emit_vad_turn(live_service)
+    await emit_response_event(live_service, "r1", "response.created")
+    await emit_tool_call(live_service, "r1", "call1")
+    await emit_response_event(live_service, "r1", "response.completed")
+    original_timer = live_service._pending_response.timer
+    await live_service.push_frame(tool_result("call1"))
+    assert original_timer.cancelled()
+    assert live_service._pending_response.timer is not None
+    assert live_service._pending_response.timer is not original_timer
+    assert [event["type"] for event in connection.sent] == [
+        "response.item.create",
+        "response.create",
+    ]
+    assert pending_updates(output) == [True]
+    await live_service.process_output_transcript_delta("工具已返回。")
+    assert pending_updates(output) == [True, False]
+
+
+async def test_live_delegation_created_event_is_logged(live_service, monkeypatch) -> None:
+    from types import SimpleNamespace
+
     from interax_voice import live as live_module
 
-    monkeypatch.setattr(live_module, "FIRST_OUTPUT_TIMEOUT_SECONDS", 0.08)
-    pushed: list[Any] = []
+    info = Mock()
+    monkeypatch.setattr(live_module, "logger", SimpleNamespace(info=info))
+    event = ResponseEvent.model_construct(
+        type="response.event",
+        event_id="delegation-created",
+        delegation_id="delegation-42",
+        event={"type": "session.delegation.created"},
+    )
 
-    async def capture(frame, direction=FrameDirection.DOWNSTREAM):
-        pushed.append(frame)
+    await live_service.process_response_event(event)
 
-    monkeypatch.setattr(live_service, "push_frame", capture)
+    info.assert_called_once_with("OpenAI Live delegation created: {}", "delegation-42")
+
+
+async def test_first_output_timeout_retries_when_live_has_no_active_response(
+    live_service, monkeypatch
+) -> None:
+    from interax_voice import live as live_module
+
+    monkeypatch.setattr(live_module, "FIRST_OUTPUT_TIMEOUT_SECONDS", 0)
     monkeypatch.setattr(live_service, "create_task", asyncio.create_task)
-
-    async def cancel_task(task):
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-
-    monkeypatch.setattr(live_service, "cancel_task", cancel_task)
+    connection = FakeLiveConnection()
+    live_service._connection = connection
 
     await live_service.expect_pending_response()
-    await asyncio.sleep(0.05)
-    # Round 1 only invoked a tool and never produced output; round 2 must get a fresh timeout.
-    await live_service.expect_pending_response(tool_continuation=True)
-    await asyncio.sleep(0.045)
-    pending_frames = [f for f in pushed if isinstance(f, live_module.LLMResponsePendingFrame)]
-    assert [f.pending for f in pending_frames] == [True]
-    await live_service.finish_pending_response()
-    pending_frames = [f for f in pushed if isinstance(f, live_module.LLMResponsePendingFrame)]
-    assert [f.pending for f in pending_frames] == [True, False]
+    await asyncio.wait_for(live_service._pending_response.timer, timeout=2)
+
+    assert [event["type"] for event in connection.sent] == ["response.create"]
+    assert live_service._pending_response is None
+
+
+async def test_first_output_timeout_does_not_retry_an_active_live_response(
+    live_service, monkeypatch
+) -> None:
+    from interax_voice import live as live_module
+
+    monkeypatch.setattr(live_module, "FIRST_OUTPUT_TIMEOUT_SECONDS", 0)
+    monkeypatch.setattr(live_service, "create_task", asyncio.create_task)
+    connection = FakeLiveConnection()
+    live_service._connection = connection
+    await emit_response_event(live_service, "response-active", "response.created")
+
+    await live_service.expect_pending_response()
+    await asyncio.wait_for(live_service._pending_response.timer, timeout=2)
+
+    assert connection.sent == []
+    assert live_service._pending_response is None
+
+
+@pytest.mark.parametrize("terminal", ["eof", "closed"])
+async def test_live_disconnect_reports_permanent_failure_and_releases_startup(
+    live_service, monkeypatch, terminal
+) -> None:
+    connection = FakeLiveConnection()
+    live_service._connection = connection
+    error = AsyncMock()
+    monkeypatch.setattr(live_service, "push_error", error)
+    if terminal == "closed":
+        await connection.events.put(SessionClosedEvent.model_construct(type="session.closed"))
+    else:
+        await connection.events.put(None)
+
+    await live_service.receive_events()
+
+    assert live_service._session_started.is_set()
+    assert live_service._startup_error == "OpenAI Live connection closed unexpectedly"
+    error.assert_awaited_once_with(
+        "OpenAI Live connection closed unexpectedly", force_treat_as_permanent=True
+    )
+
+
+@pytest.mark.parametrize(
+    ("message", "code", "expected"),
+    [
+        ("Incorrect API key", "invalid_api_key", "Incorrect API key"),
+        (" ", "invalid_api_key", "OpenAI Live error: invalid_api_key"),
+        ("", "", "OpenAI Live session failed"),
+    ],
+)
+async def test_live_provider_error_always_has_a_readable_message(
+    live_service, monkeypatch, message, code, expected
+) -> None:
+    connection = FakeLiveConnection()
+    live_service._connection = connection
+    error = AsyncMock()
+    monkeypatch.setattr(live_service, "push_error", error)
+    await connection.events.put(
+        ErrorEvent.model_validate(
+            {
+                "type": "error",
+                "event_id": "error-1",
+                "error": {"type": "invalid_request_error", "code": code, "message": message},
+            }
+        )
+    )
+
+    await live_service.receive_events()
+
+    assert live_service._session_started.is_set()
+    assert live_service._startup_error == expected
+    error.assert_awaited_once_with(expected, force_treat_as_permanent=True)
+
+
+@pytest.mark.parametrize("next_turn", [False, True])
+async def test_failed_tool_output_releases_only_its_own_turn(
+    live_service, live_wire, monkeypatch, next_turn: bool
+) -> None:
+    connection, output = live_wire
+    monkeypatch.setattr("interax_voice.live.FIRST_OUTPUT_TIMEOUT_SECONDS", 0)
+    await emit_vad_turn(live_service)
+    await emit_response_event(live_service, "old", "response.created")
+    await emit_tool_call(live_service, "old", "first")
+    await emit_tool_call(live_service, "old", "sibling")
+    await emit_response_event(live_service, "old", "response.completed")
+    await asyncio.wait_for(live_service._pending_response.timer, timeout=2)
+    retry = None
+    if next_turn:
+        await emit_vad_turn(live_service)
+        retry = live_service._pending_response.timer
+
+    send = connection.send
+
+    async def fail_output(event: dict[str, Any]) -> None:
+        if event["type"] == "response.item.create":
+            raise OSError("output not delivered")
+        await send(event)
+
+    monkeypatch.setattr(connection, "send", fail_output)
+    with pytest.raises(OSError, match="output not delivered"):
+        await live_service.push_frame(tool_result("first"))
+    monkeypatch.setattr(connection, "send", send)
+    await live_service.push_frame(tool_result("sibling"))
+    await live_service.push_frame(tool_result("first"))
+    if next_turn:
+        assert retry is not None
+        await asyncio.wait_for(retry, timeout=2)
+        assert pending_updates(output) == [True, False, True, False]
+        assert connection.sent == [{"type": "response.create"}]
+    else:
+        assert pending_updates(output) == [True, False]
+        assert connection.sent == []

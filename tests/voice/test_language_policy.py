@@ -10,7 +10,12 @@ pytest.importorskip("pipecat")
 from a2a_adapters.capabilities import application_skill, quick_answer_skill
 from interax_voice.backend.processor import SEND_TOOL
 from interax_voice.harness.character_task.character_task_harness import CHARACTER_TASK_PROMPT
-from interax_voice.harness.prompt.backend import A2A_PROMPT, PROCESS_PROMPT, PROCESS_PROMPT_EN
+from interax_voice.harness.prompt.backend import (
+    A2A_PROMPT,
+    A2A_PROMPT_EN,
+    PROCESS_PROMPT,
+    PROCESS_PROMPT_EN,
+)
 from interax_voice.harness.prompt.output_order import OUTPUT_ORDER_PROMPT
 from interax_voice.harness.prompt.total_prompt import (
     AUDIO_DUPLEX_INSTRUCTIONS_EN,
@@ -58,6 +63,9 @@ def test_conversation_and_artifact_language_are_independent() -> None:
 
 
 def test_backend_handoff_and_reports_preserve_language_constraints() -> None:
+    assert "只能依据" in A2A_PROMPT
+    assert "cannot inspect the rendered page" in A2A_PROMPT_EN
+    assert "returned titles, summaries, or explicit task results" in A2A_PROMPT_EN
     assert "成果语言及面向用户的进展、结果语言" in A2A_PROMPT
     assert "不会重置用户的语言偏好" in PROCESS_PROMPT
     schema = SEND_TOOL.to_default_dict()

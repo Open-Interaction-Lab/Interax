@@ -4,17 +4,18 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import httpx2
 import pytest
-from openai import APIConnectionError
+from openai import APIConnectionError, AsyncOpenAI
 from openai.types.responses import ResponseTextDeltaEvent
 from pydantic import ValidationError
 
 from interax_work import RenderboardOperation, StreamingAgent, TaskContext, function_tool
 from interax_work.edits import TextPatch
 from interax_work.items import TResponseStreamEvent
+from interax_work.models.openai_chatcompletions import OpenAIChatCompletionsModel
 from interax_work.streaming import (  # pyright: ignore[reportPrivateUsage]
     EventEmitter,
     _generated_item_html,  # pyright: ignore[reportPrivateUsage]
@@ -459,6 +460,23 @@ async def test_generated_worker_receives_declared_native_web_tools(tmp_path: Pat
     model.assert_complete()
 
 
+async def test_correction_without_changes_does_not_complete_a_rejected_edit(tmp_path: Path) -> None:
+    model = ScriptedModel(
+        [
+            [assistant_message('{"edits":[{"old":"missing","new":"New subject"}]}')],
+            [assistant_message('{"edits":[]}')],
+            [assistant_message("<p>New subject</p>")],
+        ]
+    )
+    agent = StreamingAgent(name="unchanged-correction", model=model, workspace_parent=tmp_path)
+    prepare_existing_edit(agent)
+    result = await agent.run()
+    assert result.completed
+    current = result.status.renderboard.items[0]
+    assert (agent.workspace_root / current.html_path).read_text() == "<p>New subject</p>"
+    model.assert_complete()
+
+
 @pytest.mark.parametrize("retries", [0, 2])
 async def test_generation_repair_exhaustion_preserves_existing_content(
     tmp_path: Path, retries: int
@@ -670,3 +688,461 @@ async def test_generated_create_retry_reuses_initial_item(tmp_path: Path) -> Non
     assert result.completed
     assert attempts == 2
     assert len(result.status.renderboard.items[0].revisions) == 2
+
+
+def _chatcmpl_sse_response(text: str, *, finish_reason: str) -> httpx2.Response:
+    chunks: list[dict[str, Any]] = [
+        {
+            "id": "chat-stream-1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "gateway-model",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"role": "assistant", "content": text},
+                    "finish_reason": None,
+                }
+            ],
+        },
+        {
+            "id": "chat-stream-1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "gateway-model",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+        },
+    ]
+    payload = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+    return httpx2.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        text=payload + "data: [DONE]\n\n",
+    )
+
+
+async def test_generation_retries_after_length_truncated_stream(tmp_path: Path) -> None:
+    calls = 0
+
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return _chatcmpl_sse_response("<div><p>Half written", finish_reason="length")
+        return _chatcmpl_sse_response("<div><p>Complete</p></div>", finish_reason="stop")
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as transport:
+        client = AsyncOpenAI(
+            api_key="test", base_url="https://gateway.example", http_client=transport
+        )
+        model = OpenAIChatCompletionsModel(model="gateway-model", openai_client=client)
+        agent = StreamingAgent(
+            name="truncation-retry",
+            model=model,
+            max_generation_retries=1,
+            workspace_parent=tmp_path,
+        )
+        add_plan(
+            internal_session(agent),
+            [
+                item(
+                    "create",
+                    files=(),
+                    generate_content=True,
+                    renderboard_operation=RenderboardOperation(
+                        action="create_item",
+                        pageid=0,
+                        item_id="card",
+                        content="<p>Preparing</p>",
+                    ),
+                )
+            ],
+        )
+        events = [event async for event in agent.run_streamed()]
+
+    status = agent.read_status()
+    assert status.run_state == "completed", status.run_error
+    assert calls == 2
+    assert any(
+        event.type == "model_event"
+        and event.data.get("event_type") == "response.incomplete"
+        and event.data.get("incomplete_reason") == "max_output_tokens"
+        for event in events
+    )
+    assert len([event for event in events if event.type == "generation_retry"]) == 1
+    entry = status.renderboard.items[0]
+    assert (agent.workspace_root / entry.html_path).read_text() == "<div><p>Complete</p></div>"
+
+
+async def test_generation_fails_without_committing_truncated_html_when_retries_exhausted(
+    tmp_path: Path,
+) -> None:
+    calls = 0
+
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        return _chatcmpl_sse_response("<div><p>Truncated html", finish_reason="length")
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as transport:
+        client = AsyncOpenAI(
+            api_key="test", base_url="https://gateway.example", http_client=transport
+        )
+        model = OpenAIChatCompletionsModel(model="gateway-model", openai_client=client)
+        agent = StreamingAgent(
+            name="truncation-fail",
+            model=model,
+            max_generation_retries=0,
+            workspace_parent=tmp_path,
+        )
+        prepare_existing_edit(agent)
+        result = await agent.run()
+
+    assert result.status.run_state == "failed"
+    assert calls == 1
+    assert result.status.errors[-1].error_code == "ModelBehaviorError"
+    assert "response.incomplete" in result.status.errors[-1].message
+    current = result.status.renderboard.items[0]
+    assert current.active_revision == 0
+    assert (agent.workspace_root / current.html_path).read_text() == "<p>Current source</p>"
+
+
+def _chatcmpl_tool_call_sse_response(
+    tool_name: str,
+    arguments: str,
+    *,
+    call_id: str = "call_1",
+    finish_reason: str = "tool_calls",
+) -> httpx2.Response:
+    chunks: list[dict[str, Any]] = [
+        {
+            "id": "chat-stream-tool",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "gateway-model",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": call_id,
+                                "type": "function",
+                                "function": {"name": tool_name, "arguments": arguments},
+                            }
+                        ],
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        },
+        {
+            "id": "chat-stream-tool",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "gateway-model",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+        },
+    ]
+    payload = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+    return httpx2.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        text=payload + "data: [DONE]\n\n",
+    )
+
+
+async def test_generation_truncation_retry_disables_completed_tool_without_rerunning(
+    tmp_path: Path,
+) -> None:
+    tool_runs = 0
+    seen_payloads: list[dict[str, Any]] = []
+
+    @function_tool
+    def lookup_asset(label: str) -> str:
+        nonlocal tool_runs
+        tool_runs += 1
+        return f"asset:{label}:{tool_runs}"
+
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if len(seen_payloads) == 1:
+            return _chatcmpl_tool_call_sse_response(
+                "lookup_asset",
+                json.dumps({"label": "diagram"}),
+                finish_reason="tool_calls",
+            )
+        if len(seen_payloads) == 2:
+            return _chatcmpl_sse_response("<div><p>Half written", finish_reason="length")
+        return _chatcmpl_sse_response("<div><p>asset:diagram:1</p></div>", finish_reason="stop")
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as transport:
+        client = AsyncOpenAI(
+            api_key="test", base_url="https://gateway.example", http_client=transport
+        )
+        model = OpenAIChatCompletionsModel(model="gateway-model", openai_client=client)
+        agent = StreamingAgent(
+            name="truncation-no-rerun",
+            model=model,
+            tools=[lookup_asset],
+            max_generation_retries=1,
+            workspace_parent=tmp_path,
+        )
+        add_plan(
+            internal_session(agent),
+            [
+                item(
+                    "create",
+                    files=(),
+                    generate_content=True,
+                    generation_tools=("lookup_asset",),
+                    renderboard_operation=RenderboardOperation(
+                        action="create_item",
+                        pageid=0,
+                        item_id="card",
+                        content="<p>Preparing</p>",
+                    ),
+                )
+            ],
+        )
+        result = await agent.run()
+
+    assert result.completed, result.status.run_error
+    assert tool_runs == 1
+    assert len(seen_payloads) == 3
+    assert seen_payloads[0].get("tools")
+    assert not seen_payloads[2].get("tools")
+    entry = result.status.renderboard.items[0]
+    assert (agent.workspace_root / entry.html_path).read_text() == (
+        "<div><p>asset:diagram:1</p></div>"
+    )
+
+
+async def test_generation_truncation_retry_keeps_tools_when_tool_call_arguments_truncated(
+    tmp_path: Path,
+) -> None:
+    tool_runs = 0
+    seen_payloads: list[dict[str, Any]] = []
+
+    @function_tool
+    def lookup_asset(label: str) -> str:
+        nonlocal tool_runs
+        tool_runs += 1
+        return f"asset:{label}:{tool_runs}"
+
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if len(seen_payloads) == 1:
+            return _chatcmpl_tool_call_sse_response(
+                "lookup_asset",
+                '{"label": "unterminated',
+                finish_reason="length",
+            )
+        if len(seen_payloads) == 2:
+            return _chatcmpl_tool_call_sse_response(
+                "lookup_asset",
+                json.dumps({"label": "diagram"}),
+                finish_reason="tool_calls",
+            )
+        return _chatcmpl_sse_response("<div><p>asset:diagram:1</p></div>", finish_reason="stop")
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as transport:
+        client = AsyncOpenAI(
+            api_key="test", base_url="https://gateway.example", http_client=transport
+        )
+        model = OpenAIChatCompletionsModel(model="gateway-model", openai_client=client)
+        agent = StreamingAgent(
+            name="truncation-tool-arg-retry",
+            model=model,
+            tools=[lookup_asset],
+            max_generation_retries=1,
+            workspace_parent=tmp_path,
+        )
+        add_plan(
+            internal_session(agent),
+            [
+                item(
+                    "create",
+                    files=(),
+                    generate_content=True,
+                    generation_tools=("lookup_asset",),
+                    renderboard_operation=RenderboardOperation(
+                        action="create_item",
+                        pageid=0,
+                        item_id="card",
+                        content="<p>Preparing</p>",
+                    ),
+                )
+            ],
+        )
+        result = await agent.run()
+
+    assert result.completed, result.status.run_error
+    assert tool_runs == 1
+    assert len(seen_payloads) == 3
+    assert seen_payloads[1].get("tools")
+    entry = result.status.renderboard.items[0]
+    assert (agent.workspace_root / entry.html_path).read_text() == (
+        "<div><p>asset:diagram:1</p></div>"
+    )
+
+
+async def test_generation_does_not_retry_incomplete_content_filter(tmp_path: Path) -> None:
+    from openai.types.responses import Response, ResponseIncompleteEvent
+    from openai.types.responses.response import IncompleteDetails
+
+    class ContentFilterIncompleteModel(ScriptedModel):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.stream_calls = 0
+
+        async def stream_response(
+            self, *args: Any, **kwargs: Any
+        ) -> AsyncIterator[TResponseStreamEvent]:
+            self.stream_calls += 1
+            response = Response(
+                id="resp-cf",
+                created_at=0,
+                model="test-model",
+                object="response",
+                output=[],
+                parallel_tool_calls=False,
+                tool_choice="none",
+                tools=[],
+                status="incomplete",
+                incomplete_details=IncompleteDetails(reason="content_filter"),
+            )
+            yield ResponseIncompleteEvent(
+                type="response.incomplete",
+                response=response,
+                sequence_number=0,
+            )
+
+    model = ContentFilterIncompleteModel()
+    agent = StreamingAgent(
+        name="content-filter-no-retry",
+        model=model,
+        max_generation_retries=2,
+        workspace_parent=tmp_path,
+    )
+    prepare_existing_edit(agent)
+    result = await agent.run()
+
+    assert result.status.run_state == "failed"
+    assert model.stream_calls == 1
+    assert result.status.errors[-1].error_code == "ModelBehaviorError"
+    assert "content_filter" in result.status.errors[-1].message
+
+
+async def test_generation_truncation_retry_keeps_same_tool_when_second_call_truncated(
+    tmp_path: Path,
+) -> None:
+    tool_calls_seen: list[str] = []
+    seen_payloads: list[dict[str, Any]] = []
+
+    @function_tool
+    def lookup_asset(label: str) -> str:
+        tool_calls_seen.append(label)
+        return f"asset:{label}:{len(tool_calls_seen)}"
+
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if len(seen_payloads) == 1:
+            return _chatcmpl_tool_call_sse_response(
+                "lookup_asset",
+                json.dumps({"label": "A"}),
+                finish_reason="tool_calls",
+                call_id="call_a",
+            )
+        if len(seen_payloads) == 2:
+            return _chatcmpl_tool_call_sse_response(
+                "lookup_asset",
+                '{"label": "B',
+                finish_reason="length",
+                call_id="call_b_trunc",
+            )
+        if len(seen_payloads) == 3:
+            return _chatcmpl_tool_call_sse_response(
+                "lookup_asset",
+                json.dumps({"label": "B"}),
+                finish_reason="tool_calls",
+                call_id="call_b",
+            )
+        return _chatcmpl_sse_response("<div><p>asset:A:1 asset:B:2</p></div>", finish_reason="stop")
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as transport:
+        client = AsyncOpenAI(
+            api_key="test", base_url="https://gateway.example", http_client=transport
+        )
+        model = OpenAIChatCompletionsModel(model="gateway-model", openai_client=client)
+        agent = StreamingAgent(
+            name="truncation-same-tool-retry",
+            model=model,
+            tools=[lookup_asset],
+            max_generation_retries=1,
+            workspace_parent=tmp_path,
+        )
+        add_plan(
+            internal_session(agent),
+            [
+                item(
+                    "create",
+                    files=(),
+                    generate_content=True,
+                    generation_tools=("lookup_asset",),
+                    renderboard_operation=RenderboardOperation(
+                        action="create_item",
+                        pageid=0,
+                        item_id="card",
+                        content="<p>Preparing</p>",
+                    ),
+                )
+            ],
+        )
+        result = await agent.run()
+
+    assert result.completed, result.status.run_error
+    assert tool_calls_seen == ["A", "B"]
+    assert len(seen_payloads) == 4
+    retry_tools = [t["function"]["name"] for t in seen_payloads[2]["tools"]]
+    assert "lookup_asset" in retry_tools
+    retry_prompt = str(seen_payloads[2]["messages"][-1]["content"])
+    assert "already in context" in retry_prompt
+    assert "unfinished tool call" in retry_prompt
+    entry = result.status.renderboard.items[0]
+    assert (agent.workspace_root / entry.html_path).read_text() == (
+        "<div><p>asset:A:1 asset:B:2</p></div>"
+    )
+
+
+async def test_generation_chatcmpl_content_filter_does_not_retry(tmp_path: Path) -> None:
+    seen_requests = 0
+
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        nonlocal seen_requests
+        seen_requests += 1
+        return _chatcmpl_sse_response("<div><p>Partial", finish_reason="content_filter")
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as transport:
+        client = AsyncOpenAI(
+            api_key="test", base_url="https://gateway.example", http_client=transport
+        )
+        model = OpenAIChatCompletionsModel(model="gateway-model", openai_client=client)
+        agent = StreamingAgent(
+            name="chatcmpl-content-filter-no-retry",
+            model=model,
+            max_generation_retries=2,
+            workspace_parent=tmp_path,
+        )
+        prepare_existing_edit(agent)
+        result = await agent.run()
+
+    assert result.status.run_state == "failed"
+    assert seen_requests == 1
+    assert result.status.errors[-1].error_code == "ModelBehaviorError"
+    assert "content_filter" in result.status.errors[-1].message

@@ -9,18 +9,22 @@ This Skill turns a topic into narrated pages whose points appear as they are spo
 | File | Purpose |
 | --- | --- |
 | `SKILL.md` | Teaching sequence, page scope, narration, and illustration instructions |
-| `items.json`, `visual.json` | Slide/figure/demo kinds and 1280×720 canvas slots |
+| `items.json`, `visual.json` | Slide, figure, demo and canvas item kinds and 1280×720 canvas slots |
 | `config.toml`, `tools.json` | Streaming workflow and allowed tools |
 | `layouts.json`, `example.py` | Layout registry, page validation, normalization, renderers, and workflow |
 | `materials/` | Page shell, inline styles, and progressive reveal runtime |
 
 ## Planning records
 
-The planning stream accepts `page`, `learner`, and learner-question records. `PageSpec` validates each page before normalization into slide and optional figure PlanItems. A point's `text` is visible content and its `say` is spoken narration. The host supplies item identity, bounds, dependencies, and acceptance criteria. Matching page titles update existing pages.
+The planning stream accepts `page`, `learner`, and learner-question records. `PageSpec` validates each page before normalization into a slide and optional visual PlanItems. A point's `text` is visible content and its `say` is spoken narration. The host supplies item identity, bounds, dependencies, and acceptance criteria. Matching page titles update existing pages.
+
+Voice requests carry `[Start lesson]` after the request text when the tutor owns clarification.
+`[Opening example]` and `【开课例子】` start a private context and allow one content page;
+`[Short supplement]` and `【简短补充】` still allow two pages for an independent interlude.
 
 Layouts include title, points, steps, compare, formula, and figure. The registry controls supported fields and rendering. Standard plan items remain supported by the workflow normalizer.
 
-Each planning line is a JSON record. A page has a title, layout, spoken introduction, and layout-specific fields. A point has screen text and narration, and appears when its narration step plays. `PageSpec` validates records. `normalize_record` turns a page into a `slide` PlanItem and adds a `figure` PlanItem when requested. The host assigns Item identity, bounds, dependencies, and acceptance criteria. A title matching an existing page updates that page. Standard `plan_item` records and direct answers still pass through the normalizer.
+Each planning line is a JSON record. A page has a title, layout, spoken introduction, and layout-specific fields. A point has screen text and narration, and appears when its narration step plays. `PageSpec` validates records. `normalize_record` turns a page into a `slide` PlanItem and adds a `figure`, `demo` or `canvas` PlanItem when requested. The host assigns Item identity, bounds, dependencies, and acceptance criteria. A title matching an existing page updates that page. Standard `plan_item` records and direct answers still pass through the normalizer.
 
 ## Learner and presentation
 
@@ -30,9 +34,13 @@ The styles are `popular` for intuitive introductions, `framework` for structured
 
 When the request does not identify the learner and does not ask to begin immediately, the first turn asks one short multiple-choice clarification and creates no page. The learner's answer becomes the next delegation, and the lecture does not ask again. Questions contain one to three prompts, each with two to five choices. Clients that do not recognize the choice format can display or speak it as text. The workbench turns it into buttons and sends the question and selected answer in the next delegation.
 
-Before the first page, the planner records `audience`, `known`, `style`, and prerequisite `gaps`. The host stores that learner record in the first page's `lecture-script` and includes it in later planning requests. `popular` lessons usually have 5–7 pages, `framework` lessons 8–10, and `theory` lessons 8–12. Each missing prerequisite receives a page before the lesson relies on it.
+Before the first page, the planner records `audience`, `known`, `style`, and prerequisite `gaps`. The host stores that learner record in the first page's `lecture-script` and includes it in later planning requests. `popular` lessons usually have 5–8 pages, `framework` lessons 8–12, and `theory` lessons 8–12. Each missing prerequisite receives a page before the lesson relies on it.
 
 ## Page types and layout fields
+
+The `learner` record can select `editorial`, `storybook`, `blueprint`, `studio` or `chalkboard` with `theme`. Use `art_direction` for a custom design. Pages inherit the lesson design unless the planner specifies a page override. A new theme on a later page leaves earlier pages unchanged.
+
+Use `cards` to group examples, `timeline` for sequences, `callout` for a key idea and `split` to put text beside a visual. A `canvas` page can show a sketch while the worker builds the full visual. If generation exhausts its retries, the static page remains visible.
 
 The six introductory layouts are `title`, `points`, `steps`, `compare`, `formula`, and `figure`. Structured and theory lessons can also use `derive`, `code`, `plot`, `flow`, `forces`, `circuit`, `lens`, `light`, `demo`, and `quiz`. The page schema and supported fields are validated by `PageSpec` in `example.py`; `layouts.json` is the registry for layout purposes, content blocks, rendering owners, and visual slots.
 

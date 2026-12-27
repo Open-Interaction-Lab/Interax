@@ -1,6 +1,0 @@
-{
-  "version": 1,
-  "page_mode": "multi",
-  "public_tools": ["renderboard_operation", "web_search", "web_fetch", "remotion_render"],
-  "private_tools": ["workspace_read"]
-}

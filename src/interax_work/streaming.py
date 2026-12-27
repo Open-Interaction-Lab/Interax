@@ -21,8 +21,9 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from .agent import Agent
 from .coding_prompts import CODING_INSTRUCTIONS, LANGUAGE_INSTRUCTIONS, PLANNING_INSTRUCTIONS
 from .edits import TextEdit, TextPatch
+from .exceptions import ModelBehaviorError
 from .interax_model_settings import default_model_settings, with_default_reasoning
-from .items import TResponseInputItem
+from .items import ToolCallItem, ToolCallOutputItem, TResponseInputItem
 from .model_settings import ModelSettings
 from .models.openai_chatcompletions import OpenAIChatCompletionsModel
 from .plans import (
@@ -1164,7 +1165,18 @@ def _upstream_event(event: StreamEvent) -> tuple[str, dict[str, Any]]:
     if event.type == "raw_response_event":
         if event.data.type == "response.output_text.delta":
             return "text_delta", {"text": event.data.delta}
-        return "model_event", {"event_type": event.data.type}
+        data: dict[str, Any] = {"event_type": event.data.type}
+        if event.data.type in {"response.completed", "response.incomplete"}:
+            response = getattr(event.data, "response", None)
+            if response is not None:
+                status = getattr(response, "status", None)
+                if status:
+                    data["status"] = str(status)
+                incomplete_details = getattr(response, "incomplete_details", None)
+                reason = getattr(incomplete_details, "reason", None)
+                if reason:
+                    data["incomplete_reason"] = str(reason)
+        return "model_event", data
     if event.type == "agent_updated_stream_event":
         return "agent_updated", {"agent": event.new_agent.name}
     data = {"item_type": event.item.type}
@@ -1505,6 +1517,10 @@ class UpstreamExecutor:
             ensure_ascii=False,
         )
         retries = self.agent.max_generation_retries if isinstance(self.agent, SessionAgent) else 2
+        rejected = False
+        called_tools_by_id: dict[str, str] = {}
+        completed_tool_names: set[str] = set()
+        saw_completed_tool_output = False
         for attempt in range(retries + 1):
             result = Runner.run_streamed(
                 worker,
@@ -1515,13 +1531,89 @@ class UpstreamExecutor:
             )
             events = cast(AsyncGenerator[StreamEvent, None], result.stream_events())
             observable_output = False
+            saw_incomplete = False
+            incomplete_reason: str | None = None
+            incomplete_had_tool_call = False
+            incomplete_tool_names: set[str] = set()
+            turn_had_tool_call = False
+            turn_incomplete_tool_names: set[str] = set()
+            truncation_error: ModelBehaviorError | None = None
             try:
                 async for event in events:
                     event_type, data = _upstream_event(event)
+                    if event.type == "raw_response_event":
+                        raw_type = str(getattr(event.data, "type", ""))
+                        if raw_type == "response.completed":
+                            turn_had_tool_call = False
+                            turn_incomplete_tool_names.clear()
+                        elif raw_type in {
+                            "response.output_item.added",
+                            "response.output_item.done",
+                        }:
+                            raw_item = getattr(event.data, "item", None)
+                            raw_item_type = str(
+                                raw_item.get("type", "")
+                                if isinstance(raw_item, dict)
+                                else getattr(raw_item, "type", "")
+                            )
+                            if raw_item_type.endswith("_call"):
+                                turn_had_tool_call = True
+                                raw_item_name = (
+                                    raw_item.get("name")
+                                    if isinstance(raw_item, dict)
+                                    else getattr(raw_item, "name", None)
+                                )
+                                if isinstance(raw_item_name, str) and raw_item_name:
+                                    turn_incomplete_tool_names.add(raw_item_name)
+                        elif "call_arguments" in raw_type:
+                            turn_had_tool_call = True
+                    if event.type == "run_item_stream_event":
+                        if event.name == "tool_called" and isinstance(event.item, ToolCallItem):
+                            tool_name = event.item.tool_name
+                            if event.item.call_id and tool_name:
+                                called_tools_by_id[event.item.call_id] = tool_name
+                        elif event.name == "tool_output":
+                            saw_completed_tool_output = True
+                            if isinstance(event.item, ToolCallOutputItem):
+                                call_id = event.item.call_id
+                                if call_id and call_id in called_tools_by_id:
+                                    completed_tool_names.add(called_tools_by_id[call_id])
                     if event_type == "text_delta" and str(data.get("text", "")).strip():
                         observable_output = True
                     elif event_type in {"tool_called", "tool_output"}:
                         observable_output = True
+                    elif event_type == "model_event" and (
+                        data.get("event_type") == "response.incomplete"
+                        or data.get("status") == "incomplete"
+                        or data.get("incomplete_reason") is not None
+                    ):
+                        saw_incomplete = True
+                        incomplete_reason = (
+                            str(data["incomplete_reason"])
+                            if data.get("incomplete_reason")
+                            else None
+                        )
+                        if turn_had_tool_call:
+                            incomplete_had_tool_call = True
+                            incomplete_tool_names.update(turn_incomplete_tool_names)
+                        if event.type == "raw_response_event":
+                            response = getattr(event.data, "response", None)
+                            response_output = getattr(response, "output", None) or ()
+                            for output_item in response_output:
+                                output_type = str(
+                                    output_item.get("type", "")
+                                    if isinstance(output_item, dict)
+                                    else getattr(output_item, "type", "")
+                                )
+                                if output_type.endswith("_call"):
+                                    incomplete_had_tool_call = True
+                                    output_name = (
+                                        output_item.get("name")
+                                        if isinstance(output_item, dict)
+                                        else getattr(output_item, "name", None)
+                                    )
+                                    if isinstance(output_name, str) and output_name:
+                                        incomplete_tool_names.add(output_name)
                     await emit(event_type, data, event)
             except APIConnectionError as error:
                 if attempt == retries or observable_output:
@@ -1535,11 +1627,115 @@ class UpstreamExecutor:
                     None,
                 )
                 continue
+            except ModelBehaviorError as error:
+                if (
+                    not saw_incomplete
+                    or incomplete_reason != "max_output_tokens"
+                    or not context.item.generate_content
+                    or attempt == retries
+                ):
+                    raise
+                truncation_error = error
             finally:
                 try:
                     await _close_native_stream(result, events)
                 finally:
                     await context.wait_for_file_operations()
+            if truncation_error is None and saw_incomplete:
+                truncation_error = ModelBehaviorError(
+                    "Upstream response ended incomplete"
+                    + (f" ({incomplete_reason})" if incomplete_reason else "")
+                )
+                if (
+                    incomplete_reason != "max_output_tokens"
+                    or not context.item.generate_content
+                    or attempt == retries
+                ):
+                    raise truncation_error
+            if truncation_error is not None:
+                await asyncio.to_thread(
+                    context.session.store.update,
+                    lambda document, error=truncation_error: {
+                        "errors": (
+                            *document.errors,
+                            StatusError(
+                                phase="generation_validation",
+                                error_code=type(error).__name__,
+                                message=str(error),
+                                request_id=context.item.request_id,
+                                plan_item_id=context.item.id,
+                                pageid=operation.pageid if operation else None,
+                                item_id=operation.item_id if operation else None,
+                            ),
+                        )
+                    },
+                )
+                await emit(
+                    "generation_retry",
+                    {"attempt": attempt + 1, "error": str(truncation_error)},
+                    None,
+                )
+                disable_completed_note = ""
+                if saw_completed_tool_output and not incomplete_had_tool_call:
+                    worker = worker.clone(
+                        tools=[],
+                        handoffs=[],
+                        model_settings=replace(settings, tool_choice="none"),
+                    )
+                    disable_completed_note = (
+                        " Preserve completed tool results; do not re-run completed tools."
+                    )
+                elif saw_completed_tool_output or completed_tool_names:
+                    disabled_tool_names = (
+                        completed_tool_names - incomplete_tool_names
+                        if incomplete_tool_names
+                        else set()
+                    )
+                    if disabled_tool_names:
+                        remaining_tools = [
+                            tool
+                            for tool in worker.tools
+                            if getattr(tool, "name", None) not in disabled_tool_names
+                        ]
+                        if len(remaining_tools) < len(worker.tools):
+                            if remaining_tools:
+                                worker = worker.clone(tools=remaining_tools)
+                            else:
+                                worker = worker.clone(
+                                    tools=[],
+                                    handoffs=[],
+                                    model_settings=replace(settings, tool_choice="none"),
+                                )
+                    disable_completed_note = (
+                        " Previous completed tool results are already in context; do not re-run "
+                        "completed tool calls with the same arguments, and only complete the "
+                        "unfinished tool call or final output."
+                    )
+                retry_note = (
+                    "Previous generation was truncated by the output token limit: "
+                    + str(truncation_error)
+                    + "\nReturn a more compact, complete output for the same assignment."
+                    + disable_completed_note
+                )
+                retry_history = result.to_input_list()
+                if (
+                    retry_history
+                    and isinstance(retry_history[-1], dict)
+                    and retry_history[-1].get("role") == "user"
+                    and isinstance(retry_history[-1].get("content"), str)
+                ):
+                    last_message = cast(dict[str, Any], retry_history[-1])
+                    retry_history[-1] = cast(
+                        TResponseInputItem,
+                        {
+                            **last_message,
+                            "content": f"{last_message['content']}\n\n{retry_note}",
+                        },
+                    )
+                else:
+                    retry_history.append({"role": "user", "content": retry_note})
+                worker_input = retry_history
+                continue
             if result.interruptions:
                 raise RuntimeError(
                     "Tool approval interrupted the item; inspect before explicit retry"
@@ -1548,7 +1744,7 @@ class UpstreamExecutor:
             if not context.item.generate_content:
                 return output
             try:
-                _generated_item_html(
+                html = _generated_item_html(
                     output,
                     context.item,
                     existing_content or "",
@@ -1556,6 +1752,9 @@ class UpstreamExecutor:
                     required_tokens=required_tokens,
                     forbidden_tokens=forbidden_tokens,
                 )
+                # A correction that changes nothing would mark the rejected change as done.
+                if rejected and html == existing_content:
+                    raise ValueError("The correction leaves the Item unchanged")
                 return output
             except ValueError as error:
                 if attempt == retries:
@@ -1582,6 +1781,7 @@ class UpstreamExecutor:
                     {"attempt": attempt + 1, "error": str(error)},
                     None,
                 )
+                rejected = True
                 worker_input = result.to_input_list()
                 worker_input.append(
                     {
@@ -3604,6 +3804,8 @@ class SessionAgent(Agent[TaskContext]):
             )
             decoder = _PlanRecordDecoder()
             received_text = False
+            saw_incomplete = False
+            incomplete_reason: str | None = None
             result = Runner.run_streamed(
                 planner,
                 input=planner_input + retry_hint,
@@ -3624,6 +3826,17 @@ class SessionAgent(Agent[TaskContext]):
                         if current.stop_requested:
                             return
                     event_type, data = _upstream_event(event)
+                    if event_type == "model_event" and (
+                        data.get("event_type") == "response.incomplete"
+                        or data.get("status") == "incomplete"
+                        or data.get("incomplete_reason") is not None
+                    ):
+                        saw_incomplete = True
+                        incomplete_reason = (
+                            str(data["incomplete_reason"])
+                            if data.get("incomplete_reason")
+                            else None
+                        )
                     if event_type == "text_delta":
                         delta = str(data.get("text", ""))
                         received_text = True
@@ -3651,6 +3864,11 @@ class SessionAgent(Agent[TaskContext]):
                         status_seq=document.status_seq,
                         data=data,
                         upstream_event=event,
+                    )
+                if saw_incomplete:
+                    raise ModelBehaviorError(
+                        "Planning stream ended incomplete"
+                        + (f" ({incomplete_reason})" if incomplete_reason else "")
                     )
                 if result.interruptions:
                     raise RuntimeError("Planner stream was interrupted")
@@ -3719,7 +3937,16 @@ class SessionAgent(Agent[TaskContext]):
                     )
                 if self.final_plan_validator is not None:
                     self.final_plan_validator(await asyncio.to_thread(session.snapshot), request_id)
-            except (RuntimeError, ValueError, ValidationError) as error:
+                if not admitted:
+                    raise ValueError(
+                        "A supersede record alone does not fulfill the request. "
+                        "Emit a plan_item for the requested work or a direct answer."
+                    )
+            except (RuntimeError, ValueError, ValidationError, ModelBehaviorError) as error:
+                if isinstance(error, ModelBehaviorError) and not (
+                    saw_incomplete and incomplete_reason == "max_output_tokens"
+                ):
+                    raise
                 validation_error = str(error)
                 stalled_attempts = (
                     stalled_attempts + 1 if len(admitted) == admitted_before_attempt else 1

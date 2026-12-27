@@ -199,8 +199,8 @@ export function mountLatencyPanel(currentClient: () => PipecatClient): LatencyPa
     if (subscribe !== subscribed) {
       subscribed = subscribe;
       if (client.state === "ready") client.sendClientMessage("trace", { on: subscribed });
-      if (visible) render();
     }
+    if (visible) render();
   }
 
   toggle.addEventListener("click", () => setOpen(panel.hidden !== false));

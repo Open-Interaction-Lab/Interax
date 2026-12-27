@@ -35,9 +35,10 @@ from ..usage import (
     Usage,
     _raw_usage_snapshot,
 )
-from ..util._error_tracing import model_span_errors
+from ..util._error_tracing import model_span_errors, record_model_error_on_span
 from ..util._json import _to_dump_compatible
 from ._openai_retry import get_openai_retry_advice
+from ._response_terminal import response_terminal_failure_error
 from ._retry_runtime import should_disable_provider_managed_retries
 from ._trace import model_config_for_trace, populate_generation_span
 from .chatcmpl_converter import Converter
@@ -507,6 +508,7 @@ class OpenAIChatCompletionsModel(Model):
             )
             close_stream_in_background = False
             yielded_terminal_event = False
+            terminal_failure_error: ModelBehaviorError | None = None
             try:
                 async for chunk in ChatCmplStreamHandler.handle_stream(
                     response,
@@ -525,6 +527,23 @@ class OpenAIChatCompletionsModel(Model):
                         # resumes it, which would leave the span without usage.
                         self._populate_stream_generation_span(
                             span_generation, final_response, tracing
+                        )
+                    elif chunk.type == "response.incomplete":
+                        final_response = chunk.response
+                        yielded_terminal_event = True
+                        self._populate_stream_generation_span(
+                            span_generation, final_response, tracing
+                        )
+                        terminal_failure_error = response_terminal_failure_error(
+                            chunk.type, final_response
+                        )
+                        # A consumer that stops at this terminal event closes the generator
+                        # and skips the raise below, so annotate the span before yielding.
+                        record_model_error_on_span(
+                            span_generation,
+                            message="Error streaming response",
+                            error=terminal_failure_error,
+                            trace_include_sensitive_data=tracing.include_data(),
                         )
 
                     yield chunk
@@ -551,6 +570,8 @@ class OpenAIChatCompletionsModel(Model):
                             )
                         else:
                             raise
+            if terminal_failure_error is not None:
+                raise terminal_failure_error
 
     @staticmethod
     def _populate_stream_generation_span(

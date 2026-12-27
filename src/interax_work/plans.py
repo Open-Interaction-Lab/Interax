@@ -809,14 +809,7 @@ def conflicts(first: _PlanItem, second: _PlanItem) -> bool:
     left_operation = first.renderboard_operation
     right_operation = second.renderboard_operation
     if left_operation is not None and right_operation is not None:
-        if left_operation.pageid == right_operation.pageid and (
-            left_operation.item_id is None
-            or right_operation.item_id is None
-            or bool(
-                {left_operation.item_id, *left_operation.replaces}
-                & {right_operation.item_id, *right_operation.replaces}
-            )
-        ):
+        if left_operation.pageid == right_operation.pageid:
             return True
         shared = set(first.resources).intersection(second.resources) - {"renderboard"}
         return bool(shared)

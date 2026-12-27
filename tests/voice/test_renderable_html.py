@@ -208,3 +208,71 @@ async def test_context_scope_keeps_foreign_html_out_of_browser_delivery_and_repl
                 await ui.close()
         finally:
             await html.close()
+
+
+@pytest.mark.parametrize("lost_first_emit", [True, False], ids=["retry", "eviction"])
+async def test_bridge_resends_missing_html_after_failure_or_eviction(lost_first_emit: bool):
+    processor, _ = await make_processor()
+    assert processor.html is not None
+    delivered = []
+    attempts = 0
+
+    async def emit(message):
+        nonlocal attempts
+        if message["type"] != "renderable_html":
+            return
+        attempts += 1
+        if lost_first_emit and attempts == 1:
+            raise OSError("send failed before delivery")
+        delivered.append(message["data"]["pages"])
+
+    ui = RtviBackendBridge(processor.backend, html=processor.html, emit=emit)
+    await ui.start()
+    try:
+        item = artifact()
+        data = item["parts"][0]["data"]
+        first = data["pages"][0]
+        if not lost_first_emit:
+            data["pages"].extend(
+                {"id": str(index), "title": str(index), "html": f"<p>{index}</p>"}
+                for index in range(400)
+            )
+        await update_task(processor, "slides", {**snapshot(), "artifacts": [item]})
+        await processor.html.flush()
+        await ui.flush()
+        if not lost_first_emit:
+            data.update(htmlVersion=2, pages=[first])
+            await update_task(processor, "slides", {**snapshot(), "artifacts": [item]})
+            await processor.html.flush()
+            await ui.flush()
+        assert attempts == 2
+        assert delivered[-1][0]["html"] == first["html"]
+        await ui.close()
+        ui = RtviBackendBridge(processor.backend, html=processor.html, emit=emit)
+        await ui.start()
+        await ui.flush()
+        assert attempts == 3
+        assert delivered[-1][0]["html"] == first["html"]
+    finally:
+        await ui.close()
+        await processor.cleanup()
+
+
+def test_model_reference_normalizes_protobuf_float_html_version_to_int():
+    from google.protobuf.json_format import MessageToDict, ParseDict
+
+    from a2a_adapters.artifacts import html_artifact
+
+    proto = html_artifact(
+        "session-1",
+        "board",
+        [{"id": "p1", "title": "First page", "html": "<h1>Hello</h1>"}],
+    )
+    payload = MessageToDict(proto.parts[0].data)
+    payload["htmlVersion"] = 2
+    ParseDict(payload, proto.parts[0].data)
+    serialized = MessageToDict(proto)
+    assert isinstance(serialized["parts"][0]["data"]["htmlVersion"], float)
+    ref = model_reference(serialized)
+    assert type(ref[0]["htmlVersion"]) is int
+    assert ref[0]["htmlVersion"] == 2

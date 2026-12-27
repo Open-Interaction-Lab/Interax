@@ -80,28 +80,30 @@ export function mountCoursePicker(
   const note = shelf.querySelector<HTMLElement>("[data-course-note]")!;
   const preview = drawer.querySelector("dialog")!;
   const previewTitle = preview.querySelector("h2")!;
-  previewTitle.translate = false;
   const previewFrame = preview.querySelector("iframe")!;
   const previewClose = preview.querySelector("button")!;
-  const previewOnly = () => document.documentElement.lang === "en";
   const selected = new Set<string>();
-  const syncLanguage = () => {
-    for (const label of list.querySelectorAll<HTMLElement>(".course-load")) {
-      label.hidden = previewOnly();
-    }
-    if (selected.size) onSelection();
-  };
-  new MutationObserver(syncLanguage).observe(document.documentElement, { attributeFilter: ["lang"] });
   let offered: Course[] = [];
   let lastCourse: HTMLButtonElement | null = null;
+  let activeCourse: string | null = null;
+  let activeClip: string | null = null;
+  let revision = 0;
+  const language = () => document.documentElement.lang.startsWith("zh") ? "zh" : "en";
+  const materialUrl = (path: string) => {
+    const url = new URL(path, location.href);
+    url.searchParams.set("language", language());
+    return url.href;
+  };
   note.textContent = "正在读取课程…";
 
   previewClose.onclick = () => preview.close();
   preview.onclose = () => {
     previewFrame.src = "about:blank";
+    activeClip = null;
     onPreview(false);
   };
   back.onclick = () => {
+    activeCourse = null;
     inside.hidden = true;
     shelf.hidden = false;
     lastCourse?.focus();
@@ -117,12 +119,15 @@ export function mountCoursePicker(
     picture.className = "clip-picture";
     picture.alt = "";
     picture.loading = "lazy";
-    picture.src = new URL(`lecture/clips/${encodeURIComponent(clip.id)}/picture`, location.href).href;
+    picture.src = materialUrl(`lecture/clips/${encodeURIComponent(clip.id)}/picture`);
     return picture;
   }
 
   function showInside(course: Course): void {
-    courseName.textContent = `${course.title} · ${course.clips.length} 个动画`;
+    activeCourse = course.id;
+    courseName.textContent = language() === "en"
+      ? `${course.title} · ${course.clips.length} animations`
+      : `${course.title} · ${course.clips.length} 个动画`;
     search.value = "";
     const filter = () => {
       const matches = matchingClips(course.clips, search.value);
@@ -132,16 +137,16 @@ export function mountCoursePicker(
         open.type = "button";
         open.className = "clip-card";
         open.onclick = () => {
+          activeClip = clip.id;
           previewTitle.textContent = clip.title;
-          previewFrame.src = new URL(`lecture/clips/${encodeURIComponent(clip.id)}`, location.href).href;
+          previewFrame.src = materialUrl(`lecture/clips/${encodeURIComponent(clip.id)}`);
           preview.showModal();
           onPreview(true);
         };
         const name = document.createElement("span");
-        name.translate = false;
         name.textContent = clip.title;
         const steps = document.createElement("small");
-        steps.textContent = `${clip.steps} 步`;
+        steps.textContent = language() === "en" ? `${clip.steps} steps` : `${clip.steps} 步`;
         open.append(pictureOf(clip), name, steps);
         row.append(open);
         return row;
@@ -163,8 +168,12 @@ export function mountCoursePicker(
     note.textContent = offered.length ? coursesNote([...selected], offered) : "暂无可预加载的课程";
   }
 
-  void offeredCourses(new URL("lecture/courses", location.href).href).then((courses) => {
+  async function refresh(): Promise<void> {
+    const current = ++revision;
+    const courses = await offeredCourses(materialUrl("lecture/courses"));
+    if (current !== revision) return;
     offered = courses;
+    list.replaceChildren();
     for (const course of offered) {
       const row = document.createElement("li");
       const open = document.createElement("button");
@@ -176,14 +185,13 @@ export function mountCoursePicker(
         showInside(course);
       };
       const name = document.createElement("span");
-      name.translate = false;
       name.textContent = course.title;
       open.append(pictureOf(course.clips.find((clip) => clip.pictured)), name);
       const label = document.createElement("label");
       label.className = "course-load";
-      label.hidden = previewOnly();
       const box = document.createElement("input");
       box.type = "checkbox";
+      box.checked = selected.has(course.id);
       box.setAttribute("aria-label", `预加载 ${course.title}`);
       box.onchange = () => {
         if (box.checked) selected.add(course.id);
@@ -196,9 +204,20 @@ export function mountCoursePicker(
       list.append(row);
     }
     renderNotes();
+    const course = offered.find(({ id }) => id === activeCourse);
+    if (course) showInside(course);
+    const clip = offered.flatMap(({ clips }) => clips).find(({ id }) => id === activeClip);
+    if (clip && preview.open) {
+      previewTitle.textContent = clip.title;
+      previewFrame.src = materialUrl(`lecture/clips/${encodeURIComponent(clip.id)}`);
+    }
+  }
+  document.addEventListener("interax-language-change", () => {
+    void refresh().then(onSelection);
   });
+  void refresh();
   return {
-    selected: () => previewOnly() ? [] : offered.map(({ id }) => id).filter((id) => selected.has(id)),
+    selected: () => offered.map(({ id }) => id).filter((id) => selected.has(id)),
     syncPreview(open: boolean): void {
       if (!open && preview.open) preview.close();
     },

@@ -737,7 +737,7 @@ async def test_the_learner_is_recorded_with_the_opening_slide(tmp_path: Path) ->
 
     script = module.lecture_script(item_source(agent, 0, "slide"))
 
-    assert script is not None and script["learner"] == LEARNER["learner"]
+    assert script is not None and script["learner"] == (LEARNER["learner"] | {"theme": "editorial"})
 
 
 @pytest.mark.parametrize(
@@ -918,7 +918,7 @@ async def test_a_demo_that_never_works_gives_way_to_a_notice(tmp_path: Path) -> 
 def test_the_lecture_contracts_include_an_interactive_demo() -> None:
     skill = load_skill(APP_ROOT / "skills" / "live-lecture")
 
-    assert [entry.kind for entry in skill.items.kinds] == ["slide", "figure", "demo"]
+    assert [entry.kind for entry in skill.items.kinds][:3] == ["slide", "figure", "demo"]
 
 
 def test_text_a_little_over_the_guideline_is_shown_rather_than_refused() -> None:
@@ -1885,7 +1885,7 @@ def test_the_layout_catalogue_matches_what_the_skill_renders() -> None:
         for item in entry["items"]:
             assert item["made_by"] in {"template", "drawn", "worker"}
             if item["made_by"] == "worker":
-                assert item["item"] in {"figure", "demo"} and item["slot"] in slots
+                assert item["item"] in {"figure", "demo", "canvas"} and item["slot"] in slots
     drawn = {entry["name"] for entry in catalogue if entry["items"][0]["made_by"] == "drawn"}
     charts = {"plot", "flow", "forces", "circuit", "lens", "light"}
     assert drawn == set(module._DRAWN) == set(module._DRAWABLE) == set(module._DRAWING) == charts
@@ -2314,6 +2314,57 @@ async def lesson_as_shipped(tmp_path: Path, goal: str, *turns: list[Any]) -> tup
     async for _ in module.LectureWorkflow().run(WorkflowContext(agent, goal)):
         pass
     return agent, model
+
+
+@pytest.mark.parametrize(
+    "goal",
+    ["[Opening example] Linear regression", "【开课例子】线性回归"],
+)
+async def test_private_opening_example_stops_after_one_content_page(
+    tmp_path: Path, goal: str
+) -> None:
+    six_lines = [line(TALL, say=f"这是第 {number} 步。") for number in "一二三四五六"]
+    agent, model = await lesson_as_shipped(
+        tmp_path,
+        goal,
+        planned(
+            LEARNER,
+            {"page": TITLE_PAGE},
+            {"page": derive_page(lines=six_lines)},
+            {"page": WORKED_PAGE},
+            ASK_RECORD,
+        ),
+    )
+    model.assert_complete()
+    status = agent.read_status()
+    assert status.run_state == "completed", status.run_error
+    assert [page.title for page in status.renderboard.pages if page.status == "active"] == [
+        DERIVE_PAGE["title"]
+    ]
+    assert status.request_history[-1].answer is None
+    assert len(model.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "goal",
+    [
+        "Start linear regression for a third grader.\n[Start lesson]",
+        "给我讲线性回归，直接讲。\n[Start lesson]",
+    ],
+)
+async def test_voice_owned_clarification_never_returns_a_backend_question(
+    tmp_path: Path, goal: str
+) -> None:
+    agent, model = await lesson_as_shipped(
+        tmp_path,
+        goal,
+        planned(ASK_RECORD, LEARNER, *pages_titled("开场", "例子", "比较", "练习", "回顾")),
+    )
+    model.assert_complete()
+    status = agent.read_status()
+    assert status.run_state == "completed", status.run_error
+    assert status.request_history[-1].answer is None
+    assert len([page for page in status.renderboard.pages if page.status == "active"]) == 5
 
 
 async def test_a_short_independent_supplement_keeps_only_two_pages(tmp_path: Path) -> None:
@@ -3363,4 +3414,60 @@ async def test_first_slide_while_figure_is_pending(
     assert progress in changes
     assert "overview:" not in changes and "的概览：" not in changes
     assert agent.read_status().plan_items[0].abstract == progress
+    model.assert_complete()
+
+
+async def test_formal_lesson_replaces_private_example_and_requires_full_plan(
+    tmp_path: Path,
+) -> None:
+    module = lecture_module(shortest=None)
+    model = ScriptedModel(
+        [
+            planned({"page": WORKED_PAGE}),
+            planned(ASK_RECORD, *pages_titled("三年级开场")),
+            planned(*pages_titled("身高", "体重", "趋势", "回顾")),
+        ]
+    )
+    agent = lecture_agent(tmp_path, model=model)
+    for goal in ("【开课例子】线性回归", "线性回归，三年级\n[Start lesson]"):
+        async for _ in module.LectureWorkflow().run(WorkflowContext(agent, goal)):
+            pass
+    status = agent.read_status()
+    assert status.run_state == "completed", status.run_error
+    assert [page.title for page in status.renderboard.pages if page.status == "active"] == [
+        "三年级开场",
+        "身高",
+        "体重",
+        "趋势",
+        "回顾",
+    ]
+    assert status.request_history[-1].answer is None
+    assert "Teach the complete lecture now" in prompt(model, 1)
+    model.assert_complete()
+
+
+@pytest.mark.parametrize("reuse_private", [False, True])
+async def test_formal_lesson_cannot_finish_on_one_example_after_empty_retry(
+    tmp_path: Path, reuse_private: bool
+) -> None:
+    module = lecture_module(shortest=None)
+    draft = [planned({"page": WORKED_PAGE})] if reuse_private else []
+    model = ScriptedModel(
+        [
+            *draft,
+            planned({"page": WORKED_PAGE | {"say": "三年级开场。"}}),
+            planned(),
+        ]
+    )
+    agent = lecture_agent(tmp_path, model=model)
+    agent.max_planning_retries = 1
+    if reuse_private:
+        async for _ in module.LectureWorkflow().run(WorkflowContext(agent, "【开课例子】线性回归")):
+            pass
+    with pytest.raises(ValueError, match="stops after 1 page"):
+        async for _ in module.LectureWorkflow().run(
+            WorkflowContext(agent, "给三年级学生讲线性回归。\n[Start lesson]")
+        ):
+            pass
+    assert agent.read_status().run_state == "failed"
     model.assert_complete()

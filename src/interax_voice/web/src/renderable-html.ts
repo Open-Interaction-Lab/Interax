@@ -10,6 +10,17 @@ export interface HtmlPage {
   actions?: unknown[];
 }
 
+export function fitViewport(
+  viewport: HtmlPage["viewport"],
+  hostWidth: number,
+  hostHeight: number,
+): { width: number; height: number } {
+  return viewport ?? {
+    width: Math.max(hostWidth, 1280),
+    height: Math.max(hostHeight, 720),
+  };
+}
+
 export interface HtmlPageLocation {
   agent: string;
   htmlId: string;
@@ -46,7 +57,7 @@ export class PageCache {
     this.capacity = capacity;
   }
 
-  /** Give every page its HTML back; pages whose HTML never arrived are left out. */
+  /** Reject incomplete snapshots before they can replace the last complete display. */
   restore(update: HtmlUpdate): HtmlUpdate {
     const pages: HtmlPage[] = [];
     for (const page of update.data.pages) {
@@ -57,6 +68,9 @@ export class PageCache {
       } else if (key && this.pages.has(key)) {
         pages.push({ ...page, html: this.pages.get(key)! });
       }
+    }
+    if (pages.length !== update.data.pages.length) {
+      throw new Error("Missing HTML for a page in this update");
     }
     return { ...update, data: { ...update.data, pages } };
   }

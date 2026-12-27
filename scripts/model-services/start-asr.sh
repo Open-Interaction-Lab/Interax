@@ -9,7 +9,8 @@ ensure_gpu_models asr Qwen/Qwen3-ASR-1.7B 7278e1e70fe206f11671096ffdd38061171dd6
 source "$root/scripts/model-services/omni-serving/env.sh" "$gpu"
 echo "Starting ASR on GPU $gpu; output will be written to this terminal"
 export PYTHONUNBUFFERED=1
-"$python" "$root/src/omni_serving/asr.py" serve --config "$root/src/omni_serving/configs/qwen3_asr.yaml" \
+asr_config="${OMNI_ASR_CONFIG:-$root/src/omni_serving/configs/qwen3_asr.yaml}"
+"$python" "$root/src/omni_serving/asr.py" serve --config "$asr_config" \
   --enable-realtime --host 127.0.0.1 --port "${OMNI_ASR_BACKEND_PORT:-8002}" &
 asr_pid=$!
 cleanup() {

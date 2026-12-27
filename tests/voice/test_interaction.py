@@ -41,8 +41,10 @@ from interax_voice.backend.timeline import (
     NotificationTimeline,
     TimelineRecords,
 )
+from interax_voice.backend.ui import RtviBackendBridge
 from interax_voice.config import A2AConfig
 from interax_voice.jobs import JobStore
+from interax_voice.trace import SessionTrace
 
 
 class TaskView(ModelTaskView):
@@ -537,6 +539,42 @@ async def test_send_tool_passes_selected_skill_to_the_backend():
     await processor.cleanup()
 
 
+@pytest.mark.parametrize("state", ["failed", "rejected", "canceled", "completed", "working"])
+async def test_submission_tool_bridge_and_trace_preserve_task_state(state: str) -> None:
+    trace = SessionTrace()
+    trace.subscribe(True)
+    processor, _ = await make_processor(trace=trace)
+    connection = AsyncMock()
+    connection.command.return_value = {"kind": "task", "task": snapshot(state)}
+    processor.backend._registry.connection = AsyncMock(return_value=connection)
+    events = AsyncMock()
+    bridge = RtviBackendBridge(processor.backend, emit=events)
+    await bridge.start()
+    callback = AsyncMock()
+    try:
+        await processor.handle_tool(
+            params("send_message", {"agent": "a", "message": "Make slides"}, callback)
+        )
+        await bridge.flush()
+        result = callback.call_args.args[0]
+        failed = state in {"failed", "rejected"}
+        assert result["status"] == ("error" if failed else "accepted")
+        assert (result["agent"], result["task_id"], result["context_id"]) == ("a", "t1", "ctx")
+        assert result["task_state"] == state
+        if failed:
+            assert "request_id" not in result
+            assert processor.backend.task_state("a", "t1") == state
+        (receipt,) = [
+            c.args[0] for c in events.call_args_list if c.args[0]["type"] == "a2a_submission"
+        ]
+        assert receipt == {"type": "a2a_submission", "toolCallId": "c1", "result": result}
+        (submit,) = [e for e in trace.drain() if e.track == "delegation" and e.kind == "submit"]
+        assert submit.attrs["outcome"] == ("failed" if failed else "accepted")
+    finally:
+        await bridge.close()
+        await processor.cleanup()
+
+
 @pytest.mark.parametrize("context_id", ["", "ctx"])
 @pytest.mark.parametrize(
     "outcome", ["recovered", "unconfirmed", "disconnected", "internal_error", "unsupported"]
@@ -546,7 +584,12 @@ async def test_timed_out_send_recovers_through_the_regular_delegation_callbacks(
     context_id: str,
 ) -> None:
     on_task_result = AsyncMock()
-    processor, _ = await make_processor(on_task_result=on_task_result)
+    trace = SessionTrace()
+    trace.subscribe(True)
+    processor, _ = await make_processor(on_task_result=on_task_result, trace=trace)
+    events = AsyncMock()
+    bridge = RtviBackendBridge(processor.backend, emit=events)
+    await bridge.start()
     backend = processor.backend
     messages = []
 
@@ -612,7 +655,15 @@ async def test_timed_out_send_recovers_through_the_regular_delegation_callbacks(
             assert result["request_id"] == messages[0]["messageId"]
             assert not processor.views
             processor._call_event_handler.assert_not_called()
+        await bridge.flush()
+        (receipt,) = [
+            c.args[0] for c in events.call_args_list if c.args[0]["type"] == "a2a_submission"
+        ]
+        assert receipt["result"] == result
+        (submit,) = [e for e in trace.drain() if e.track == "delegation" and e.kind == "submit"]
+        assert submit.attrs["outcome"] == ("accepted" if outcome == "recovered" else "unconfirmed")
     finally:
+        await bridge.close()
         await processor.cleanup()
         await backend.close()
 
@@ -731,16 +782,17 @@ async def test_real_adapter_send_sse_steer_continue_and_cancel(tmp_path, monkeyp
             descriptions = await interface.describe()
             assert descriptions[0]["agent"] == "slides"
             skills = {skill["id"]: skill for skill in descriptions[0]["skills"]}
+            assert set(skills) == {*backend.applications.names(), "quick-answer"}
             slides = skills["slides-alias"]
             assert "定制品牌课件" in slides["description"]
             assert "HTML" in slides["description"]
-            assert "tables" in slides["description"]
             assert slides["examples"]
             assert slides["input_modes"] == ["text/plain", "application/json"]
             assert "application/json" in slides["output_modes"]
             quick = skills["quick-answer"]
             assert quick["output_modes"] == ["text/plain"]
-            assert "without a Task, HTML or workspace" in quick["description"]
+            assert quick["input_modes"] == ["text/plain", "application/json"]
+            assert quick["description"] and quick["examples"]
             assert quick["examples"] != slides["examples"]
             assert (
                 HTML_EXTENSION
@@ -1469,3 +1521,35 @@ async def test_raw_a2a_message_preserves_parts_metadata_and_identity():
         assert sent[0].parts[0].data.struct_value.fields["question"].number_value == 1
     finally:
         await connection.close()
+
+
+async def test_definite_a2a_rejection_reports_reason_instead_of_unconfirmed():
+    from a2a.utils.errors import InvalidParamsError
+
+    processor, _ = await make_processor()
+    connection = AsyncMock()
+    connection.command.side_effect = InvalidParamsError("Unknown skill_hint: live-lecture")
+    processor.backend._registry.connection = AsyncMock(return_value=connection)
+    callback = AsyncMock()
+    try:
+        await processor.handle_tool(
+            params(
+                "send_message",
+                {"agent": "a", "message": "讲光线追踪", "skill": "live-lecture"},
+                callback,
+            )
+        )
+        result = callback.call_args.args[0]
+        assert result["status"] == "error"
+        assert result["error_type"] == "InvalidParamsError"
+        assert "Unknown skill_hint: live-lecture" in result["message"]
+        assert "could not be confirmed" not in result["message"]
+    finally:
+        await processor.cleanup()
+
+
+def test_default_character_prompt_avoids_filler_hesitations():
+    from interax_voice.harness.character_task.character_task_harness import CHARACTER_TASK_PROMPT
+
+    assert "避免把“额”" in CHARACTER_TASK_PROMPT
+    assert "自然地用一次“额”" not in CHARACTER_TASK_PROMPT

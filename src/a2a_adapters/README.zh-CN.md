@@ -2,7 +2,7 @@
 
 [English](README.md) | 中文
 
-把 Interax Work 包装成标准的 [A2A 1.0](https://a2a-protocol.org/v1.0.0/specification/) Agent 服务。任何 A2A 客户端（官方 SDK、A2A Inspector、其他 Agent）都可以通过标准的 Message、Task、Artifact 和 SSE 让 Interax Work 制作课件、网页、小游戏或动画，在执行途中追加要求，或者取消任务。
+把 Interax Work 包装成标准的 [A2A 1.0](https://a2a-protocol.org/v1.0.0/specification/) Agent 服务。任何 A2A 客户端（官方 SDK、A2A Inspector、其他 Agent）都可以通过标准的 Message、Task、Artifact 和 SSE 让 Interax Work 根据当前应用的能力生成课件、网页或文件，在执行途中追加要求，或者取消任务。
 
 ```mermaid
 flowchart LR
@@ -17,6 +17,8 @@ flowchart LR
 **在系统中的位置**：Interax Work 由两部分组成。`src/interax_work/` 专注于**能力**，负责规划、执行工具、生成内容和维护 Session；`src/a2a_adapters/` 专注于**适配与接入**，把这些能力以标准 A2A 协议提供给前台和其他 Agent。前台与后台之间的任务提交、进度、产物和通知都经由这一层；它与 `SessionService` 运行在同一个进程中。Adapter 读取结构化运行状态和登记的页面文件，按明确的交付策略投影产物。
 
 ## 快速开始
+
+首次安装时，在仓库根目录运行 `./scripts/install.sh --profile backend`。脚本创建 `.venv`，并在缺少 `interax.toml` 时复制[后端预设](../../config/presets/backend-a2a.toml)。设置环境变量 `DEEPSEEK_API_KEY`，再运行 `.venv/bin/python -m a2a_adapters --config interax.toml`。此模式无需 Node.js 或 GPU。
 
 ### 前置条件
 
@@ -44,6 +46,13 @@ uv pip install --python .venv/bin/python -e '.[a2a]'
 | `/files/{context_id}/{path}` | 读取 Interax Work 已登记、允许对外提供的文件，HTML 产物的相对资源从这里加载 |
 
 ### 验证
+
+在另一个终端运行以下示例。第一条命令流式接收任务结果，并在同一上下文中追问。第二条命令让兼容 OpenAI 接口的模型调用适配器。
+
+```bash
+.venv/bin/python demo/a2a_client.py --skill live-slides --query "制作两页重力课件" --followup "加一个数值例子"
+.venv/bin/python demo/llm_a2a_bridge.py --prompt "用两页课件解释贝叶斯定理"
+```
 
 查看 Agent Card：
 

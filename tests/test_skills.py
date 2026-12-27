@@ -116,15 +116,17 @@ def test_skill_loads_material_and_agent_initializes(tmp_path: Path) -> None:
     assert "<main>" in (workspace / created.html_path).read_text()
 
 
-def test_live_slides_skill_exposes_remotion_renderer() -> None:
+def test_live_slides_skill_exposes_only_declared_slide_tools() -> None:
     agent = StreamingAgent(name="slides", skill_root="skills", skill_name="live-slides")
 
-    assert "remotion_render" in {tool.name for tool in agent.tools}
+    names = {tool.name for tool in agent.tools}
+    assert "renderboard_operation" in Skill(Path("skills/live-slides")).tools.public_tools
+    assert "remotion_render" not in names
 
 
 @pytest.mark.parametrize(
     "skill_name",
-    ["live-slides", "mini-game", "animation", None],
+    ["live-slides", None],
 )
 def test_deepseek_web_research_is_native_to_every_session(
     skill_name: str | None, tmp_path: Path
@@ -144,9 +146,7 @@ def test_deepseek_web_research_is_native_to_every_session(
 @pytest.mark.parametrize(
     "skill_name,triggers",
     [
-        ("animation", ("current or externally verifiable facts", "does not search")),
         ("live-slides", ("current events", "supplied source material")),
-        ("mini-game", ("current rules", "does not need a web lookup")),
     ],
 )
 def test_builtin_skills_define_web_research_policy(
@@ -163,7 +163,7 @@ def test_builtin_skills_define_web_research_policy(
     assert all(trigger in instructions for trigger in triggers)
 
 
-@pytest.mark.parametrize("name", ["live-slides", "mini-game", "animation"])
+@pytest.mark.parametrize("name", ["live-slides"])
 def test_builtin_skill_item_contract_is_explicit(name: str) -> None:
     skill = Skill(Path("skills") / name)
     kinds = [entry.kind for entry in skill.items.kinds]
@@ -221,3 +221,11 @@ def test_legacy_inactive_skill_session_creates_visual_materials(tmp_path: Path) 
     assert page.material_source == "renderboard/materials/live-slides/materials/page.html"
     assert (reopened.workspace_root / page.html_path).is_file()
     assert (reopened.workspace_root / page.material_source).is_file()
+
+
+def test_live_slides_shared_facts_flow_through_worker_dependencies() -> None:
+    instructions = Skill(Path("skills/live-slides")).read("SKILL.md")
+
+    assert "depends_on" in instructions
+    assert "completed result" in instructions
+    assert "same values" in instructions

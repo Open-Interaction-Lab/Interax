@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 # The largest file taken, and how long the reader may work on it (recognising scanned pages
@@ -43,11 +43,27 @@ async def read_file(socket_path: str, body: bytes) -> dict[str, Any]:
 # The marks between which a lecture request lists the courses the learner loaded, as ids with
 # commas; the lecture Skill defines them and offers the ready-made animations of those courses.
 COURSES_OPENS, COURSES_CLOSES = "【课程】", "【课程结束】"
+# The marks between which an independent supplement carries the active course's visual theme.
+THEME_OPENS, THEME_CLOSES = "【主题】", "【主题结束】"
+# The marks between which an independent supplement carries a custom course art direction.
+DESIGN_OPENS, DESIGN_CLOSES = "【设计】", "【设计结束】"
 
 
 def listed(courses: Sequence[str]) -> str:
     """The loaded courses as they ride after the words of a lecture request."""
     return f"\n{COURSES_OPENS}{','.join(courses)}{COURSES_CLOSES}"
+
+
+def themed(theme: str) -> str:
+    """The active course theme as it rides after the words of a supplement request."""
+    return f"\n{THEME_OPENS}{theme}{THEME_CLOSES}"
+
+
+def designed(art_direction: Mapping[str, Any]) -> str:
+    """The active course's custom art direction JSON riding after a supplement request."""
+    payload = json.dumps(dict(art_direction), ensure_ascii=False, separators=(",", ":"))
+    safe = payload.replace(DESIGN_OPENS, "〔设计〕").replace(DESIGN_CLOSES, "〔设计结束〕")
+    return f"\n{DESIGN_OPENS}{safe}{DESIGN_CLOSES}"
 
 
 def _unmarked(text: str) -> str:

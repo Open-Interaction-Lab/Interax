@@ -8,6 +8,11 @@ import pytest
 from playwright.async_api import Error, Page, async_playwright, expect
 
 from interax_work.components import component_document
+from tests.voice.delivery_helpers import (
+    check_board_recovery,
+    check_submission_cards,
+    check_unconfirmed_submission,
+)
 
 WEB = Path(__file__).resolve().parents[2] / "src/interax_live_lecture/web"
 
@@ -140,13 +145,15 @@ await build({
                 lambda route: route.fulfill(content_type="application/json", body="{}"),
             )
             await page.route(
-                "https://lecture.test/lecture/courses",
+                "https://lecture.test/lecture/courses?language={en,zh}",
                 lambda route: route.fulfill(
                     json={
                         "courses": [
                             {
                                 "id": "geometry",
-                                "title": "几何",
+                                "title": "Geometry"
+                                if route.request.url.endswith("=en")
+                                else "几何",
                                 "clips": [
                                     {"id": "angle", "title": "角度", "steps": 2, "pictured": False},
                                     {
@@ -162,8 +169,10 @@ await build({
                 ),
             )
             await page.route(
-                "https://lecture.test/lecture/clips/triangle",
-                lambda route: route.fulfill(content_type="text/html", body="<p>三角形动画</p>"),
+                "https://lecture.test/lecture/clips/triangle?language={en,zh}",
+                lambda route: route.fulfill(
+                    content_type="text/html; charset=utf-8", body="<p>三角形动画</p>"
+                ),
             )
             await page.route(
                 "https://lecture.test/conversations",
@@ -191,6 +200,10 @@ await build({
 @pytest.fixture
 async def lecture_page(fresh_lecture_page: Page) -> Page:
     await fresh_lecture_page.locator("#language-toggle").click()
+    # Wait for the language change to finish before the mock transport becomes ready.
+    await expect(fresh_lecture_page.locator(".course-load input")).to_have_attribute(
+        "aria-label", "预加载 几何"
+    )
     return fresh_lecture_page
 
 
@@ -283,16 +296,21 @@ async def test_course_drawer_updates_badge_and_previews_animations(lecture_page:
     await toggle.click()
     drawer = page.get_by_role("complementary", name="课程与讲义")
     preload = drawer.get_by_role("checkbox", name="预加载 几何")
+    await expect(drawer.locator(".course-load")).to_have_text("预加载")
     await preload.check()
+    await expect(drawer.locator("[data-course-note]")).to_contain_text("已预加载 1 门")
     await expect(toggle.get_by_text("已选 1", exact=True)).to_be_visible()
     await preload.uncheck()
     await expect(toggle).to_have_text("课程与讲义")
     await drawer.get_by_role("button", name="几何", exact=True).click()
+    await drawer.get_by_role("searchbox").fill("不存在的动画")
+    await expect(drawer.get_by_text("没有匹配的动画")).to_be_visible()
     await drawer.get_by_role("searchbox").fill("三角")
     await expect(drawer.get_by_role("button", name="角度", exact=False)).to_have_count(0)
     await drawer.get_by_role("button", name="三角形", exact=False).click()
     preview = page.get_by_role("dialog", name="三角形")
     await expect(preview).to_be_visible()
+    await expect(preview.frame_locator("iframe").locator("p")).to_have_text("三角形动画")
     await page.keyboard.press("Escape")
     await expect(preview).to_be_hidden()
     await expect(page.locator(".clip-preview iframe")).to_have_attribute("src", "about:blank")
@@ -337,8 +355,20 @@ async def test_active_delegation_takes_priority_over_writing_and_preparation(
     await expect(pill).to_have_text("正在准备")
 
 
-async def test_rejoin_keeps_the_paused_session_and_resends_course_and_view(
+@pytest.mark.parametrize(
+    ("state", "mode"),
+    [
+        ("paused", "held"),
+        ("waiting", "held"),
+        ("listening", "held"),
+        ("answering", "held"),
+        ("playing", "playing"),
+    ],
+)
+async def test_rejoin_preserves_playback_mode_and_resends_course_and_view(
     lecture_page: Page,
+    state: str,
+    mode: str,
 ) -> None:
     page = lecture_page
     await page.get_by_role("button", name="课程与讲义", exact=True).click()
@@ -349,15 +379,18 @@ async def test_rejoin_keeps_the_paused_session_and_resends_course_and_view(
     await page.wait_for_function("window.finishConnection !== undefined")
     await page.evaluate("finishConnection()")
     await expect(page.get_by_role("button", name="静音")).to_be_visible()
-    await page.evaluate("""() => {
-      callbacks.onServerMessage({type: 'lecture_state', state: 'paused'});
+    await page.evaluate(
+        """state => {
+      callbacks.onServerMessage({type: 'lecture_state', state});
       sent.length = 0;
       return client.cut();
-    }""")
+    }""",
+        state,
+    )
     await expect(page.locator("#error")).to_have_attribute("data-tone", "info")
     await expect(page.locator("#error")).to_contain_text("第 1 / 4 次")
     await page.wait_for_function("connections.length === 2")
-    assert await page.evaluate("new URL(connections[1]).searchParams.get('rejoin')") == "held"
+    assert await page.evaluate("new URL(connections[1]).searchParams.get('rejoin')") == mode
     assert await page.evaluate("sent") == []
     await page.evaluate("finishConnection()")
     await expect(page.locator("#error")).to_be_hidden()
@@ -669,8 +702,9 @@ async def test_english_board_controls_progress_and_preview(fresh_lecture_page: P
         "End of turn Realtime model · Interruption Lexicon"
     )
     await page.locator(".lecture-courses-toggle").click()
-    await expect(page.locator(".course-hint")).to_contain_text("preview only")
-    await expect(page.locator(".course-load input")).to_be_hidden()
+    await expect(page.locator(".course-hint")).to_contain_text("Select courses")
+    await page.get_by_role("checkbox", name="Preload Geometry").check()
+    await expect(page.locator(".lecture-courses-toggle")).to_contain_text("1 selected")
     await page.locator("[data-resources-close]").click()
     await page.evaluate("""() => {
       window.client.state = 'ready';
@@ -733,3 +767,18 @@ async def test_muted_video_fallback_uses_artifact_language(
     )
     await page.locator("video").dispatch_event("loadeddata")
     await expect(page.get_by_role("button", name=label)).to_be_visible()
+
+
+async def test_board_recovers_after_cache_eviction_and_missing_html(lecture_page: Page) -> None:
+    await check_board_recovery(lecture_page)
+
+
+async def test_submission_cards_reconcile_late_receipts(lecture_page: Page) -> None:
+    await check_submission_cards(lecture_page, "lecture_board")
+
+
+@pytest.mark.parametrize("fault", ["disconnected", "storage"])
+async def test_unconfirmed_submission_from_a2a(
+    lecture_page: Page, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    await check_unconfirmed_submission(lecture_page, tmp_path, monkeypatch, fault, "lecture_board")

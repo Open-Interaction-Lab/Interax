@@ -174,7 +174,7 @@ This checks Python code and types, CPU-safe voice/application tests, and both br
 
 The browser sends `language=en` or `language=zh` when connecting. English is the default. To switch languages, start a new conversation and use the header button before connecting. Applications can read `VoiceSession.conversation_language`.
 
-ASR defaults to automatic detection independently of the reply language. Qwen realtime sends a null hint. Update older GPU adapters that turn null into the string `"None"` before using this default. OpenAI and Bailian realtime omit the language hint. Bailian inference requests both Chinese and English. To restrict recognition, set `[asr].language` explicitly.
+Voice passes the selected conversation language to external ASR. Qwen Realtime receives `English` or `Chinese`, OpenAI-compatible transcription uses `en` or `zh`, and Bailian receives the corresponding language hint. When a client builds the ASR service without a session language, the service uses `[asr].language` or its automatic detection default.
 
 Qwen and Bailian realtime TTS send `English` or `Chinese` for the session. The default Bailian CosyVoice inference preset sends the session language as a single `language_hints` entry (`["en"]` or `["zh"]`) in `run-task`. Other inference models such as Sambert omit this field.
 

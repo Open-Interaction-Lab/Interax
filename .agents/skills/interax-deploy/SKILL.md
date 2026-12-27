@@ -9,7 +9,7 @@ Respond in the user's language. Work from the repository root. Read [runtime req
 
 ## Inspect quietly
 
-Check `uname -sm`, `python3 --version`, `uv --version`, `node --version`, `npm --version`, and availability of `curl`, `ffmpeg`, `ldconfig -p | grep libsndfile`, `sox` and `g++`. If present, use `nvidia-smi --query-gpu=index,name,memory.free --format=csv`. Check for existing `interax.toml`, environment overrides and occupied ports. Report only actionable gaps. The generator needs Python 3.10+. The installers target Linux x86_64, Python 3.12, uv 0.11.7 and Node.js 22.18+ with npm.
+Check `uname -sm`, `python3 --version`, `uv --version`, `node --version`, `npm --version`, and availability of `curl`, `ffmpeg`, `ldconfig -p | grep libsndfile`, `sox` and `g++`. If present, use `nvidia-smi --query-gpu=index,name,memory.free --format=csv`. Check for existing `interax.toml`, environment overrides and occupied ports. Report only actionable gaps. The generator needs Python 3.10+. The installers target Linux x86_64, Python 3.12, uv 0.11.7 through 0.14.x and Node.js 22.18+ with npm. Local GPU serving requires NVIDIA driver 580 or newer.
 
 Inspect variable names and presence only. Never dump the environment, print keys, echo config contents, or use shell tracing.
 

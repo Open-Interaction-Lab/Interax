@@ -420,6 +420,7 @@ export function mountVoiceShell(root: HTMLElement, options: VoiceShellOptions = 
       ? (assistantText ? "assistant" : "user")
       : (userText ? "user" : "assistant");
     userHint.hidden = Boolean(userText);
+    setText(userHint, muted ? "麦克风已静音" : "直接开口说话…");
 
     let animate = false;
     for (const item of subtitleTracks) {
@@ -507,6 +508,8 @@ export function mountVoiceShell(root: HTMLElement, options: VoiceShellOptions = 
     drawerPin.setAttribute("aria-label", pinLabel);
     drawerPin.title = pinLabel;
     drawerClose.hidden = voiceOnly;
+    drawerToggle.hidden = voiceOnly;
+    dockDrawer.hidden = voiceOnly;
     drawerToggle.setAttribute("aria-expanded", String(drawerVisible));
     dockDrawer.setAttribute("aria-expanded", String(drawerVisible));
     current.hidden = state.drawerTab !== "current";

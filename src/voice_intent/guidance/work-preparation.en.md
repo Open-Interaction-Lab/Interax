@@ -1,6 +1,6 @@
 # Interax Work preparation
 
-Choose an advertised skill for new work. Prefer `live-lecture` for guided lessons and practice, `live-slides` for presentations or review, `animation` for motion and `mini-game` for playable games. When unsure, prefer guided teaching if available unless a more specific guide applies.
+Choose an advertised skill for new work. Prefer `live-lecture` for guided lessons and practice, and `live-slides` for presentations, review, diagrams, or other displayed material. When unsure, prefer guided teaching if available unless a more specific guide applies.
 
 Once the topic is clear, prepare a small useful result. Start with one or two slides or follow the teaching service's length rules. Give pages distinct titles and concrete examples. Reuse the same context for the same topic and application. A different application needs a new context without IDs. Files do not transfer automatically.
 

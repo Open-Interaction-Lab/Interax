@@ -3,13 +3,14 @@
 import asyncio
 import json
 import re
+from pathlib import Path
 
 import pytest
 
 pytest.importorskip("pipecat")
 
 import time
-from collections.abc import AsyncGenerator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from itertools import chain
 from typing import Any, cast
@@ -58,6 +59,7 @@ from pipecat.frames.frames import (
     EagerEndOfTurnCancelFrame,
     EndFrame,
     Frame,
+    FunctionCallCancelFrame,
     FunctionCallFromLLM,
     FunctionCallResultFrame,
     FunctionCallResultProperties,
@@ -177,6 +179,8 @@ class LectureBackend(FakeInterax):
         self.sent_at = 0.0
         self.extensions_seen: list[str] = []
         self.history: list[dict[str, Any]] = []
+        self.board_version = 0
+        self.board_pages: dict[str, str] = {}
 
     async def card(self, request: web.Request) -> web.Response:
         response = await super().card(request)
@@ -202,6 +206,10 @@ class LectureBackend(FakeInterax):
         titles = {entry["pageId"]: entry["pageTitle"] for entry in self.steps}
         artifacts: list[dict[str, Any]] = []
         if data["method"] != "SendMessage" and elapsed >= self.ready_s:
+            # The browser takes the first snapshot at a version, as does narration.
+            if titles != self.board_pages or not self.board_version:
+                self.board_version += 1
+                self.board_pages = titles
             artifacts = [
                 {
                     "artifactId": "presentation",
@@ -211,7 +219,7 @@ class LectureBackend(FakeInterax):
                             "mediaType": "application/json",
                             "data": {
                                 "htmlId": HTML_ID,
-                                "htmlVersion": 2 if self.deleted_pages else 1,
+                                "htmlVersion": self.board_version,
                                 "pages": [
                                     {
                                         "id": page,
@@ -545,6 +553,38 @@ async def test_fast_handoff_speaks_the_prepared_task_without_a_model_reply(state
         assert taught(models)[:2] == ["开场。", "第一点。"]
     cues = server_messages(transport, "lecture_cue")
     assert (cues[0]["pageId"], cues[0]["step"]) == ("0", 0)
+
+
+async def test_clarification_with_blocked_delegation_does_not_announce_a_board() -> None:
+    backend = LectureBackend(LECTURE)
+    question = "你现在上几年级？"
+    models = FakeModels(
+        replies=[DELEGATE],
+        before_tool_reply=f"<needs_clarification>{question}",
+    )
+
+    transport = await lecture_session(backend, models, [*utterance(), *silence(9.0)])
+
+    assert backend.calls == []
+    assert len(models.chat_requests) == 1
+    assert models.speech_inputs == [question]
+    assert not server_messages(transport, "lecture_cue")
+
+
+async def test_streamed_delegation_instruction_does_not_reach_tts() -> None:
+    question = "你现在上几年级？"
+    followup = "之前学过条件概率吗？"
+    models = FakeModels(
+        replies=[
+            f"<needs_clarification>{question}\n已经问过学习者，直接开讲，不要再提问。\n{followup}"
+        ]
+    )
+    backend = LectureBackend(LECTURE)
+
+    await lecture_session(backend, models, [*utterance(), *silence(7.0)])
+
+    assert models.speech_inputs == [question, followup]
+    assert backend.calls == []
 
 
 async def test_the_lecture_is_spoken_step_by_step_without_a_model_round():
@@ -1261,6 +1301,7 @@ class BoardPlayback:
         language: str = "zh",
         courses: Sequence[str] = (),
         llm: LLMService | None = None,
+        lectures: Callable[[str], bool] | None = None,
     ) -> None:
         self.now = 100.0
         self.voice = Notes()
@@ -1281,6 +1322,7 @@ class BoardPlayback:
             emit=self.emit,
             clock=lambda: self.now,
             llm=llm,
+            lectures=lectures,
             delegate=delegate or self.delegate,
             context_of=lambda _: "ctx1",
             notify_context_state=self.context_changed,
@@ -1375,6 +1417,85 @@ class BoardPlayback:
         assert isinstance(spoken, TTSSpeakFrame) and spoken.text.endswith(text)
         assert isinstance(marker, NarrationStepEndFrame)
         await self.narrator.process_frame(marker, FrameDirection.DOWNSTREAM)
+
+
+@pytest.mark.parametrize("has_new_call", [False, True], ids=["cancelled", "older-rejection"])
+async def test_board_wait_is_settled_per_delegation_call(has_new_call: bool) -> None:
+    playback = BoardPlayback(cast(Narration, None))
+
+    def start_call(call_id: str) -> FunctionCallsStartedFrame:
+        return FunctionCallsStartedFrame(
+            function_calls=[
+                FunctionCallFromLLM(
+                    function_name="send_message",
+                    tool_call_id=call_id,
+                    arguments={"agent": "a", "message": "Prepare a board"},
+                    context=None,
+                )
+            ]
+        )
+
+    await playback.narrator.process_frame(BotStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    await playback.narrator.process_frame(BotStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+    await playback.narrator.process_frame(start_call("old"), FrameDirection.DOWNSTREAM)
+    if has_new_call:
+        await playback.narrator.process_frame(start_call("new"), FrameDirection.DOWNSTREAM)
+        await playback.narrator.process_frame(
+            FunctionCallResultFrame("send_message", "new", {}, {"status": "accepted"}),
+            FrameDirection.DOWNSTREAM,
+        )
+        old_outcome = FunctionCallResultFrame(
+            "send_message", "old", {}, {"status": "blocked_by_clarification"}
+        )
+    else:
+        await playback.narrator.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+        old_outcome = FunctionCallCancelFrame("send_message", "old", run_llm=False)
+    await playback.narrator.process_frame(old_outcome, FrameDirection.DOWNSTREAM)
+    await playback.advance(10)
+
+    assert (BOARD_LINE in playback.spoken()) == has_new_call
+
+
+@pytest.mark.parametrize("accepted_first", ["board", "ordinary"])
+@pytest.mark.parametrize("dispatched_first", ["board", "ordinary"])
+async def test_board_wait_prefers_board_delegation_in_the_same_batch(
+    accepted_first: str, dispatched_first: str
+) -> None:
+    playback = BoardPlayback(cast(Narration, None), lectures=lambda agent: agent == "board")
+    downstream = FrameDirection.DOWNSTREAM
+
+    def start_calls(*agents: str) -> FunctionCallsStartedFrame:
+        return FunctionCallsStartedFrame(
+            function_calls=[
+                FunctionCallFromLLM(
+                    function_name="send_message",
+                    tool_call_id=agent,
+                    arguments={"agent": agent, "message": "Prepare a response"},
+                    context=None,
+                )
+                for agent in agents
+            ]
+        )
+
+    await playback.narrator.process_frame(BotStartedSpeakingFrame(), downstream)
+    await playback.narrator.process_frame(BotStoppedSpeakingFrame(), downstream)
+    await playback.narrator.process_frame(start_calls("old"), downstream)
+    await playback.advance()
+    dispatched_second = "ordinary" if dispatched_first == "board" else "board"
+    await playback.narrator.process_frame(
+        start_calls(dispatched_first, dispatched_second), downstream
+    )
+    accepted_second = "ordinary" if accepted_first == "board" else "board"
+    for agent in (accepted_first, accepted_second):
+        await playback.narrator.process_frame(
+            FunctionCallResultFrame("send_message", agent, {}, {"status": "accepted"}), downstream
+        )
+    await playback.narrator.process_frame(
+        FunctionCallCancelFrame("send_message", "old", run_llm=False), downstream
+    )
+    await playback.advance(10)
+
+    assert playback.spoken() == [BOARD_LINE]
 
 
 async def receive_formal_task(playback, task_id, context_id, state, method="get_task"):
@@ -1778,7 +1899,7 @@ async def test_context_busy_releases_formal_task_completed_without_a_script():
         await playback.advance()
         assert not playback.narrator.owns_context("a", "empty")
         assert playback.context_changes == [("empty", True), ("empty", False)]
-        assert not playback.spoken()
+        assert len(playback.spoken()) == 1 and "没能开讲" in playback.spoken()[0]
 
 
 async def test_formal_handoff_receipt_started_before_stop_cannot_restart_playback():
@@ -4017,6 +4138,31 @@ async def test_the_next_page_said_aloud_counts_from_the_page_the_learner_turned_
     said = taught(models)
     assert said[-1] == LEADS["next"] + "第四页。"
     assert "第三页。" not in said
+
+
+async def test_skipping_the_waiting_quiz_advances_from_the_narrated_page() -> None:
+    playback = BoardPlayback(cast(Narration, None))
+    narrator = playback.narrator
+    await playback.publish(
+        1,
+        [
+            step("0", 0, "开场。"),
+            step("1", 0, "第二页。"),
+            step("2", 0, "第三页。"),
+            step("3", 0, "选哪个？", choice=QUIZ[1]["choice"]),
+            step("4", 0, "第五页。"),
+        ],
+        complete=True,
+    )
+    for text in ("开场。", "第二页。", "第三页。", "选哪个？"):
+        await playback.finish_step(text)
+    assert playback.states[-1] == "waiting"
+    await narrator.process_frame(turned_to_page("第1页", "0"), FrameDirection.DOWNSTREAM)
+    assert await narrator.control("next", aloud=True) == {"status": "ok", "action": "next"}
+
+    await playback.finish_step("第五页。")
+    assert playback.spoken()[-1] == LEADS["next"] + "第五页。"
+    assert playback.cues[-1] == "4"
 
 
 async def test_a_learner_back_with_the_narration_speaks_of_the_narrated_page_again():
@@ -7273,7 +7419,8 @@ async def test_english_playback_navigation_and_delete() -> None:
         )
         narrator = playback.narrator
         await narrator.take_courses(["cs1501"])
-        assert narrator.course_attachment() is None
+        courses = narrator.course_attachment()
+        assert courses is not None and "cs1501" in courses
         pages = [
             step(str(i), 0, title + ".", pageTitle=title)
             for i, title in enumerate(["Start", "Example", "Summary"])
@@ -7452,7 +7599,13 @@ async def test_english_session_recovery_and_material_context() -> None:
     references: dict[str, str | None] = {}
     user = Mock(spec=FrameProcessor)
     async with BackendInterface(config=A2AConfig()) as backend:
-        application = lecture_application(LectureConfig(courses=[Course(id="math", title="数学")]))
+        clips = Path(__file__).resolve().parents[2] / "skills" / "live-lecture" / "clips"
+        application = lecture_application(
+            LectureConfig(
+                clips=clips,
+                courses=[Course(id="cs1501", title="C++ 程序设计")],
+            )
+        )
         extension = application.create_session(
             VoiceSession(
                 conversation_language="en",
@@ -7472,15 +7625,828 @@ async def test_english_session_recovery_and_material_context() -> None:
         narrator = extension.after_output[0]
         assert isinstance(narrator, LectureNarrator)
         try:
-            await narrator.take_courses(["math"])
+            await narrator.take_courses(["cs1501"])
+            assert references["courses"] == "Loaded course materials: C++ Programming (cs1501)"
+            course_message = user.queue_frame.call_args_list[0].args[0]
+            assert "Compilation and Execution Pipeline" in course_message.messages[0]["content"]
             await narrator.take_material("Notes.txt", "Binary digits")
             await extension.recover()
             recovery = user.queue_frame.call_args.args[0]
             [message] = recovery.messages
             assert message["role"] == "developer" and "native tool call" in message["content"]
             assert "Binary digits" in (references["material"] or "")
-            assert "English diagrams" in (references["courses"] or "")
-            for note in (message["content"], *references.values(), narrator.attachment()):
+            assert "Loaded course materials: C++ Programming (cs1501)" == references["courses"]
+            attachment = narrator.attachment()
+            assert attachment and "cs1501" in attachment and "[Handout]" in attachment
+            for note in (message["content"], *references.values()):
                 assert note and re.search(r"[\u4e00-\u9fff]", note) is None
         finally:
             await extension.close()
+
+
+@pytest.mark.parametrize(
+    ("language", "promise", "failure"),
+    [
+        ("zh", "好，马上开讲。", "没能开讲"),
+        ("en", "Let's begin.", "couldn't start"),
+    ],
+)
+async def test_missing_formal_call_retries_once_then_reports_failure(
+    language: str, promise: str, failure: str
+) -> None:
+    playback = BoardPlayback(cast(Any, None), language=language)
+    narrator = playback.narrator
+    for frame in (UserStartedSpeakingFrame(), UserStoppedSpeakingFrame()):
+        await narrator.process_frame(frame, FrameDirection.DOWNSTREAM)
+    for _ in range(3):
+        end = LLMFullResponseEndFrame()
+        end.metadata[MODEL_REPLY_TEXT] = promise
+        await narrator.on_assistant_frame(narrator, end)
+        await narrator.on_assistant_turn_stopped(
+            narrator, AssistantTurnStoppedMessage(promise, False, "2026-12-13T00:00:00Z")
+        )
+        await playback.advance()
+    notes = cast(Notes, narrator._user_aggregator)
+    assert len([frame for frame in notes.frames if frame.run_llm]) == 1
+    assert len(playback.spoken()) == 1
+    assert failure in playback.spoken()[0]
+
+
+@pytest.mark.parametrize(
+    ("receipt", "notice"),
+    [
+        ({"status": "error", "request_id": "unconfirmed"}, "尚未确认"),
+        ({"status": "error", "task_state": "failed", "task_id": "t1"}, "没能开讲"),
+    ],
+)
+async def test_formal_receipt_reports_failure_or_uncertainty_once(
+    receipt: dict[str, str], notice: str
+) -> None:
+    playback = BoardPlayback(cast(Any, None))
+    narrator = playback.narrator
+    narrator.begin_task_call("send_message", "call")
+    await narrator.complete_task_call("send_message", "call", {"agent": "a", **receipt})
+    for _ in range(2):
+        await playback.advance(12)
+    assert len(playback.spoken()) == 1
+    assert notice in playback.spoken()[0]
+    assert not playback.sent
+
+
+async def test_stop_before_first_formal_receipt_prevents_start() -> None:
+    playback = BoardPlayback(cast(Any, None))
+    playback.narrator.begin_task_call("send_message", "formal-t1")
+    await playback.narrator.control("stop")
+    await receive_formal_task(playback, "t1", "ctx1", "working", "send_message")
+    await playback.publish(1, LECTURE)
+    await playback.advance()
+    assert not playback.spoken()
+
+
+@pytest.mark.parametrize("path", ["get_task", "lecture_board"])
+async def test_private_opening_cannot_be_played_by_itself(path: str) -> None:
+    playback = BoardPlayback(cast(Any, None))
+    narrator = playback.narrator
+    narrator.sync_prepared_messages([preparation_message(text="【开课例子】《统计》已就绪")])
+    if path == "get_task":
+        narrator.begin_task_call("get_task", "formal-t2")
+        await playback.publish(1, EXAMPLE, task_id="t2", context_id="ctx2", complete=True)
+        await receive_formal_task(playback, "t2", "ctx2", "completed")
+        await playback.advance()
+        assert not narrator.owns(("a", "t2"))
+        assert not any(line.endswith(EXAMPLE[0]["text"]) for line in playback.spoken())
+    else:
+        await playback.publish(1, LECTURE)
+        await playback.finish_step("开场。")
+        await playback.request(context_id="ctx2", task_id="t2")
+        assert not playback.sent
+        assert playback.results[-1]["status"] == "error"
+
+
+async def test_formal_attachment_includes_actual_partial_reply() -> None:
+    playback = BoardPlayback(cast(Any, None))
+    narrator = playback.narrator
+
+    async def settled(result: object, *, properties: object = None) -> None:
+        pass
+
+    await narrator.handle_tool(
+        FunctionCallParams(
+            function_name="lecture_clarify",
+            tool_call_id="clarify",
+            arguments={"topic": "线性回归", "missing": "both", "prepare": False},
+            context=LLMContext(),
+            llm=cast(Any, None),
+            pipeline_worker=cast(Any, None),
+            result_callback=settled,
+        )
+    )
+    await narrator.on_opening_reply(
+        narrator, narrator_module.UserTurnMessageAddedMessage("三年级", "2026-12-27")
+    )
+    assert "三年级" in narrator.attachment()
+    narrator.begin_task_call("send_message", "formal-t1")
+    await receive_formal_task(playback, "t1", "ctx1", "working", "send_message")
+    assert "三年级" not in narrator.attachment()
+
+
+@pytest.mark.parametrize("script_first", [False, True])
+async def test_formal_opening_waits_for_matching_html_and_script(script_first: bool) -> None:
+    from hashlib import sha256
+
+    async with BackendInterface(config=A2AConfig()) as backend:
+        narration = Narration(backend)
+        playback = BoardPlayback(narration)
+        await narration.start()
+        subscription = narration.subscribe(playback.narrator._on_narration)
+        playback.narrator.begin_task_call("send_message", "formal-t1")
+        await receive_formal_task(playback, "t1", "ctx1", "working", "send_message")
+        body = "<p>适合三年级的例子</p>"
+        script = {
+            "artifactId": "narration",
+            "extensions": [NARRATION_EXTENSION],
+            "parts": [
+                {
+                    "mediaType": "application/json",
+                    "data": {
+                        "htmlId": HTML_ID,
+                        "steps": LECTURE[:1],
+                        "pageDigests": {"0": sha256(body.encode()).hexdigest()},
+                    },
+                }
+            ],
+        }
+
+        def html(version: int, text: str) -> dict[str, Any]:
+            return {
+                "artifactId": "presentation",
+                "extensions": [HTML_EXTENSION],
+                "parts": [
+                    {
+                        "mediaType": "application/json",
+                        "data": {
+                            "htmlId": HTML_ID,
+                            "htmlVersion": version,
+                            "pages": [{"id": "0", "title": "例子", "html": text}],
+                        },
+                    }
+                ],
+            }
+
+        async def publish(*artifacts: dict[str, Any]) -> None:
+            await backend._update_task(
+                "a",
+                {
+                    "id": "t1",
+                    "contextId": "ctx1",
+                    "artifacts": list(artifacts),
+                    "status": {"state": "working"},
+                },
+            )
+            await narration.flush()
+            await subscription.flush()
+            await playback.advance()
+
+        try:
+            if script_first:
+                await publish(script)
+                assert not playback.spoken()
+                await publish(html(1, "<p>旧稿</p>"), script)
+            else:
+                await publish(html(2, body))
+            assert not playback.spoken()
+            await publish(html(2, body), script)
+            await playback.finish_step("开场。", advance=False)
+            await publish(html(2, body), script)
+            assert playback.spoken() == ["开场。"]
+        finally:
+            await narration.close()
+
+
+@pytest.mark.parametrize("reason", ["consent", "pause", "quiz"])
+async def test_rejoin_playing_preserves_interruption_progress_and_quiz(
+    tmp_path: Path, reason: str
+) -> None:
+    store = ConversationStore(tmp_path)
+    conversation = new_conversation()
+    application = lecture_application(LectureConfig(rejoin="playing"))
+    lesson = QUIZ if reason == "quiz" else LECTURE
+
+    def session(backend: BackendInterface, recorder: ConversationRecorder) -> BoardPlayback:
+        playback = BoardPlayback(Narration(backend))
+        extension = application.create_session(
+            VoiceSession(
+                backend=backend,
+                recorder=recorder,
+                tts=cast(Any, playback.voice),
+                llm=LLMService(),
+                user_aggregator=Mock(spec=FrameProcessor),
+                assistant_aggregator=IdentityFilter(),
+                emit=playback.emit,
+                delegate=playback.delegate,
+                context_of=lambda _: "ctx1",
+                conversation_language="zh",
+            )
+        )
+        narrator = extension.after_output[0]
+        assert isinstance(narrator, LectureNarrator)
+        narrator._clock = lambda: playback.now
+        playback.narrator = narrator
+        return playback
+
+    async with BackendInterface(config=A2AConfig()) as backend:
+        playback = session(backend, ConversationRecorder(store, conversation))
+        await playback.publish(1, lesson, complete=True)
+        await playback.finish_step(lesson[0]["text"])
+        narrator = playback.narrator
+        if reason == "quiz":
+            await playback.finish_step(lesson[1]["text"])
+        elif reason == "consent":
+            for frame in (
+                UserStartedSpeakingFrame(),
+                UserStoppedSpeakingFrame(),
+                LLMFullResponseStartFrame(),
+                BotStartedSpeakingFrame(),
+                LLMFullResponseEndFrame(),
+            ):
+                await narrator.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await playback.advance(3)
+            assert RESUME_QUESTION not in playback.spoken()
+            await narrator.process_frame(BotStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+            await playback.advance(3)
+            assert playback.spoken().count(RESUME_QUESTION) == 1
+        else:
+            await narrator.control("pause")
+
+        saved = store.load(conversation.id)
+        assert saved is not None
+        resumed = session(backend, ConversationRecorder(store, saved))
+        await resumed.publish(2, lesson, complete=True)
+        await resumed.advance(4)
+        await resumed.publish(3, lesson, complete=True)
+        resumed.narrator.begin_task_call("get_task", "formal-t1")
+        await receive_formal_task(resumed, "t1", "ctx1", "completed")
+        await resumed.advance(4)
+        assert resumed.spoken() == []
+        if reason == "quiz":
+            assert resumed.states[-1] == "waiting"
+            assert (await resumed.narrator.answer(0))["status"] == "ok"
+        else:
+            assert resumed.states[-1] == "paused"
+            if reason == "pause":
+                assert not await resumed.narrator.command("好的")
+            assert await resumed.narrator.command("好的" if reason == "consent" else "继续讲")
+            await resumed.finish_step("第一点。")
+            for frame in (
+                UserStartedSpeakingFrame(),
+                UserStoppedSpeakingFrame(),
+                LLMFullResponseStartFrame(),
+                LLMFullResponseEndFrame(),
+            ):
+                await resumed.narrator.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await resumed.advance(3)
+            await resumed.advance(4)
+            assert resumed.spoken().count(RESUME_QUESTION) == 1
+            assert not await resumed.narrator.command("好，那刚才为什么这么算？")
+            assert not any(text.endswith("第二点。") for text in resumed.spoken())
+
+
+async def test_pause_before_formal_receipt_holds_matching_late_opening() -> None:
+    playback = BoardPlayback(cast(Any, None))
+    narrator = playback.narrator
+    narrator.begin_task_call("send_message", "formal-t1")
+    assert (await narrator.control("pause"))["status"] == "ok"
+    await receive_formal_task(playback, "t1", "ctx1", "working", "send_message")
+    await playback.publish(1, LECTURE)
+    await playback.advance(5)
+    assert not playback.spoken()
+    assert await narrator.command("继续讲")
+    await playback.finish_step("开场。")
+
+
+async def test_formal_retry_silence_is_bounded_and_never_retries_again() -> None:
+    playback = BoardPlayback(cast(Any, None))
+    narrator = playback.narrator
+    for frame in (UserStartedSpeakingFrame(), UserStoppedSpeakingFrame()):
+        await narrator.process_frame(frame, FrameDirection.DOWNSTREAM)
+    end = LLMFullResponseEndFrame()
+    end.metadata[MODEL_REPLY_TEXT] = "好，马上开讲。"
+    await narrator.on_assistant_frame(narrator, end)
+    await narrator.on_assistant_turn_stopped(
+        narrator, AssistantTurnStoppedMessage("好，马上开讲。", False, "2026-12-27")
+    )
+    await playback.advance(60)
+    await playback.advance(60)
+    assert len(playback.spoken()) == 1 and "没能开讲" in playback.spoken()[0]
+    notes = cast(Notes, narrator._user_aggregator)
+    assert len([frame for frame in notes.frames if frame.run_llm]) == 1
+
+
+@pytest.mark.parametrize("receipt_first", [False, True])
+async def test_new_topic_clarification_retires_the_previous_opening(receipt_first: bool) -> None:
+    playback = BoardPlayback(cast(Any, None))
+    narrator = playback.narrator
+    narrator.begin_task_call("send_message", "formal-t1")
+    if receipt_first:
+        await receive_formal_task(playback, "t1", "ctx1", "working", "send_message")
+
+    async def capture(result: object, *, properties: object = None) -> None:
+        pass
+
+    await narrator.handle_tool(
+        FunctionCallParams(
+            function_name="lecture_clarify",
+            tool_call_id="clarify-next",
+            arguments={"topic": "几何", "missing": "grade", "prepare": False},
+            context=LLMContext(),
+            llm=cast(Any, None),
+            pipeline_worker=cast(Any, None),
+            result_callback=capture,
+        )
+    )
+    if not receipt_first:
+        await receive_formal_task(playback, "t1", "ctx1", "working", "send_message")
+    await playback.publish(1, LECTURE, complete=True)
+    await playback.advance(12)
+    assert playback.spoken() == ["你现在上几年级，或者多大了？"]
+    assert not narrator.owns(("a", "t1"))
+
+
+@pytest.mark.parametrize(
+    ("language", "reply", "consent"),
+    [
+        ("zh", "", False),
+        ("zh", "先不继续", False),
+        ("zh", "好，那这个点为什么在这里？", False),
+        ("en", "Not now.", False),
+        ("en", "Yes, but why is that point here?", False),
+        ("en", "Please don't continue the lesson.", False),
+        ("en", "Yes, please continue the lesson.", True),
+        ("zh", "好的，请继续讲这堂课。", True),
+    ],
+)
+async def test_model_resume_requires_clear_consent(
+    language: str, reply: str, consent: bool
+) -> None:
+    playback = BoardPlayback(cast(Any, None), language=language)
+    invitation = "Shall I continue?" if language == "en" else RESUME_QUESTION
+    narrator = playback.narrator
+    await playback.publish(1, LECTURE)
+    await playback.finish_step("开场。")
+    for frame in (
+        UserStartedSpeakingFrame(),
+        UserStoppedSpeakingFrame(),
+        LLMFullResponseStartFrame(),
+        LLMFullResponseEndFrame(),
+    ):
+        await narrator.process_frame(frame, FrameDirection.DOWNSTREAM)
+    await playback.advance(4)
+    assert playback.spoken()[-1] == invitation
+    if reply:
+        await narrator.on_opening_reply(
+            narrator, narrator_module.UserTurnMessageAddedMessage(reply, "2026-12-27")
+        )
+
+    async def capture(result: dict[str, Any], *, properties: object = None) -> None:
+        playback.results.append(result)
+
+    await narrator.handle_tool(
+        FunctionCallParams(
+            function_name="lecture_control",
+            tool_call_id="resume",
+            arguments={"action": "resume"},
+            context=LLMContext(),
+            llm=cast(Any, None),
+            pipeline_worker=cast(Any, None),
+            result_callback=capture,
+        )
+    )
+    if consent:
+        assert playback.results[-1]["status"] == "ok"
+        await playback.advance(4)
+        await playback.finish_step("第一点。")
+        return
+    assert playback.results[-1]["status"] == "ignored"
+    await playback.advance(4)
+    assert playback.spoken() == ["开场。", invitation]
+    assert await narrator.command("继续讲")
+
+
+@pytest.mark.parametrize("started", [False, True])
+@pytest.mark.parametrize(
+    ("failure", "notice"),
+    [
+        ({"task_id": "t2", "context_id": "ctx2", "task_state": "failed"}, "没能开讲"),
+        ({"request_id": "unconfirmed"}, "尚未确认"),
+    ],
+)
+async def test_failed_direct_switch_cancels_only_an_unheard_opening(
+    started: bool, failure: dict[str, str], notice: str
+) -> None:
+    playback = BoardPlayback(cast(Any, None))
+    narrator = playback.narrator
+    narrator.begin_task_call("send_message", "formal-t1")
+    await receive_formal_task(playback, "t1", "ctx1", "working", "send_message")
+    if started:
+        await playback.publish(1, LECTURE, complete=True)
+        await playback.finish_step("开场。")
+
+    narrator.begin_task_call("send_message", "formal-t2")
+    await narrator.complete_task_call(
+        "send_message", "formal-t2", {"agent": "a", "status": "error", **failure}
+    )
+    await playback.publish(2, LECTURE, complete=True)
+    await playback.advance(12)
+    assert notice in playback.spoken()[-1]
+    if started:
+        await playback.finish_step("第一点。")
+        assert playback.spoken().count("开场。") == 1
+    else:
+        await playback.advance(12)
+        assert len(playback.spoken()) == 1
+        assert not narrator.owns(("a", "t1"))
+
+
+@pytest.mark.parametrize("outcome", ["accepted", "failed", "unconfirmed"])
+@pytest.mark.parametrize("arrival", ["script_first", "receipt_first", "while_switching"])
+async def test_direct_switch_ignores_an_older_outstanding_opening(
+    outcome: str, arrival: str
+) -> None:
+    playback = BoardPlayback(cast(Any, None))
+    narrator = playback.narrator
+    narrator.begin_task_call("send_message", "formal-t1")
+    narrator.begin_task_call("send_message", "formal-t2")
+
+    if arrival == "while_switching":
+        await receive_formal_task(playback, "t1", "ctx1", "working", "send_message")
+        await playback.publish(1, LECTURE, complete=True)
+        await playback.advance(12)
+        assert not playback.spoken()
+
+    if outcome == "accepted":
+        await receive_formal_task(playback, "t2", "ctx2", "working", "send_message")
+        await playback.publish(
+            2, [step("0", 0, "新课开场。")], task_id="t2", context_id="ctx2", html_id="new"
+        )
+    else:
+        failure = (
+            {"task_id": "t2", "context_id": "ctx2", "task_state": "failed"}
+            if outcome == "failed"
+            else {"request_id": "unconfirmed"}
+        )
+        await narrator.complete_task_call(
+            "send_message", "formal-t2", {"agent": "a", "status": "error", **failure}
+        )
+
+    if arrival == "script_first":
+        await playback.publish(3, LECTURE, complete=True)
+    if arrival != "while_switching":
+        await receive_formal_task(playback, "t1", "ctx1", "working", "send_message")
+    if arrival == "receipt_first":
+        await playback.publish(3, LECTURE, complete=True)
+
+    assert not narrator.owns(("a", "t1"))
+    if outcome == "accepted":
+        await playback.finish_step("新课开场。")
+        assert playback.spoken() == ["新课开场。"]
+    else:
+        await playback.advance(12)
+        await playback.advance(12)
+        assert len(playback.spoken()) == 1
+        assert ("没能开讲" if outcome == "failed" else "尚未确认") in playback.spoken()[0]
+
+
+@pytest.mark.parametrize("outcome", ["accepted", "failed", "unconfirmed"])
+async def test_cancelled_tool_wait_does_not_release_a_superseded_opening(outcome: str) -> None:
+    playback = BoardPlayback(cast(Any, None))
+    narrator = playback.narrator
+    narrator.begin_task_call("send_message", "formal-t1")
+    await receive_formal_task(playback, "t1", "ctx1", "working", "send_message")
+
+    call = FunctionCallFromLLM(
+        "send_message", "formal-t2", {"agent": "a", "message": "直接讲新课"}, LLMContext()
+    )
+    await narrator.process_frame(FunctionCallsStartedFrame([call]), FrameDirection.DOWNSTREAM)
+    narrator.begin_task_call("send_message", "formal-t2")
+    await playback.publish(1, LECTURE, complete=True)
+    await playback.advance(12)
+    assert not playback.spoken()
+    await narrator.process_frame(
+        FunctionCallCancelFrame(function_name="send_message", tool_call_id="formal-t2"),
+        FrameDirection.DOWNSTREAM,
+    )
+    await playback.advance(12)
+    assert not playback.spoken()
+
+    if outcome == "accepted":
+        await receive_formal_task(playback, "t2", "ctx2", "working", "send_message")
+        await playback.publish(
+            2, [step("0", 0, "新课开场。")], task_id="t2", context_id="ctx2", html_id="new"
+        )
+        await playback.finish_step("新课开场。")
+        assert playback.spoken() == ["新课开场。"]
+    else:
+        failure = (
+            {"task_id": "t2", "context_id": "ctx2", "task_state": "failed"}
+            if outcome == "failed"
+            else {"request_id": "unconfirmed"}
+        )
+        await narrator.complete_task_call(
+            "send_message", "formal-t2", {"agent": "a", "status": "error", **failure}
+        )
+        await playback.advance(12)
+        await playback.advance(12)
+        assert len(playback.spoken()) == 1
+        assert ("没能开讲" if outcome == "failed" else "尚未确认") in playback.spoken()[0]
+    assert not narrator.owns(("a", "t1"))
+
+
+async def test_new_opening_does_not_wait_for_an_older_tool_receipt() -> None:
+    playback = BoardPlayback(cast(Any, None))
+    narrator = playback.narrator
+    narrator.begin_task_call("send_message", "formal-t1")
+    narrator.begin_task_call("send_message", "formal-t2")
+    await receive_formal_task(playback, "t2", "ctx2", "working", "send_message")
+    await playback.publish(
+        1, [step("0", 0, "新课开场。")], task_id="t2", context_id="ctx2", html_id="new"
+    )
+    await playback.finish_step("新课开场。")
+    await receive_formal_task(playback, "t1", "ctx1", "working", "send_message")
+    await playback.publish(2, LECTURE, complete=True)
+    await playback.advance(12)
+    assert playback.spoken() == ["新课开场。"]
+
+
+async def test_narrator_publishes_course_theme_and_propagates_to_fresh_interlude() -> None:
+    session_context: dict[str, str | None] = {}
+    playback = BoardPlayback(cast(Any, None))
+    playback.narrator._set_session_context = session_context.__setitem__
+
+    await playback.narrator._on_narration(
+        NarrationUpdated(
+            "a",
+            "t1",
+            "narration",
+            1,
+            data={
+                "htmlId": HTML_ID,
+                "steps": LECTURE,
+                "complete": False,
+                "courseTheme": "blueprint",
+                "pages": [
+                    {"pageId": page["pageId"], "title": page["pageTitle"]} for page in LECTURE
+                ],
+            },
+        )
+    )
+    assert session_context.get("theme") is not None
+    assert "【主题】blueprint【主题结束】" in (session_context["theme"] or "")
+
+    await playback.finish_step("开场。")
+    track = playback.narrator._tracks[("a", "t1")]
+    settled_results: list[dict[str, Any]] = []
+
+    async def settled(
+        result: dict[str, Any], *, properties: FunctionCallResultProperties | None = None
+    ) -> None:
+        settled_results.append(result)
+
+    await playback.narrator._board_interlude(
+        FunctionCallParams(
+            function_name=BOARD[0],
+            tool_call_id="fresh-interlude",
+            arguments={"request": "简短补充指针和引用的区别"},
+            llm=cast(Any, None),
+            pipeline_worker=cast(Any, None),
+            context=LLMContext(),
+            result_callback=settled,
+        ),
+        track,
+        LECTURE[0]["pageId"],
+        "【简短补充】讲一下指针和引用的区别",
+        context_id=None,
+        task_id=None,
+        agent="a",
+    )
+    assert len(playback.sent) == 1
+    assert "【主题】blueprint【主题结束】" in playback.sent[0].arguments["message"]
+
+    await playback.narrator._on_narration(
+        NarrationUpdated(
+            "a",
+            "t1",
+            "narration",
+            2,
+            data={
+                "htmlId": HTML_ID,
+                "steps": LECTURE,
+                "complete": True,
+                "courseTheme": "studio",
+                "pages": [
+                    {"pageId": page["pageId"], "title": page["pageTitle"]} for page in LECTURE
+                ],
+            },
+        )
+    )
+    assert "【主题】studio【主题结束】" in (session_context["theme"] or "")
+
+
+async def test_narrator_ignores_out_of_order_older_html_version_theme_update() -> None:
+    session_context: dict[str, str | None] = {}
+    playback = BoardPlayback(cast(Any, None))
+    playback.narrator._set_session_context = session_context.__setitem__
+
+    # Newer version v9 with studio arrives first on task t2.
+    await playback.narrator._on_narration(
+        NarrationUpdated(
+            "a",
+            "t2",
+            "narration",
+            1,
+            context_id="ctx-main",
+            data={
+                "htmlId": HTML_ID,
+                "htmlVersion": 9,
+                "steps": LECTURE,
+                "complete": True,
+                "courseTheme": "studio",
+                "pages": [
+                    {"pageId": page["pageId"], "title": page["pageTitle"]} for page in LECTURE
+                ],
+            },
+        )
+    )
+    assert "【主题】studio【主题结束】" in (session_context["theme"] or "")
+
+    # Stale out-of-order version v7 with blueprint arrives later on sibling task t1 of same deck.
+    await playback.narrator._on_narration(
+        NarrationUpdated(
+            "a",
+            "t1",
+            "narration",
+            1,
+            context_id="ctx-main",
+            data={
+                "htmlId": HTML_ID,
+                "htmlVersion": 7,
+                "steps": LECTURE,
+                "complete": True,
+                "courseTheme": "blueprint",
+                "pages": [
+                    {"pageId": page["pageId"], "title": page["pageTitle"]} for page in LECTURE
+                ],
+            },
+        )
+    )
+    assert "【主题】studio【主题结束】" in (session_context["theme"] or "")
+    assert "blueprint" not in (session_context["theme"] or "")
+
+    # Fresh interlude inherits the latest version's studio theme, not the stale v7 blueprint.
+    await playback.finish_step("开场。")
+    track = playback.narrator._tracks[("a", "t2")]
+
+    async def settled(
+        result: Any, *, properties: FunctionCallResultProperties | None = None
+    ) -> None:
+        del result, properties
+        return None
+
+    await playback.narrator._board_interlude(
+        FunctionCallParams(
+            function_name=BOARD[0],
+            tool_call_id="interlude-after-ooo",
+            arguments={"request": "简短补充一个例子"},
+            llm=cast(Any, None),
+            pipeline_worker=cast(Any, None),
+            context=LLMContext(),
+            result_callback=settled,
+        ),
+        track,
+        LECTURE[0]["pageId"],
+        "【简短补充】补充一个例子",
+        context_id=None,
+        task_id=None,
+        agent="a",
+    )
+    assert len(playback.sent) == 1
+    assert "【主题】studio【主题结束】" in playback.sent[0].arguments["message"]
+
+
+async def test_narrator_publishes_custom_art_direction_and_propagates_to_fresh_interlude() -> None:
+    session_context: dict[str, str | None] = {}
+    playback = BoardPlayback(cast(Any, None))
+    playback.narrator._set_session_context = session_context.__setitem__
+
+    ocean_art = {
+        "name": "深海生物发光图鉴",
+        "mood": "幽暗海渊配合发光青与珊瑚红",
+        "mode": "dark",
+        "bg": "#061826",
+        "surface": "#0d2638",
+        "ink": "#e6f7ff",
+        "muted": "#8cb8cc",
+        "accent": "#00e5ff",
+        "palette": ["#ff6b6b", "#5eead4"],
+        "typography": "rounded",
+        "motif": "水彩波纹与生物荧光微粒",
+    }
+    await playback.narrator._on_narration(
+        NarrationUpdated(
+            "a",
+            "t1",
+            "narration",
+            1,
+            context_id="ctx-main",
+            data={
+                "htmlId": HTML_ID,
+                "htmlVersion": 1,
+                "steps": LECTURE,
+                "complete": True,
+                "courseArtDirection": ocean_art,
+                "pages": [
+                    {"pageId": page["pageId"], "title": page["pageTitle"]} for page in LECTURE
+                ],
+            },
+        )
+    )
+    assert session_context.get("theme") is not None
+    assert "【设计】" in (session_context["theme"] or "")
+    assert "深海生物发光图鉴" in (session_context["theme"] or "")
+
+    await playback.finish_step("开场。")
+    track = playback.narrator._tracks[("a", "t1")]
+
+    async def settled(
+        result: Any, *, properties: FunctionCallResultProperties | None = None
+    ) -> None:
+        del result, properties
+        return None
+
+    await playback.narrator._board_interlude(
+        FunctionCallParams(
+            function_name=BOARD[0],
+            tool_call_id="interlude-custom-art",
+            arguments={"request": "简短补充一个深海热泉例子"},
+            llm=cast(Any, None),
+            pipeline_worker=cast(Any, None),
+            context=LLMContext(),
+            result_callback=settled,
+        ),
+        track,
+        LECTURE[0]["pageId"],
+        "【简短补充】讲讲深海热泉例子",
+        context_id=None,
+        task_id=None,
+        agent="a",
+    )
+    assert len(playback.sent) == 1
+    sent_message = playback.sent[0].arguments["message"]
+    assert "【设计】" in sent_message and "深海生物发光图鉴" in sent_message
+    assert "【主题】" not in sent_message
+
+    # Later switch to preset theme="chalkboard" clears custom art_direction and emits 【主题】.
+    await playback.narrator._on_narration(
+        NarrationUpdated(
+            "a",
+            "t2",
+            "narration",
+            2,
+            context_id="ctx-main",
+            data={
+                "htmlId": HTML_ID,
+                "htmlVersion": 2,
+                "steps": LECTURE,
+                "complete": True,
+                "courseTheme": "chalkboard",
+                "pages": [
+                    {"pageId": page["pageId"], "title": page["pageTitle"]} for page in LECTURE
+                ],
+            },
+        )
+    )
+    assert "【主题】chalkboard【主题结束】" in (session_context["theme"] or "")
+    assert "【设计】" not in (session_context["theme"] or "")
+
+
+@pytest.mark.parametrize("stop", [False, True])
+async def test_new_lesson_clears_previous_visual_style(stop: bool) -> None:
+    session_context: dict[str, str | None] = {}
+    playback = BoardPlayback(cast(Any, None))
+    playback.narrator._set_session_context = session_context.__setitem__
+    await playback.narrator._on_narration(
+        NarrationUpdated(
+            "a",
+            "t1",
+            "narration",
+            1,
+            context_id="ctx1",
+            data={"htmlId": HTML_ID, "steps": LECTURE, "courseTheme": "blueprint"},
+        )
+    )
+    assert "blueprint" in (session_context["theme"] or "")
+    if stop:
+        await playback.narrator.control("stop")
+    else:
+        await playback.publish(1, LECTURE, task_id="t2", context_id="ctx2", html_id="new")
+    assert session_context["theme"] is None
+    assert playback.narrator._course_theme is None

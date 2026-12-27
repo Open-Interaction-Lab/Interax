@@ -6,6 +6,14 @@
 
 ## 执行
 
+运行浏览器测试前，在仓库根目录安装 Chromium 和两个前端的依赖。Linux 主机缺少系统库时，可将安装参数改为 `install --with-deps chromium`。语音端到端测试还需要可选的 Voice 依赖。
+
+```bash
+.venv/bin/python -m playwright install chromium
+(cd examples/live-lecture/src/interax_live_lecture/web && npm ci)
+(cd src/interax_voice/web && npm ci)
+```
+
 完整安装后，在仓库根目录运行以下 CPU 检查。新环境请先按[锁定版本安装步骤](../README.zh-CN.md#可复现安装与包导入)同步全部依赖。仅在独立的最小开发环境中使用 `uv sync --locked --extra dev`，否则可能移除可选依赖和已安装的示例包，导致部分测试跳过。
 
 ```bash
@@ -24,7 +32,7 @@ pytest 命令会排除标记为 `integration` 和 `voice_live` 的测试。Node 
 
 | 文件 | 验收内容 |
 | --- | --- |
-| `test_harness_live.py` | 基础 Skills 的 HTTP / Chromium 交付、多主题分页、规划期启动执行、并发与小游戏交互 |
+| `test_harness_live.py` | `live-slides` 的 HTTP 和 Chromium 交付、多主题分页及规划期间启动执行 |
 | `test_adaptive_live.py` | 通用 Streaming/Coding 写文件→渲染→问答，原始委托、既有文件呈现、连续编辑与混合目标 |
 | `test_demo_live.py` | 通用工作台静态路由与应用资源隔离 |
 | `test_quick_live.py` | 真实工具写读、逐行 NDJSON、首文本与增量间隔、最终答案和临时工作区清理 |
@@ -35,7 +43,7 @@ pytest 命令会排除标记为 `integration` 和 `voice_live` 的测试。Node 
 | `live_support.py` | 临时 HTTP 服务、前缀代理、Chromium 路径与缩放 iframe 的真实鼠标操作辅助 |
 | `voice/test_live_e2e.py` | 浏览器端到端语音交互，覆盖多轮对话、抢话、委托进度和恢复。需要 Voice 前端和 Qwen3-TTS CustomVoice 的内置音色 `Vivian`。用 `./scripts/start-tts.sh <gpu>` 启动 TTS。通过 `INTERAX_VOICE_E2E_URL`、`INTERAX_VOICE_E2E_TTS_URL` 配置端点；失败场景还需设置 `INTERAX_VOICE_E2E_FAILING_URL`。设置 `INTERAX_VOICE_E2E_RECORD_DIR` 后会保存会话事件。标记为 `voice_live`，不随 `-m integration` 运行 |
 
-真实测试同时检查最终组件可运行和完成前的可读状态。占位、首个完整组件与完整可玩场景分别计时，避免把早期标题当作完整交付。游戏验收进入可见开始菜单后操作，检查动画、方向控制、得分/高度事件与重开。浏览器检查使用真实输入和生成内容。
+真实测试分别检查首次出现可读内容和最终交付完整组件的时机。浏览器检查使用真实输入和生成内容。
 
 ## 协议回归
 
@@ -69,7 +77,6 @@ pytest 命令会排除标记为 `integration` 和 `voice_live` 的测试。Node 
 
 ## 可选视频能力
 
-HTML/CSS 动画验收直接使用浏览器。Remotion 视频另需 Node、Chromium 和本地 npm 依赖，安装步骤见 [Remotion README](../skills/animation/remotion/README.zh-CN.md)。视频工具结果与浏览器动画验收分别记录。
 
 ## 语音委托与澄清
 

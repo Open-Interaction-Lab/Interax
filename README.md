@@ -24,7 +24,7 @@ Read .agents/skills/interax-build-app/SKILL.md. Ask me about the first user inte
 
 ## Manual quick start
 
-For the CPU Demo, check [system requirements](docs/runtime.md#install-the-framework) and export `DEEPSEEK_API_KEY` and `DASHSCOPE_API_KEY` in the server environment. From the repository root, configure, install and start Voice in three steps.
+For the CPU Demo, check [system requirements](docs/runtime.md#install-the-framework), install Node.js 22.18+ with npm and a supported uv version (0.11.7 through 0.14.x), and export `DEEPSEEK_API_KEY` and `DASHSCOPE_API_KEY` in the server environment. From the repository root, configure, install and start Voice in three steps.
 
 ```bash
 python3 scripts/configure.py --preset cloud-bailian
@@ -38,12 +38,14 @@ The generated config binds Voice to localhost and enables recording (31 days) an
 
 For [Live Lecture](docs/runtime.md#run-live-lecture), add `--live-lecture` and follow the app installation steps. Stop the framework launchers before switching. Both use ports 8765, 8766, 8080 and 8081.
 
+For a smaller installation, use `./scripts/install.sh --profile backend` for [Work and A2A](src/a2a_adapters/README.md#quick-start) without Node.js, or `./scripts/install.sh --profile voice-api` for [cloud speech without VoiceMem](docs/runtime.md#lightweight-installation). The default `full` profile also prepares [local GPU services](docs/runtime.md#run-local-gpu-models) when it finds `nvidia-smi`.
+
 ## Components and supported models
 
 - **Interax Work** (`src/interax_work/`, `src/a2a_adapters/`): plans and executes delegated tasks over A2A, streaming progress, files, and interactive HTML.
 - **Interax Voice** (`src/interax_voice/`): browser-based speech interface connecting interchangeable ASR, TTS, LLM, memory, and turn-detection services.
 - **Browser SDK** (`src/interax_sdk/`): connects custom web clients to the Work HTTP API.
-- **Skills and examples** (`skills/`, `examples/`, `demo/`): framework-level Skills (`live-slides`, `animation`, `mini-game`), the generic Work Demo, and the standalone [Live Lecture](examples/live-lecture/README.md) application.
+- **Skills and examples** (`skills/`, `examples/`, `demo/`): the framework-level interactive `live-slides` Skill, the generic Work Demo, and the standalone [Live Lecture](examples/live-lecture/README.md) application.
 
 | Layer | Supported models and services |
 | --- | --- |
@@ -58,7 +60,7 @@ See the [architecture and development guides](docs/README.md), [Voice model guid
 | Path | Purpose |
 | --- | --- |
 | `src/` | Framework runtime, voice frontend, model-serving adapters, and browser SDK |
-| `skills/` | Framework-level reusable Skills (`live-slides`, `animation`, `mini-game`) |
+| `skills/` | The framework-level interactive `live-slides` Skill |
 | `examples/` | Standalone applications extending the framework (`live-lecture`) |
 | `demo/` | Generic browser demo for Interax Work |
 | `scripts/` | Config preset generator, installers, model-service and startup launchers |
@@ -68,7 +70,7 @@ See the [architecture and development guides](docs/README.md), [Voice model guid
 
 ## Tests
 
-After a [locked installation](#reproducible-installation-and-package-imports), run the [offline checks](tests/README.md) from the root.
+After a [locked installation](#reproducible-installation-and-package-imports), [prepare the browser tests](tests/README.md#run) and run the offline checks from the repository root.
 
 ```bash
 .venv/bin/python -m pytest -m 'not integration and not voice_live'
@@ -81,7 +83,8 @@ git ls-files -z '*.sh' | xargs -0 -n1 bash -n
 Use Python 3.12 with the committed lockfile. A minimal `uv sync --locked --extra dev` can remove optional dependencies and the example package.
 
 ```bash
-python -m pip install uv==0.11.7
+curl -LsSf https://astral.sh/uv/install.sh | sh
+uv self update 0.14.0
 uv sync --locked --python 3.12 --extra dev --extra voice --extra a2a --extra lecture --extra voice-mem --extra voice-mem-audio
 uv lock --check
 ```

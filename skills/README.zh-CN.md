@@ -6,9 +6,7 @@
 
 | Skill | 用途 |
 | --- | --- |
-| [`live-slides`](live-slides/README.zh-CN.md) | 创建和修改幻灯片及展示页面。 |
-| [`animation`](animation/README.zh-CN.md) | 制作浏览器动画讲解。 |
-| [`mini-game`](mini-game/README.zh-CN.md) | 开发轻量的交互式浏览器游戏。 |
+| [`live-slides`](live-slides/README.zh-CN.md) | 通过交互创建和修改演示文稿及幻灯片页面。 |
 
 实时讲课是独立应用，位于 [`examples/live-lecture/`](../examples/live-lecture/README.zh-CN.md)。它的后端只加载应用自己的 Skill。
 

@@ -6,6 +6,7 @@ export interface SettingSpec {
   min: number;
   max: number;
   step: number;
+  integer?: boolean;
 }
 
 // Bounds match TurnConfig's; the server checks them again.
@@ -17,7 +18,7 @@ export const SETTINGS: SettingSpec[] = [
   { key: "voxturn_incomplete_timeout_s", label: "没说完最多等 (s)", min: 0.2, max: 10, step: 0.1 },
   { key: "voxturn_barge_interval_s", label: "打断询问间隔 (s)", min: 0.05, max: 1, step: 0.05 },
   { key: "voxturn_barge_threshold", label: "打断阈值", min: 0, max: 1, step: 0.05 },
-  { key: "voxturn_barge_consecutive", label: "打断连续次数", min: 1, max: 10, step: 1 },
+  { key: "voxturn_barge_consecutive", label: "打断连续次数", min: 1, max: 10, step: 1, integer: true },
 ];
 
 export type Settings = Record<string, number>;
@@ -37,7 +38,10 @@ export function pickSettings(
     const fromUrl = params.get(spec.key);
     if (fromUrl !== null) {
       const value = Number(fromUrl);
-      if (!inRange(spec, value)) return { error: `地址里的 ${spec.key}=${fromUrl} 不在 ${spec.min}–${spec.max} 之间` };
+      if (!inRange(spec, value)) {
+        const range = spec.integer ? `${spec.min}–${spec.max} 的整数` : `${spec.min}–${spec.max} 之间`;
+        return { error: `地址里的 ${spec.key}=${fromUrl} 不在 ${range}` };
+      }
       overrides[spec.key] = value;
       continue;
     }
@@ -50,7 +54,8 @@ export function pickSettings(
 }
 
 export function inRange(spec: SettingSpec, value: number): boolean {
-  return Number.isFinite(value) && value >= spec.min && value <= spec.max;
+  return Number.isFinite(value) && value >= spec.min && value <= spec.max &&
+    (!spec.integer || Number.isInteger(value));
 }
 
 /** The settings a session reports it runs with, as one line. */

@@ -21,7 +21,7 @@ def root_config() -> InteraxConfig:
     )
 
 
-@pytest.mark.parametrize("name", ["live-slides", "mini-game", "animation"])
+@pytest.mark.parametrize("name", ["live-slides"])
 async def test_skill_example_initializes_an_isolated_agent(name: str, tmp_path: Path) -> None:
     example = load_skill_example("skills", name, root_config(), workspace_parent=tmp_path)
     other = load_skill_example("skills", name, root_config(), workspace_parent=tmp_path)
@@ -102,7 +102,9 @@ def test_replacing_work_preserves_dependency_integrity(tmp_path: Path) -> None:
 
 
 async def test_received_delegation_reuses_its_identity(tmp_path: Path) -> None:
-    model = ScriptedModel([[assistant_message('{"plan_items": []}')]])
+    answer = item("review", kind="answer", files=(), abstract="There is no outstanding work.")
+    plan = json.dumps({"plan_items": [answer.model_dump(mode="json")]})
+    model = ScriptedModel([[assistant_message(plan)]])
     agent = StreamingAgent(name="received", workspace_parent=tmp_path, model=model)
     request_id = agent.receive_delegation("Review current work")
     assert agent.read_status().request_history[0].state == "received"
@@ -112,3 +114,4 @@ async def test_received_delegation_reuses_its_identity(tmp_path: Path) -> None:
     assert len(status.request_history) == 1
     assert status.request_history[0].request_id == request_id
     assert status.request_history[0].state == "completed"
+    assert status.request_history[0].answer == "There is no outstanding work."

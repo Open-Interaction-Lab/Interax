@@ -10,7 +10,7 @@ Create a session with `client.createSession({ application: "live-slides" })` to 
 - `items.json` defines heading, body, diagram, formula, exercise, media, and interactive Items.
 - `visual.json` defines a 1280×720 canvas and title, body, column, and grid slots.
 - `config.toml` configures multi-page streaming and concurrency.
-- `tools.json` declares web, weather, Remotion, and workspace capabilities.
+- `tools.json` lists the public tools `renderboard_operation`, `web_search`, `web_fetch` and `weather`, plus the private tool `workspace_read`.
 - `example.py` selects initial-slide, new-page, and targeted-edit behavior and validates page titles.
 - `materials/page.html` supplies the page shell.
 
@@ -27,7 +27,7 @@ Create a concise two-slide deck about the solar system. Use a title slide first 
 Change only the labels in the Earth diagram and preserve the title slide and other content.
 ```
 
-Each new subject receives a Page. Edits preserve unaffected Pages and Items. The first useful Page can be delivered before the whole deck finishes. `example.py` selects between the first slide, a new Page, and a targeted edit. The plan validator rejects a new subject title on an already occupied Page.
+Each new subject receives a Page. Edits preserve unaffected Pages and Items. The first useful Page can be delivered before the whole deck finishes. `example.py` selects between the first slide, a new Page, and a targeted edit. The plan validator rejects a new subject title on an already occupied Page. A new subject is never silently merged into an old Page. A Page is removed only after the user explicitly asks for replacement or deletion.
 
 ## Page routing contract
 

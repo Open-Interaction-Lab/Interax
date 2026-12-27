@@ -6,9 +6,7 @@ This directory contains the reusable Skills shipped with Interax. Application-sp
 
 | Skill | Purpose |
 | --- | --- |
-| [`live-slides`](live-slides/README.md) | Build and revise slide decks and presentation pages. |
-| [`animation`](animation/README.md) | Create browser-based animated explanations. |
-| [`mini-game`](mini-game/README.md) | Build small interactive browser games. |
+| [`live-slides`](live-slides/README.md) | Build and revise interactive slide decks and presentation pages. |
 
 Live Lecture is an independent application at [`examples/live-lecture/`](../examples/live-lecture/README.md); its backend loads only that application's Skill.
 

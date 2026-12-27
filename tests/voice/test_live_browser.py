@@ -8,6 +8,12 @@ from pathlib import Path
 import pytest
 from playwright.async_api import Error, Page, async_playwright, expect
 
+from tests.voice.delivery_helpers import (
+    check_board_recovery,
+    check_submission_cards,
+    check_unconfirmed_submission,
+)
+
 WEB = Path(__file__).resolve().parents[2] / "src/interax_voice/web"
 
 
@@ -255,6 +261,39 @@ async def test_drawer_and_board_modes(voice_page: Page, voice_only: bool) -> Non
     else:
         await page.get_by_role("button", name="关闭对话记录").click()
         await expect(board.locator("iframe")).to_have_count(1)
+
+
+async def test_board_fragment_links_stay_in_the_rendered_document(voice_page: Page) -> None:
+    page = voice_page
+    await open_voice(page)
+    await page.route("https://files.test/**", lambda route: route.fulfill(status=404))
+    await page.evaluate("""() => callbacks.onServerMessage({
+      type: 'renderable_html', agent: 'helper', taskId: 'task', artifactId: 'website',
+      data: {
+        htmlId: 'website', htmlVersion: 1,
+        pages: [{id: 'one', title: 'Menu', baseUri: 'https://files.test/site/index.html',
+          html: `<a id="top" href="#details">Details</a>
+                 <img alt="Map" width="100" height="40" usemap="#menu"
+                      src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>">
+                 <map name="menu"><area shape="default" href="#details" alt="Details"></map>
+                 <div style="height:200vh"></div>
+                 <a id="details" href="#top">Back to top</a>
+                 <a href="guide.html">Guide</a>`}],
+      },
+    })""")
+    frame = page.frame_locator("#html-board iframe")
+    top = frame.locator("#top")
+    details = frame.locator("#details")
+    await expect(details).not_to_be_in_viewport()
+    await top.click()
+    await expect(details).to_be_in_viewport()
+    await details.click()
+    await expect(top).to_be_in_viewport()
+    await frame.get_by_role("img", name="Map").click()
+    await expect(details).to_be_in_viewport()
+    assert await frame.get_by_text("Guide").evaluate("a => a.href") == (
+        "https://files.test/site/guide.html"
+    )
 
 
 async def test_mute_toggles_microphone(voice_page: Page) -> None:
@@ -691,3 +730,117 @@ async def test_language_locks_during_connection_and_until_new_conversation(voice
     await expect(toggle).to_have_attribute(
         "aria-label", "Start a new conversation to switch language"
     )
+
+
+async def test_board_recovers_after_cache_eviction_and_missing_html(voice_page: Page) -> None:
+    await open_voice(voice_page)
+    await check_board_recovery(voice_page)
+
+
+async def test_submission_cards_reconcile_late_receipts(voice_page: Page) -> None:
+    await open_voice(voice_page)
+    await check_submission_cards(voice_page, "send_message")
+
+
+@pytest.mark.parametrize("fault", ["disconnected", "storage"])
+async def test_unconfirmed_submission_from_a2a(
+    voice_page: Page, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    await open_voice(voice_page)
+    await check_unconfirmed_submission(voice_page, tmp_path, monkeypatch, fault, "send_message")
+
+
+async def test_fragment_links_stay_in_rendered_page(voice_page: Page) -> None:
+    page = voice_page
+    await open_voice(page)
+    await page.evaluate("""() => callbacks.onServerMessage({
+      type: 'renderable_html', agent: 'helper', taskId: 'task', artifactId: 'site',
+      data: {
+        htmlId: 'site', htmlVersion: 1,
+        pages: [{
+          id: 'one', title: 'Site', baseUri: 'https://assets.example.test/sites/demo/',
+          html: '<a href="#bottom">Back to bottom</a><div style="height:1800px"></div>' +
+            '<h2 id="bottom">Bottom of the page</h2>',
+        }],
+      },
+    })""")
+
+    board = page.get_by_role("region", name="页面展示区")
+    await expect(board.locator("iframe")).to_have_count(1)
+    rendered_page = page.frames[-1]
+    await expect(rendered_page.get_by_role("heading", name="Bottom of the page")).to_be_visible()
+    link = rendered_page.get_by_role("link", name="Back to bottom")
+    assert await link.evaluate("element => element.href") == (
+        "https://assets.example.test/sites/demo/#bottom"
+    )
+    before_url = rendered_page.url
+    before_scroll = await rendered_page.evaluate("window.scrollY")
+    await link.click()
+    await expect(rendered_page.get_by_role("heading", name="Bottom of the page")).to_be_visible()
+    assert rendered_page.url == before_url
+    assert await rendered_page.evaluate("window.scrollY") > before_scroll
+    assert await rendered_page.locator("body").inner_text() == "Back to bottom\nBottom of the page"
+
+
+async def test_voice_only_hides_drawer_toggles_and_mute_updates_user_hint(
+    voice_page: Page,
+) -> None:
+    page = voice_page
+    await open_voice(page, "board=off")
+    await expect(page.locator("[data-drawer-toggle]")).to_be_hidden()
+    await expect(page.locator("[data-dock-drawer]")).to_be_hidden()
+
+    await page.get_by_role("button", name="开始通话").click()
+    mute = page.get_by_role("button", name="静音")
+    await expect(mute).to_be_enabled()
+    hint = page.locator(".shell-subtitle-hint")
+    await expect(hint).to_have_text("直接开口说话…")
+    await mute.click()
+    await expect(hint).to_have_text("麦克风已静音")
+    await mute.click()
+    await expect(hint).to_have_text("直接开口说话…")
+
+
+async def test_closed_history_drawer_does_not_refresh_on_transport_changes(
+    voice_page: Page,
+) -> None:
+    page = voice_page
+    history_gets = 0
+
+    def track_history(route):
+        nonlocal history_gets
+        if route.request.method == "GET":
+            history_gets += 1
+        return route.fallback()
+
+    await page.route("https://demo.test/conversations", track_history)
+    await open_voice(page)
+    await page.get_by_role("button", name="对话记录", exact=True).click()
+    await page.get_by_role("button", name="历史对话").click()
+    await expect(page.locator("#history-list > li")).to_have_count(1)
+    assert history_gets == 1
+
+    await page.get_by_role("button", name="关闭对话记录").click()
+    await page.get_by_role("button", name="开始通话").click()
+    await expect(page.get_by_role("button", name="静音")).to_be_enabled()
+    await page.get_by_role("button", name="结束通话").click()
+    await expect(page.get_by_role("button", name="开始通话")).to_be_enabled()
+    assert history_gets == 1
+
+
+async def test_mobile_topbar_centers_title_and_hides_drawer_label(
+    voice_page: Page,
+) -> None:
+    page = voice_page
+    await page.set_viewport_size({"width": 390, "height": 844})
+    await open_voice(page)
+    metrics = await page.evaluate("""() => {
+        const title = document.querySelector('[data-app-title]').getBoundingClientRect();
+        const label = document.querySelector('[data-drawer-toggle] span');
+        return {
+            titleCenter: title.left + title.width / 2,
+            labelDisplay: getComputedStyle(label).display,
+        };
+    }""")
+    assert metrics["labelDisplay"] == "none"
+    assert abs(metrics["titleCenter"] - 195) <= 2

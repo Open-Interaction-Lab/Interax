@@ -23,7 +23,9 @@ from pipecat.frames.frames import (
     FunctionCallsStartedFrame,
     InterruptionFrame,
     LLMFullResponseEndFrame,
+    ProposedUserStartedSpeakingFrame,
     TTSSpeakFrame,
+    UserStartedSpeakingFrame,
 )
 from pipecat.observers.user_bot_latency_observer import LatencyBreakdown, UserBotLatencyObserver
 from pipecat.pipeline.parallel_pipeline import ParallelPipeline
@@ -502,7 +504,7 @@ def create_pipeline(
             user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
         recognition = []
         if isinstance(llm, OpenAILiveLLMService) and llm.use_external_asr:
-            stt = config.asr.build()
+            stt = config.asr.build(preferences.language)
             recognition = [
                 ParallelPipeline(
                     [IdentityFilter()],
@@ -521,7 +523,7 @@ def create_pipeline(
                 )
             ]
     else:
-        stt = config.asr.build()
+        stt = config.asr.build(preferences.language)
         user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
             context,
             user_params=LLMUserAggregatorParams(
@@ -566,6 +568,8 @@ def create_pipeline(
         metadata: Mapping[str, Any] | None = None,
         application_origin: bool = False,
     ) -> None:
+        if not application_origin and await backend_tasks.reject_clarification_tool(params):
+            return
         call = (
             partial(
                 backend_tasks.handle_tool,
@@ -623,14 +627,14 @@ def create_pipeline(
         if application is not None
         else SessionExtension()
     )
+    control_prefixes = tuple(f"<{tool.name}" for tool in application.tools) if application else ()
     action_processing: list[FrameProcessor] = []
     if not isinstance(config.llm, AudioDuplexLLMConfig):
         action_processing.append(
             ActionTagProcessor(
                 recover=extension.recover,
-                control_prefixes=tuple(f"<{tool.name}" for tool in application.tools)
-                if application
-                else (),
+                conversation_language=lambda: preferences.language,
+                control_prefixes=control_prefixes,
             )
         )
     backend_tasks = BackendTaskProcessor(
@@ -639,6 +643,12 @@ def create_pipeline(
         timeline=timeline,
         html=html,
         artifact_reference=extension.artifact_reference,
+        control_prefixes=control_prefixes,
+        user_start_frame=(
+            ProposedUserStartedSpeakingFrame
+            if isinstance(llm, OpenAILiveLLMService)
+            else UserStartedSpeakingFrame
+        ),
         task_is_spoken=extension.task_is_spoken,
         completion_ready=extension.completion_ready,
         user_aggregator=user_aggregator,

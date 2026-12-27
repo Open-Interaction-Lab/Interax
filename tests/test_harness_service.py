@@ -6,10 +6,12 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from anyio import fail_after
 
 from interax_work import TaskContext
 from interax_work.applications import AgentApplication
 from interax_work.config import InteraxConfig, ProviderConfig
+from interax_work.harness.catalog import SessionCatalog
 from interax_work.harness.service import SessionService
 from interax_work.mcp import MCPServer
 from interax_work.streaming import EventEmitter
@@ -53,7 +55,7 @@ async def test_session_mcp_connections_share_the_worker_lifetime(tmp_path: Path)
         root_config(), skill_root="skills", workspace_parent=tmp_path, mcp_factory=mcp_factory
     )
     try:
-        first = await service.create_session("mini-game")
+        first = await service.create_session("live-slides")
         await service.create_session("live-slides")
         assert len(servers) == 2
         assert servers[0].owner is not servers[1].owner
@@ -65,19 +67,78 @@ async def test_session_mcp_connections_share_the_worker_lifetime(tmp_path: Path)
     assert all(server.closed for server in servers)
 
 
+async def test_waiting_for_one_worker_to_close_does_not_block_another_session(
+    tmp_path: Path,
+) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class SlowShutdown(RecordingMCP):
+        async def __aexit__(self, *arguments: object) -> None:
+            entered.set()
+            await release.wait()
+            await super().__aexit__(*arguments)
+
+    servers = iter([SlowShutdown(), RecordingMCP()])
+    service = SessionService(
+        root_config(),
+        skill_root="skills",
+        workspace_parent=tmp_path,
+        mcp_factory=lambda: [cast(MCPServer, next(servers))],
+    )
+    try:
+        first = await service.create_session()
+        second = await service.create_session()
+        closing = asyncio.create_task(service.close_session(first.session_id))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            with fail_after(3):
+                assert (
+                    await service.open_session(second.session_id)
+                ).session_id == second.session_id
+                await service.close_session(second.session_id, cancel_pending=True)
+        finally:
+            release.set()
+            await closing
+    finally:
+        await service.close()
+
+
+async def test_unreadable_workspace_does_not_leave_worker_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = RecordingMCP()
+    service = SessionService(
+        root_config(),
+        skill_root="skills",
+        workspace_parent=tmp_path,
+        mcp_factory=lambda: [cast(MCPServer, server)],
+    )
+
+    def unavailable(catalog: SessionCatalog, identity: str) -> None:
+        raise OSError("workspace unavailable")
+
+    try:
+        session = await service.create_session()
+        with monkeypatch.context() as fault:
+            fault.setattr(SessionCatalog, "load", unavailable)
+            with pytest.raises(OSError, match="workspace unavailable"):
+                await service.close_session(session.session_id, cancel_pending=True)
+            assert server.closed
+    finally:
+        await service.close()
+
+
 async def test_session_service_initializes_skill_owned_workspaces(tmp_path: Path) -> None:
     service = SessionService(root_config(), skill_root="skills", workspace_parent=tmp_path)
     try:
-        first = await service.create_session("animation")
-        second = await service.create_session("mini-game")
+        first = await service.create_session("live-slides")
+        second = await service.create_session("live-slides")
         assert first.session_id != second.session_id
-        assert first.skill == "animation"
+        assert first.skill == "live-slides"
         assert len(list(tmp_path.glob("*/STATUS.md"))) == 2
         assert first.session_id in await service.status_text(first.session_id)
         assert {str(skill["name"]) for skill in service.skills()} == {
-            "animation",
             "live-slides",
-            "mini-game",
         }
     finally:
         await service.close()
@@ -88,7 +149,7 @@ async def test_new_delegation_yields_after_active_work_and_replans(tmp_path: Pat
     entered = asyncio.Event()
     release = asyncio.Event()
     try:
-        descriptor = await service.create_session("animation")
+        descriptor = await service.create_session("live-slides")
         runtime = cast(Any, service)._sessions[descriptor.session_id]
         agent = runtime.example.initialize()
         model = ScriptedModel(
@@ -98,8 +159,8 @@ async def test_new_delegation_yields_after_active_work_and_replans(tmp_path: Pat
                         json.dumps(
                             {
                                 "plan_items": [
-                                    item("first", kind="stage").model_dump(mode="json"),
-                                    item("stale", kind="stage", depends_on=("first",)).model_dump(
+                                    item("first", kind="body").model_dump(mode="json"),
+                                    item("stale", kind="body", depends_on=("first",)).model_dump(
                                         mode="json"
                                     ),
                                 ]
@@ -113,7 +174,7 @@ async def test_new_delegation_yields_after_active_work_and_replans(tmp_path: Pat
                             {
                                 "supersede": ["stale"],
                                 "plan_items": [
-                                    item("updated", kind="stage", depends_on=("first",)).model_dump(
+                                    item("updated", kind="body", depends_on=("first",)).model_dump(
                                         mode="json"
                                     )
                                 ],

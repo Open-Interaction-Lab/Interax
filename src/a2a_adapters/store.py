@@ -6,10 +6,56 @@ from pathlib import Path
 
 from a2a.server.context import ServerCallContext
 from a2a.server.tasks import DatabaseTaskStore
-from a2a.types import ListTasksRequest, Message, Task
-from google.protobuf.json_format import MessageToJson
-from sqlalchemy import text
+from a2a.types import ListTasksRequest, Message, Task, TaskState
+from google.protobuf.json_format import MessageToDict, MessageToJson
+from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import create_async_engine
+
+
+class TaskWrite(ServerCallContext):
+    """Only replace the task snapshot from which this update was derived."""
+
+    timestamp: str
+    saved: bool = False
+
+
+class ArtifactWrite(TaskWrite):
+    request_id: str
+
+
+class AdapterTaskStore(DatabaseTaskStore):
+    async def save(self, task: Task, context: ServerCallContext) -> None:
+        if not isinstance(context, TaskWrite):
+            await super().save(task, context)
+            return
+
+        model = self.task_model
+        statement = (
+            update(model)
+            .where(
+                model.id == task.id,
+                model.owner == self.owner_resolver(context),
+                model.status["timestamp"].as_string() == context.timestamp,
+            )
+            .values(
+                last_updated=task.status.timestamp.ToDatetime(),
+                status=MessageToDict(task.status),
+                artifacts=[MessageToDict(artifact) for artifact in task.artifacts],
+            )
+        )
+        if isinstance(context, ArtifactWrite):
+            statement = statement.where(
+                model.status["state"].as_string() == TaskState.Name(task.status.state),
+                text(
+                    "(SELECT request_id FROM adapter_delegations WHERE task_id=:task_id "
+                    "ORDER BY seq DESC LIMIT 1) = :request_id"
+                ).bindparams(task_id=task.id, request_id=context.request_id),
+            )
+        else:
+            statement = statement.values(history=[MessageToDict(m) for m in task.history])
+        async with self.engine.begin() as connection:
+            result = await connection.execute(statement)
+            context.saved = result.rowcount == 1
 
 
 class AdapterStore:
@@ -18,7 +64,7 @@ class AdapterStore:
     def __init__(self, path: Path) -> None:
         self.path = path.resolve()
         self.engine = create_async_engine(f"sqlite+aiosqlite:///{self.path}")
-        self.tasks = DatabaseTaskStore(self.engine)
+        self.tasks = AdapterTaskStore(self.engine)
         # This deployment has one credential/security boundary, not per-user identities.
         self.context = ServerCallContext()
 
@@ -31,11 +77,14 @@ class AdapterStore:
                 "CREATE TABLE IF NOT EXISTS adapter_contexts "
                 "(context_id TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, "
                 "had_non_preparation BOOLEAN NOT NULL DEFAULT 0)",
+                "CREATE TABLE IF NOT EXISTS adapter_pending_cleanup (session_id TEXT PRIMARY KEY)",
                 "CREATE TABLE IF NOT EXISTS adapter_messages "
                 "(message_id TEXT PRIMARY KEY, digest TEXT NOT NULL, task_id TEXT NOT NULL)",
                 "CREATE TABLE IF NOT EXISTS adapter_delegations "
                 "(seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, "
                 "request_id TEXT NOT NULL UNIQUE)",
+                "CREATE INDEX IF NOT EXISTS adapter_task_delegations "
+                "ON adapter_delegations (task_id, seq)",
                 "CREATE TABLE IF NOT EXISTS adapter_html_versions "
                 "(html_id TEXT PRIMARY KEY, digest TEXT NOT NULL, version INTEGER NOT NULL)",
                 "CREATE TABLE IF NOT EXISTS adapter_applications "
@@ -81,6 +130,24 @@ class AdapterStore:
                 {"id": html_id},
             )
         return int(value)
+
+    async def needs_cleanup(self, session_id: str) -> bool:
+        async with self.engine.connect() as connection:
+            return bool(
+                await connection.scalar(
+                    text("SELECT 1 FROM adapter_pending_cleanup WHERE session_id=:id"),
+                    {"id": session_id},
+                )
+            )
+
+    async def set_cleanup_pending(self, session_id: str, pending: bool) -> None:
+        statement = (
+            "INSERT OR IGNORE INTO adapter_pending_cleanup VALUES (:id)"
+            if pending
+            else "DELETE FROM adapter_pending_cleanup WHERE session_id=:id"
+        )
+        async with self.engine.begin() as connection:
+            await connection.execute(text(statement), {"id": session_id})
 
     async def session(self, context_id: str) -> str | None:
         async with self.engine.connect() as connection:

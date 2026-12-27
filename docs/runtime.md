@@ -6,7 +6,7 @@ This guide covers local and private-network deployments.
 
 ## Install the framework
 
-Run these commands from the repository root. Both routes use Linux x86_64, Python 3.12, uv 0.11.7 and Node.js 22.18+ with npm.
+Run these commands from the repository root. Both routes use Linux x86_64, Python 3.12, uv 0.11.7 through 0.14.x and Node.js 22.18+ with npm. Install Node.js from the [official Linux downloads](https://nodejs.org/en/download) or a version manager before running `install-cpu.sh`.
 
 | Deployment | System requirements |
 | --- | --- |
@@ -19,6 +19,14 @@ On Debian or Ubuntu, install the system packages below. The full installer start
 sudo apt-get install curl ffmpeg libc-bin libsndfile1
 sudo apt-get install sox g++  # Local GPU only
 ```
+
+### Lightweight installation
+
+The following profiles use Python 3.12 and the same uv range. Both preserve an existing `interax.toml`. Switching profiles runs `uv sync --locked` and can remove extras installed by another profile.
+
+- `./scripts/install.sh --profile backend` installs only the A2A extra and copies [backend-a2a.toml](../config/presets/backend-a2a.toml) on first use. Set `DEEPSEEK_API_KEY` and follow the [A2A examples](../src/a2a_adapters/README.md#quick-start). This profile needs neither Node.js nor a GPU.
+- `./scripts/install.sh --profile voice-api` installs the Voice and A2A extras and builds the browser. It skips VoiceMem, GPU setup and the ASR probe. It defaults to [Bailian](../config/presets/voice-api-bailian.toml). For [OpenAI Live](../config/presets/voice-api-openai-live.toml), generate the config first with `python3 scripts/configure.py --preset openai-live --no-memory`. Set the provider variables listed below and run `./scripts/start-interax.sh`.
+- For the CPU installer with ASR checks and development dependencies, generate a preset with `--no-memory` and run `./scripts/install-cpu.sh --skip-memory`. The flag skips memory dependencies and downloads. It leaves the runtime configuration unchanged.
 
 ## Generate interax.toml
 
@@ -98,6 +106,10 @@ If Voice uses a separate ASR service, run the [protocol check](#verify-the-asr-p
 
 The full installer prepares all three services. To prepare them separately, use `./scripts/install-gpu.sh all` or replace `all` with `asr`, `tts` or `voxturn`. VoxTurn weights are licensed CC BY-NC 4.0. For commercial use, select `eot = "smartturn"` and `barge_in = "lexicon"` under `[turn]` and omit VoxTurn.
 
+The installer checks for NVIDIA driver 580 or newer on Linux x86_64 for CUDA 13. Set `MODEL_SOURCE=modelscope` to download Qwen checkpoints from ModelScope. VoxTurn still uses Hugging Face.
+
+For one GPU, run `./scripts/model-services/start-gpu-single.sh 0` to start ASR with a 0.3 static memory fraction and TTS CustomVoice. Set `eot = "smartturn"` and `barge_in = "lexicon"` under `[turn]` or add `--with-voxturn` if memory and licensing permit. After startup, run `.venv/bin/python scripts/model-services/bench-latency.py --config interax.toml` to check service health, ASR session setup and time to first TTS audio.
+
 Start each service in a separate terminal. GPU IDs 0, 1 and 2 are examples. Use 0 for all three if one GPU has enough free memory to run them together.
 
 ```bash
@@ -159,7 +171,7 @@ health_url = "http://127.0.0.1:8000/health"
 language = "auto"
 ```
 
-For a segment transcription server, replace the entire `[asr]` section with the following configuration. `base_url` includes `/v1`, `model` selects the deployed model, and `language` can be omitted for automatic detection or set to an ISO language code.
+For a segment transcription server, replace the entire `[asr]` section with the following configuration. `base_url` includes `/v1`, `model` selects the deployed model, and `language` is an optional fallback ISO code. Voice uses the session language when connecting.
 
 ```toml
 [asr]

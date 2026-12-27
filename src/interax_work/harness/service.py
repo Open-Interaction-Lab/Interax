@@ -11,6 +11,9 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
+
+from interax_work.session import CodingSession
 
 from ..applications import AgentApplication, ApplicationRegistry, default_registry
 from ..capabilities import RuntimeCapabilities, build_runtime_capabilities
@@ -67,7 +70,7 @@ class _SessionRuntime:
             )
             owned = True
             async with AsyncExitStack() as stack:
-                document = agent.read_status()
+                document = await asyncio.to_thread(agent.read_status)
                 if any(
                     record.state in {"received", "planning", "processing"}
                     for record in document.request_history
@@ -138,7 +141,7 @@ class _SessionRuntime:
                 self.queue.task_done()
             try:
                 if owned:
-                    document = agent.read_status()
+                    document = await asyncio.to_thread(agent.read_status)
                     if any(
                         record.state in {"received", "planning", "processing"}
                         for record in document.request_history
@@ -179,7 +182,7 @@ class SessionService:
             self.applications.register(application)
         self._sessions: dict[str, _SessionRuntime] = {}
         self._catalog = SessionCatalog(self.workspace_parent)
-        self._opening = asyncio.Lock()
+        self._opening: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._closed = False
 
     def skills(self) -> list[dict[str, object]]:
@@ -294,6 +297,7 @@ class SessionService:
             runtime.ready = asyncio.get_running_loop().create_future()
             runtime.worker = asyncio.create_task(runtime.drive())
             await runtime.ready
+            document = await asyncio.to_thread(agent.read_status)
             if self._closed:
                 raise RuntimeError("Session service is closed")
         except BaseException:
@@ -304,22 +308,22 @@ class SessionService:
             if capabilities is not None:
                 await capabilities.close()
             raise
-        session_id = agent.read_status().session_id
+        session_id = document.session_id
         self._sessions[session_id] = runtime
         self._catalog.paths[session_id] = agent.workspace_root
-        return SessionDescriptor.from_document(agent.read_status())
+        return SessionDescriptor.from_document(document)
 
     async def sessions(self) -> list[SessionDescriptor]:
         return await asyncio.to_thread(self._catalog.discover)
 
     async def open_session(self, session_id: str) -> SessionDescriptor:
-        async with self._opening:
+        async with self._opening.setdefault(session_id, asyncio.Lock()):
             if self._closed:
                 raise RuntimeError("Session service is closed")
             if session_id in self._sessions:
                 runtime = self._sessions[session_id]
                 if not runtime.closed:
-                    return self.session(session_id)
+                    return await asyncio.to_thread(self.session, session_id)
                 if runtime.worker is not None:
                     await asyncio.gather(runtime.worker, return_exceptions=True)
                 del self._sessions[session_id]
@@ -514,18 +518,26 @@ class SessionService:
     async def wait_idle(self, session_id: str) -> None:
         await self._runtime(session_id).queue.join()
 
-    async def close_session(self, session_id: str) -> None:
-        async with self._opening:
-            await asyncio.to_thread(self._catalog.workspace, session_id)
+    async def close_session(self, session_id: str, *, cancel_pending: bool = False) -> None:
+        """Stop commands and optionally require explicit retry before resuming unfinished work."""
+        async with self._opening.setdefault(session_id, asyncio.Lock()):
             runtime = self._sessions.get(session_id)
-            if runtime is None:
-                return
-            async with runtime.submission_lock:
-                runtime.closed = True
-                if runtime.worker is not None:
-                    runtime.worker.cancel()
-                    await asyncio.gather(runtime.worker, return_exceptions=True)
-                del self._sessions[session_id]
+            if runtime is not None:
+                async with runtime.submission_lock:
+                    runtime.closed = True
+                    if runtime.worker is not None:
+                        runtime.worker.cancel()
+                        await asyncio.gather(runtime.worker, return_exceptions=True)
+                    del self._sessions[session_id]
+            # A failed workspace read must never leave its worker running.
+            workspace = await asyncio.to_thread(self._catalog.workspace, session_id)
+            if cancel_pending:
+                # Persist the retry requirement before another command can reopen the workspace.
+                def cancel_work() -> None:
+                    with file_lock(workspace / ".interax/service.lock", blocking=False):
+                        CodingSession(workspace).recover_interrupted(cancel_pending=True)
+
+                await asyncio.to_thread(cancel_work)
 
     async def close(self) -> None:
         self._closed = True

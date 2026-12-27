@@ -6,6 +6,8 @@ The adapter exposes Interax Work sessions through A2A 1.0. A2A clients submit me
 
 ## Quick start
 
+On a fresh checkout, run `./scripts/install.sh --profile backend` from the repository root. This creates `.venv` and copies [the backend preset](../../config/presets/backend-a2a.toml) if `interax.toml` is absent. Export `DEEPSEEK_API_KEY` and start the adapter with `.venv/bin/python -m a2a_adapters --config interax.toml`. This profile requires neither Node.js nor a GPU.
+
 Configure the root `interax.toml` and provider credentials. From the repository root, install the A2A extra and start the adapter:
 
 ```bash
@@ -21,6 +23,13 @@ curl -s http://127.0.0.1:8766/health
 ```
 
 Run `.venv/bin/python -m a2a_adapters --help` for host, workspace, Skills, and application options. The CLI reads the Bearer token only from the `INTERAX_TOKEN` environment variable. Binding outside loopback requires both `INTERAX_TOKEN` and `--public-url`. The Agent Card lists the persistent applications registered for this deployment and any enabled optional capabilities.
+
+In another terminal, stream a task and follow up in the same context, or let an OpenAI-compatible model call the adapter through the bridge.
+
+```bash
+.venv/bin/python demo/a2a_client.py --skill live-slides --query "Make two slides on gravity" --followup "Add a numerical example"
+.venv/bin/python demo/llm_a2a_bridge.py --prompt "Create two slides explaining Bayes' theorem"
+```
 
 ## Calling the adapter
 

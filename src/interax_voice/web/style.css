@@ -1339,6 +1339,10 @@ h2 {
   white-space: nowrap;
 }
 
+.shell-heading [data-slot="headerBadge"]:empty {
+  display: none;
+}
+
 .shell-top-button,
 .shell-icon,
 .shell-page-position {
@@ -2087,8 +2091,17 @@ h2 {
 
 @container voice-shell (width < 768px) {
   .shell-topbar {
-    grid-template-columns: max-content minmax(0, 1fr) max-content;
     padding-inline: 12px;
+  }
+
+  .shell-topbar [data-drawer-toggle] {
+    width: 36px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .shell-topbar [data-drawer-toggle] span {
+    display: none;
   }
 
   .shell-stage {

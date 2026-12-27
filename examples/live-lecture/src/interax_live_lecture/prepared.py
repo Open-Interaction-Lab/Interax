@@ -4,6 +4,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal
 
+from interax_live_lecture.opening import OPENING_EXAMPLES, SHORT_SUPPLEMENTS, starts_with_marker
 from voice_intent.prompt import PREPARATION_REPORT_PREFIX, PREPARATION_REPORT_PREFIX_EN
 
 TITLE_CHARS = 18
@@ -18,16 +19,6 @@ _QUOTED_TITLE = re.compile(
     r'|\b(?:slides?|deck|lesson|page|supplement|title):?\s+[“"]([^”"\n]+)[”"]',
     re.IGNORECASE,
 )
-_HARD_UNUSABLE = re.compile(
-    r"整份[^，。；\n]*不可用|目前[^，。；\n]*不可用|暂(?:时)?不可用|没有可用|无可用"
-    r"|没有生成任何页面"
-    r"|(?:整份|该)?(?:课件|任务|黑板)(?:尚?未(?:完成|就绪)|不可用|(?:生成)?失败|已?取消)"
-    r"|任务状态[^，。；\n]*(?:失败|取消|不可用|拒绝)"
-    r"|(?<!未)已(?:取消|失败|拒绝)|取消"
-    r"|\b(?:no|zero|0) (?:(?:usable|available|ready) (?:pages?|slides?)"
-    r"|(?:pages?|slides?) (?:(?:is|are) )?(?:ready|available|completed?))\b",
-    re.IGNORECASE,
-)
 _PAGE = r"(?:first (?:page|slide)|(?:page|slide)\s+\d+)"
 _READY_PAGE = re.compile(rf"\b{_PAGE}\s+(?:is\s+)?(?:ready|available|completed?)\b", re.I)
 _ENGLISH_NEGATIVE = re.compile(
@@ -35,13 +26,99 @@ _ENGLISH_NEGATIVE = re.compile(
     r"|rejected|failed|cancelled|canceled|unavailable)\b",
     re.I,
 )
+_CLAUSE_SPLIT = re.compile(
+    r"[，。；！？\n,;!?.]+|\s*(?:但是|但|不过|然而|\bbut\b|\bwhile\b)\s*",
+    re.IGNORECASE,
+)
+_REMAINDER_SCOPE = re.compile(
+    r"(?:其余|后续|剩下|后面|其他|余下)(?:的)?(?:页|页面|部分|内容)"
+    r"|\b(?:remaining|other|later|rest\s+of(?:\s+the)?)\s+pages?\b",
+    re.IGNORECASE,
+)
+_OPENING_OR_PREFIX_SUBJECT = re.compile(
+    r"前\s*[\d一二三四五六七八九十两几]+\s*页"
+    r"|第\s*[\d一二三四五六七八九十]+(?:\s*[-—~～至到]\s*[\d一二三四五六七八九十]+)?\s*页"
+    r"|首页|封面|开场页|首屏|已(?:就绪|完成|生成)(?:的)?(?:页|页面)"
+    r"|整份|全部|所有(?:的)?(?:页|页面)"
+    r"|\b(?:first|opening|ready)\s+pages?\b"
+    r"|\bpages?\s+\d+(?:\s*[-–—]\s*\d+)?\b",
+    re.IGNORECASE,
+)
+_HARD_UNUSABLE = re.compile(
+    r"整份[^，。；\n]*不可用|目前[^，。；\n]*不可用|暂(?:时)?不可用"
+    r"|(?:尚无|暂无|没有|均无|并无)[^，。；\n]{0,6}?可用|无可用"
+    r"|没有生成任何页面|全部未(?:完成|就绪)"
+    r"|(?:整份|该)?(?:课件|任务|黑板)(?:不可用|(?:生成|制作)?失败|已?取消|已?拒绝)"
+    r"|任务状态[^，。；\n]*(?:失败|取消|不可用|拒绝)"
+    r"|(?<!未)已(?:取消|失败|拒绝)|取消"
+    r"|\b(?:no|zero|0) (?:(?:usable|available|ready) (?:pages?|slides?)"
+    r"|(?:pages?|slides?) (?:(?:is|are) )?(?:ready|available|completed?))\b",
+    re.IGNORECASE,
+)
+_TERMINAL_UNUSABLE = re.compile(
+    r"(?:整份|该)?(?:课件|任务|黑板)(?:(?:生成|制作)?失败|已?取消|已?拒绝)"
+    r"|任务状态[^，。；\n]*(?:失败|取消|拒绝)"
+    r"|(?<!未)已(?:取消|失败|拒绝)|取消"
+    r"|\b(?:rejected|failed|cancelled|canceled)\b",
+    re.IGNORECASE,
+)
+_WHOLE_INCOMPLETE = re.compile(
+    r"(?:整份|整个|该|全部)?(?:课件|任务|黑板|讲稿|课程)尚?未(?:完成|就绪)"
+    r"|\bnot\s+ready\b",
+    re.IGNORECASE,
+)
+_PREFIX_SUBJECT = (
+    r"(?:前\s*[\d一二三四五六七八九十两几]+\s*页"
+    r"|第\s*[\d一二三四五六七八九十]+(?:\s*[-—~～至到]\s*[\d一二三四五六七八九十]+)?\s*页"
+    r"|[\d一二三四五六七八九十两]+\s*页|首页|封面|部分页"
+    r"|\bpages?\s*(?:\d+(?:\s*[-–—]\s*\d+)?)?)"
+)
+_CLAUSE_NEGATED_ACTION = re.compile(
+    r"(?:不可|不能|无法|暂不可|暂不能|无可|尚未|还未|暂未|未)"
+    r"(?:独立|立即|直接)?(?:开讲|开始|使用|播放|完成|就绪|交付|齐备|用)"
+    r"|\b(?:not\s+ready|cannot\s+(?:start|use|play)|can't\s+(?:start|use|play)"
+    r"|not\s+(?:usable|available)|unavailable)\b",
+    re.IGNORECASE,
+)
+_PREFIX_NEGATED = re.compile(
+    rf"{_PREFIX_SUBJECT}[^，。；\n]*"
+    r"(?:(?:不|暂不|尚不|还不)(?:可|能)(?:独立|立即|直接)?(?:开讲|开始|使用|播放|用)"
+    r"|无法(?:独立|立即|直接)?(?:开讲|开始|使用|播放)"
+    r"|尚?未(?:完成|就绪|交付|齐备)"
+    r"|\b(?:not\s+ready|cannot\s+(?:start|use|play)|can't\s+(?:start|use|play)|unavailable)\b)",
+    re.IGNORECASE,
+)
+_PARTIAL_READY = re.compile(
+    rf"{_PREFIX_SUBJECT}[^，。；\n]*"
+    r"(?:(?<![不未尚暂])已(?:完成|就绪|交付|齐备)"
+    r"|(?<![不未没无暂非])可(?:独立)?使用"
+    r"|(?<![不未没无暂非])可(?:立即|直接)?(?:开讲|开始|播放))"
+    r"|(?<![不未没无暂非])可独立使用"
+    r"|(?<![不未没无暂非])可(?:立即|直接)(?:开讲|开始|使用|播放)"
+    r"|(?<![不未尚暂])已就绪[^，。；\n]*(?<![不未没无暂非])可"
+    r"(?:独立使用|立即开讲|直接开讲|开讲|开始|使用|播放)"
+    r"|\bpages?\b[^,.;\n]*(?<!not\s)(?<!un)\bready\b",
+    re.IGNORECASE,
+)
 _UNUSABLE = re.compile(
-    r"失败|不可用|未(?:完成|就绪)|还在(?:生成|准备)"
-    r"|\b(?:still (?:generating|preparing)|in progress|pending|incomplete)\b",
-    re.I,
+    r"失败|不可用|尚?未(?:完成|就绪)|(?:还|仍)在(?:生成|准备|制作)"
+    r"|\b(?:not\s+ready|incomplete|still (?:generating|preparing)|in progress|pending)\b",
+    re.IGNORECASE,
 )
 _READY = re.compile(
-    r"(?<!未)已(?:完成|就绪|交付)|可独立使用|(?<!不)可用|\b(?:completed|ready)\b",
+    r"(?<![不未尚暂])已(?:完成|就绪|交付|齐备)"
+    r"|(?<![不未没无暂非])可独立使用"
+    r"|(?<![不未没无暂非])可(?:立即|直接)?(?:开讲|开始|播放)"
+    r"|(?<![不未没无暂非])可用"
+    r"|\bcompleted\b|(?<!not\s)(?<!un)\bready\b",
+    re.IGNORECASE,
+)
+_STRUCTURED_CAN_START = re.compile(
+    r"\bcan_start_now\s*[:=]\s*(true|false)\b",
+    re.IGNORECASE,
+)
+_STRUCTURED_PREFIX_COUNT = re.compile(
+    r"\bready_prefix_count\s*[:=]\s*(\d+)\b",
     re.IGNORECASE,
 )
 _PUNCTUATION = re.compile(r"[\s，。！？、；：,.!;:~…]+")
@@ -77,6 +154,9 @@ class PreparedReport:
     requested_skill: str = ""
     title: str = ""
     order: int = 0
+    kind: Literal["opening_example", "supplement", "course"] = "course"
+    artifact_ids: tuple[str, ...] = ()
+    can_start_now: bool | None = None
 
 
 def parse_prepared_report(message: object) -> PreparedReport | None:
@@ -115,6 +195,17 @@ def parse_prepared_report(message: object) -> PreparedReport | None:
     ):
         return None
     stripped = text.strip()
+    opening_mark = next(
+        (mark for mark in OPENING_EXAMPLES if stripped.casefold().startswith(mark.casefold())), None
+    )
+    kind: Literal["opening_example", "supplement", "course"]
+    if opening_mark is not None:
+        kind = "opening_example"
+        stripped = stripped[len(opening_mark) :].lstrip()
+    elif starts_with_marker(stripped, SHORT_SUPPLEMENTS):
+        kind = "supplement"
+    else:
+        kind = "course"
     topic = _SUBJECT.match(stripped)
     bracket = _BRACKET_SUBJECT.match(stripped)
     quoted = _QUOTED_TITLE.search(text)
@@ -129,6 +220,24 @@ def parse_prepared_report(message: object) -> PreparedReport | None:
         heading = next(group for group in quoted.groups() if group is not None)
     title = re.split(r"[：:]", heading, maxsplit=1)[0].strip()[:TITLE_CHARS]
     report_id, requested_skill = payload.get("report_id"), payload.get("requested_skill")
+    raw_artifacts = payload.get("artifact_ids")
+    artifact_ids = (
+        tuple(item for item in raw_artifacts if isinstance(item, str) and item.strip())
+        if isinstance(raw_artifacts, list)
+        else ()
+    )
+    can_start_now: bool | None = None
+    raw_can_start = payload.get("can_start_now")
+    if isinstance(raw_can_start, bool):
+        can_start_now = raw_can_start
+    else:
+        raw_prefix_count = payload.get("ready_prefix_count")
+        if isinstance(raw_prefix_count, int) and not isinstance(raw_prefix_count, bool):
+            can_start_now = raw_prefix_count > 0
+        else:
+            raw_ready_pages = payload.get("ready_pages")
+            if isinstance(raw_ready_pages, list):
+                can_start_now = len(raw_ready_pages) > 0
     return PreparedReport(
         report_id=report_id if isinstance(report_id, str) else "",
         agent=agent,
@@ -137,26 +246,75 @@ def parse_prepared_report(message: object) -> PreparedReport | None:
         text=text,
         requested_skill=requested_skill if isinstance(requested_skill, str) else "",
         title=title,
+        kind=kind,
+        artifact_ids=artifact_ids,
+        can_start_now=can_start_now,
     )
 
 
+def _structured_readiness_signal(report: PreparedReport, status_text: str) -> bool | None:
+    if report.can_start_now is not None:
+        return report.can_start_now
+    matched_bool = _STRUCTURED_CAN_START.search(status_text)
+    if matched_bool is not None:
+        return matched_bool.group(1).lower() == "true"
+    matched_count = _STRUCTURED_PREFIX_COUNT.search(status_text)
+    if matched_count is not None:
+        return int(matched_count.group(1)) > 0
+    return None
+
+
 def is_usable_prepared_report(report: PreparedReport) -> bool:
-    """Reject unavailable work even if it was reported by preparation."""
-    status_text = _QUOTED_TITLE.sub(" ", report.text)
-    if _HARD_UNUSABLE.search(status_text):
+    """Check whether reported work is ready for standalone playback."""
+    if report.kind == "opening_example":
         return False
-    has_ready_page = False
-    has_unavailable_page = False
-    for clause in re.split(r"[.!?;,。！？；，\n]+|\b(?:but|and|while)\b", status_text, flags=re.I):
+    status_text = _QUOTED_TITLE.sub(" ", report.text)
+    structured = _structured_readiness_signal(report, status_text)
+    if structured is False:
+        return False
+    if structured is True:
+        return _TERMINAL_UNUSABLE.search(status_text) is None
+
+    clauses = [clause.strip() for clause in _CLAUSE_SPLIT.split(status_text) if clause.strip()]
+    has_whole_incomplete = False
+    has_partial_ready = False
+    has_ready = False
+    has_unusable = False
+    has_prefix_negated = False
+
+    for clause in clauses:
+        if _REMAINDER_SCOPE.search(clause) and not _OPENING_OR_PREFIX_SUBJECT.search(clause):
+            continue
+        if _HARD_UNUSABLE.search(clause):
+            return False
         if _ENGLISH_NEGATIVE.search(clause):
-            if not re.search(rf"\b{_PAGE}\b", clause, re.I):
+            if re.search(rf"\b{_PAGE}\b", clause, re.I):
+                has_unusable = True
+                continue
+            if not _WHOLE_INCOMPLETE.search(clause):
                 return False
-            has_unavailable_page = True
-        elif _READY_PAGE.search(clause):
-            has_ready_page = True
-    if has_ready_page or has_unavailable_page:
-        return has_ready_page
-    return _UNUSABLE.search(status_text) is None or _READY.search(status_text) is not None
+        if _WHOLE_INCOMPLETE.search(clause):
+            has_whole_incomplete = True
+        if _PREFIX_NEGATED.search(clause):
+            has_prefix_negated = True
+            has_unusable = True
+            continue
+        if _CLAUSE_NEGATED_ACTION.search(clause):
+            has_unusable = True
+            continue
+        if _UNUSABLE.search(clause):
+            has_unusable = True
+        if _PARTIAL_READY.search(clause) or _READY_PAGE.search(clause):
+            has_partial_ready = True
+            has_ready = True
+        elif _READY.search(clause):
+            has_ready = True
+
+    if has_prefix_negated:
+        return False
+    if has_whole_incomplete:
+        return has_partial_ready
+    return not has_unusable or has_ready
 
 
 def format_prepared_note(
@@ -170,6 +328,8 @@ def format_prepared_note(
     fallback = "Supplement" if language == "en" else "补充板书"
     entries: list[str] = []
     for report in reports:
+        if report.kind == "opening_example" or (report.kind == "supplement" and not active_lecture):
+            continue
         label = f"[{report.title or fallback}]" if active_lecture else f"agent={report.agent}"
         excerpt = " ".join(report.text.split())[:EXCERPT_CHARS]
         entries.append(

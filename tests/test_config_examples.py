@@ -31,6 +31,23 @@ def test_root_provider_config_and_example_agent_config_load_separately() -> None
     assert root_path.read_bytes() == original_bytes
 
 
+@pytest.mark.parametrize(
+    "preset_name",
+    [
+        "backend-a2a.toml",
+        "voice-api-bailian.toml",
+        "voice-api-openai-live.toml",
+    ],
+)
+def test_config_presets_validate_for_work_backend(preset_name: str) -> None:
+    preset = Path("config/presets") / preset_name
+    assert preset.is_file()
+    config = load_config(preset)
+    assert config.default_provider == "deepseek"
+    assert "deepseek" in config.providers
+    assert config.agents["coding"].model_settings == {"reasoning": {"effort": "none"}}
+
+
 def test_reasoning_defaults_to_none_in_config() -> None:
     config = load_config(Path("interax.example.toml"))
     assert config.agents["coding"].model_settings == {"reasoning": {"effort": "none"}}

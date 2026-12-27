@@ -27,7 +27,7 @@ const COPY: Record<string, string> = {
   "正在写下一页": "Writing the next page",
   "（正在讲）": "(Narrating)",
   "预加载课程": "Course previews",
-  "勾选要用作讲课素材的课程。点击课程查看动画。": "These animations are for preview only. Open a course to browse them.",
+  "勾选要用作讲课素材的课程。点击课程查看动画。": "Select courses to preload their materials. Open a course to preview its animations.",
   "正在读取课程…": "Loading courses…",
   "暂无可预加载的课程": "No courses available",
   "没有匹配的动画": "No matching animations",
@@ -39,8 +39,8 @@ const COPY: Record<string, string> = {
   "搜动画标题": "Search animation titles",
   "动画预览": "Animation preview",
   "想让老师讲它，连接后直接说这个标题就行。": "To hear an explanation, connect and say this animation’s title.",
-  "点一门课看里面的动画。勾上“预加载”的课是讲课的素材：吻合的直接用，接近的在它基础上现场改编，没有的现场生成。": "Open a course to preview its animations. English lectures use newly generated material.",
-  "把这门课的动画作为讲课的预加载素材": "Preview this course’s animations",
+  "点一门课看里面的动画。勾上“预加载”的课是讲课的素材：吻合的直接用，接近的在它基础上现场改编，没有的现场生成。": "Open a course to preview its animations. English lessons use newly generated pages.",
+  "把这门课的动画作为讲课的预加载素材": "Use this course’s animations as lecture materials",
   "预加载": "Preload",
   "不预加载素材": "No materials preloaded",
 };
@@ -67,8 +67,8 @@ export const lectureLanguage = {
       .replace(/^(\d+) 个动画$/, "$1 animations")
       .replace(/^(\d+) 步$/, "$1 steps")
       .replace(/^(.+) · (\d+) 个动画$/, "$1 · $2 animations")
-      .replace(/^预加载 (.+)$/, "Preview $1")
-      .replace(/^未加载课程：(\d+) 门课可选，不选则每一页都现场画$/, "Pages will be generated during the lecture.")
-      .replace(/^已预加载 (\d+) 门：讲课以这些课的素材为底$/, "Pages will be generated during the lecture.");
+      .replace(/^预加载 (.+)$/, "Preload $1")
+      .replace(/^未加载课程：(\d+) 门课可选，不选则每一页都现场画$/, "No courses are preloaded. Pages will be generated as needed.")
+      .replace(/^已预加载 (\d+) 门：讲课以这些课的素材为底$/, "$1 courses preloaded as lecture materials.");
   },
 };

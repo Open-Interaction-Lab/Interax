@@ -85,8 +85,11 @@ class QwenRealtimeASRConfig(BaseModel):
     def normalize_language(cls, language: str | None) -> str | None:
         return None if language is None or language.strip().lower() in ("", "auto") else language
 
-    def build(self) -> STTService:
-        return QwenRealtimeSTTService(url=self.url, language=self.language)
+    def build(self, page_language: Literal["en", "zh"] | None = None) -> STTService:
+        language = self.language
+        if page_language:
+            language = {"en": "English", "zh": "Chinese"}[page_language]
+        return QwenRealtimeSTTService(url=self.url, language=language)
 
 
 class OpenAIASRConfig(ApiKeyConfig):
@@ -98,11 +101,12 @@ class OpenAIASRConfig(ApiKeyConfig):
     language: Language | None = None
     health_url: str | None = None
 
-    def build(self) -> STTService:
+    def build(self, page_language: Literal["en", "zh"] | None = None) -> STTService:
+        language = Language(page_language) if page_language else self.language
         return OpenAICompatibleSTTService(
             api_key=self.resolve_api_key(),
             base_url=self.base_url,
-            settings=OpenAICompatibleSTTService.Settings(model=self.model, language=self.language),
+            settings=OpenAICompatibleSTTService.Settings(model=self.model, language=language),
         )
 
 
@@ -222,13 +226,14 @@ class BailianASRConfig(BailianSpeechConfig):
             raise ValueError("Choose a realtime ASR model for the realtime protocol")
         return self
 
-    def build(self) -> BailianSTTService:
+    def build(self, page_language: Literal["en", "zh"] | None = None) -> BailianSTTService:
+        language = Language(page_language) if page_language else self.language
         return BailianSTTService(
             url=self.url,
             api_key=self.resolve_api_key(),
             protocol=self.protocol,
             model=self.model,
-            language=self.language,
+            language=language,
             sample_rate=self.sample_rate,
             timeout=self.timeout,
         )

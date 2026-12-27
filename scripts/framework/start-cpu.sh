@@ -27,22 +27,37 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 if [[ "${START_A2A_ADAPTER:-1}" == 1 ]]; then
-  adapter_card=http://127.0.0.1:8766/.well-known/agent-card.json
+  a2a_port="$("$python" - "$config" <<'PY'
+import sys
+import tomllib
+from urllib.parse import urlsplit
+
+with open(sys.argv[1], "rb") as stream:
+    data = tomllib.load(stream)
+agent_url = data.get("a2a", {}).get("agents", {}).get("interax", {}).get(
+    "url", "http://127.0.0.1:8766"
+)
+parsed = urlsplit(agent_url)
+default_port = 443 if parsed.scheme == "https" else 80 if parsed.scheme == "http" else 8766
+print(parsed.port or default_port)
+PY
+)"
+  adapter_card="http://127.0.0.1:$a2a_port/.well-known/agent-card.json"
   if curl -fsS --max-time 2 "$adapter_card" >/dev/null 2>&1; then
-    echo "Port 8766 already serves an Agent Card; stop the existing adapter or set START_A2A_ADAPTER=0." >&2
+    echo "Port $a2a_port already serves an Agent Card; stop the existing adapter or set START_A2A_ADAPTER=0." >&2
     exit 1
   fi
-  "$python" -m a2a_adapters --config "$config" &
+  "$python" -m a2a_adapters --config "$config" --port "$a2a_port" &
   adapter_pid=$!
   deadline=$((SECONDS + 90))
   until curl -fsS --max-time 2 "$adapter_card" >/dev/null 2>&1; do
     if ! kill -0 "$adapter_pid" 2>/dev/null || (( SECONDS >= deadline )); then
-      echo "Local A2A Adapter failed to become ready on port 8766; check its startup log." >&2
+      echo "Local A2A Adapter failed to become ready on port $a2a_port; check its startup log." >&2
       exit 1
     fi
     sleep 1
   done
-  echo "Local A2A Adapter is ready (pid $adapter_pid)"
+  echo "Local A2A Adapter is ready on port $a2a_port (pid $adapter_pid)"
 else
   exec "$python" -m interax_voice --config "$config"
 fi

@@ -53,13 +53,23 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     AssistantTurnStoppedMessage,
     LLMUserAggregator,
+    UserTurnMessageAddedMessage,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.processors.frameworks.rtvi import RTVIClientMessageFrame, RTVIServerMessageFrame
 from pipecat.services.llm_service import FunctionCallParams, LLMService
 
-from interax_live_lecture.material import enclosed, listed
+from interax_live_lecture.material import (
+    DESIGN_OPENS,
+    THEME_CLOSES,
+    THEME_OPENS,
+    designed,
+    enclosed,
+    listed,
+    themed,
+)
 from interax_live_lecture.narration import Narration, NarrationUpdated
+from interax_live_lecture.opening import START_LESSON
 from interax_live_lecture.page_commands import (
     DELETE_PAGES,
     DELETE_PAGES_EN,
@@ -74,6 +84,13 @@ from interax_live_lecture.prepared import (
     is_usable_prepared_report,
     parse_prepared_report,
     prepared_offer_response,
+)
+from interax_live_lecture.prompt import OPENING_QUESTIONS
+from interax_live_lecture.themes import (
+    ThemeName,
+    normalize_theme,
+    parse_art_direction,
+    resolve_theme,
 )
 from interax_voice.application import SessionDelegate
 from interax_voice.backend.events import Subscription
@@ -345,7 +362,32 @@ DELETE_TOOL = FunctionSchema(
     },
     required=["pages"],
 )
-LECTURE_TOOLS = [CONTROL_TOOL, ANSWER_TOOL, BOARD_TOOL, DELETE_TOOL]
+CLARIFY_TOOL = FunctionSchema(
+    name="lecture_clarify",
+    description=(
+        "Ask one spoken question before a lesson. Use only for missing learner details, "
+        "before the learner has answered once and only if they did not ask to start directly. "
+        "The system speaks the question, so call silently."
+    ),
+    properties={
+        "topic": {
+            "type": "string",
+            "description": "The lesson topic. Keep the same wording until starting or changing it.",
+        },
+        "missing": {
+            "type": "string",
+            "enum": ["grade", "background", "both"],
+            "description": "Which details the learner has not already supplied.",
+        },
+        "prepare": {
+            "type": "boolean",
+            "description": "False if the learner asked to skip background preparation.",
+        },
+    },
+    required=["topic", "missing", "prepare"],
+)
+
+LECTURE_TOOLS = [CONTROL_TOOL, ANSWER_TOOL, BOARD_TOOL, DELETE_TOOL, CLARIFY_TOOL]
 DELEGATING = {"send_message", "get_task", BOARD_TOOL.name, DELETE_TOOL.name}
 # The model saying it will put something on the board. Said without the call, nothing happens.
 PROMISE = re.compile(
@@ -461,7 +503,8 @@ _BACK = re.compile(rf"{_HESITATION}*我?(?:好了|可以了|行了|回来了|看
 _RESUME_YES = re.compile(rf"{_HESITATION}*(?:好的?|可以|行|接着来)(?:吧|啊|呀)?")
 _RESUME_COMMAND = re.compile(
     rf"(?:{_HESITATION}|那?(?:好吧|好的|好了|好|行吧|行了|行|可以了|可以))*"
-    r"你?(?:继续|接着|往下)(?:讲|说)?(?:吧|啊|呀|哈|了|谢谢)*"
+    r"(?:请|麻烦)?你?(?:继续|接着|往下)(?:讲|说)?"
+    r"(?:(?:这|那)(?:堂|节)课|原来的课|课程)?(?:吧|啊|呀|哈|了|谢谢)*"
 )
 
 
@@ -483,7 +526,10 @@ def spoken_switch_deck(text: str) -> str | None:
 
 _ENGLISH_COMMANDS = {
     "pause": r"pause|stop|hold on|stop talking|wait a second",
-    "resume": r"resume|continue|go on|keep going",
+    "resume": (
+        r"(?:(?:yes|sure|ok(?:ay)?),? (?:please )?)?"
+        r"(?:(?:resume|continue)(?: (?:the|our) (?:lesson|lecture))?|go on|keep going)"
+    ),
     "next": r"(?:(?:go|jump) to (?:the )?)?next(?: page| slide)?|skip(?: this (?:page|slide))?",
     "previous": r"(?:(?:go|jump) to (?:the )?)?previous(?: page| slide)?|(?:go )?back",
     "repeat": r"repeat(?: that| this page)?|explain(?: it| that)? again",
@@ -569,7 +615,11 @@ PAGE_SOURCE_CHARS = 6000
 # The model saying that the lecture begins. On the test site it once answered
 # a request to be taught with these words and no call: nothing had been handed over, no page
 # ever came, and the learner was left waiting for a lecture that was not being made.
-START_PROMISE = re.compile(r"开讲|开始讲|这就讲|马上讲|准备[^。！？]{0,6}课|黑板[^。！？]{0,4}写好")
+START_PROMISE = re.compile(
+    r"开讲|开始讲|这就讲|马上讲|准备[^。！？]{0,6}课|黑板[^。！？]{0,4}写好"
+    r"|\b(?:let['’]s|we['’]ll|I['’]ll) (?:begin|start)\b",
+    re.I,
+)
 COURSE_PROMISE = re.compile(r"开始(?:做|制作|准备)[^。！？；，,]{0,24}(?:课件|讲课)")
 KEEP_START_PROMPT = (
     "你刚才对学习者说要开讲或制作课件，但这一轮没有调用工具，课还不会开始。"
@@ -820,6 +870,13 @@ class _PreparedContext:
 
 
 @dataclass
+class _BoardCall:
+    sequence: int
+    at: float
+    agent: str | None
+
+
+@dataclass
 class _Speech:
     """What is with the TTS right now: a step, or the verdict on a learner's choice."""
 
@@ -842,6 +899,8 @@ class _Speech:
 _LINES = {
     "zh": {
         "pause": PAUSE_LINE,
+        "start_failed": "这次没能开讲，请再试一次。",
+        "start_unknown": "开课请求尚未确认，我先不重复提交。",
         "resume_question": RESUME_QUESTION,
         "redraw_question": REDRAW_QUESTION,
         "stop": STOP_LINE,
@@ -894,6 +953,8 @@ _LINES = {
     },
     "en": {
         "pause": "Let's pause here. Tell me when you're ready to continue.",
+        "start_failed": "I couldn't start the lesson. Please try again.",
+        "start_unknown": "The lesson request is still unconfirmed. I won't send it again.",
         "resume_question": "Shall I continue?",
         "redraw_question": "I couldn't retrieve those notes. Shall I draw them again?",
         "stop": "Let's stop here for today.",
@@ -1009,6 +1070,7 @@ class LectureNarrator(FrameProcessor):
         lectures: Callable[[str], bool] | None = None,
         said: Mapping[tuple[str, str], Sequence[str]] | None = None,
         held: bool = True,
+        playback_wait: Sequence[str] = (),
         remember: Callable[[dict[tuple[str, str], list[str]]], Awaitable[None]] | None = None,
         courses: Sequence[str] = (),
         course_names: Mapping[str, Sequence[str]] | None = None,
@@ -1041,8 +1103,18 @@ class LectureNarrator(FrameProcessor):
         self._busy_contexts: set[tuple[str, str]] = set()
         self._observe_output = observe_output
         self._set_session_context = set_session_context
+        self._retrying_start = False
+        self._opening_task: tuple[str, str] | None = None
+        self.opening_topic: str | None = None
+        self.opening_reply = ""
+        self.opening_retry = False
         # A file the learner uploaded, as (name, text), until a delegation has carried it.
         self._material: tuple[str, str] | None = None
+        # The active main lecture's resolved visual identity, shared with Voice Intent preparation.
+        self._course_theme: ThemeName | None = None
+        self._course_art_direction: dict[str, Any] | None = None
+        self._course_theme_version: int = -1
+        self._course_theme_deck: tuple[str, str | None, str] | None = None
         # The courses the deployment offers, and those of them the learner loaded.
         self._courses: tuple[str, ...] = tuple(courses)
         self._loaded: tuple[str, ...] = ()
@@ -1067,7 +1139,7 @@ class LectureNarrator(FrameProcessor):
         self._formal_call_order = itertools.count(1)
         self._confirmed_formal_order = 0
         self._last_stop_sequence = 0
-        self._formal_selection = False
+        self._formal_selection = bool(said)
         self._formal_updates: dict[tuple[str, str], NarrationUpdated] = {}
         self._main_context: tuple[str, str] | None = None
         self._previous_deck: tuple[str, str] | None = None
@@ -1111,11 +1183,14 @@ class LectureNarrator(FrameProcessor):
         self._deleted_pages: dict[tuple[str, str], set[str]] = {}
         # Some gateways cut every long connection after a few minutes. The page
         # then reconnects by itself, and a lecture that stopped until asked would stop each time.
-        self._rejoin_held = held
-        self._hold = bool(self._resumed) and held
+        self._rejoin_held = bool(playback_wait) or held
+        self._hold = bool(self._resumed) and self._rejoin_held
+        self._restored_question = tuple(playback_wait[1:]) if len(playback_wait) == 4 else ()
+        self._quiz_paused = playback_wait[:1] == ["paused"]
         self._control_sequence = 0
         self._offer_resume = False
-        self._resume_invited = False
+        self._resume_invited = playback_wait[:1] == ["consent"]
+        self._consent_pending = self._resume_invited or playback_wait[:1] == ["interrupted"]
         self._reply_asks_question = False
         self._bot_speaking = self._user_speaking = False
         self._waiting_for_first_output = False
@@ -1133,7 +1208,7 @@ class LectureNarrator(FrameProcessor):
         # A lecture tool was called: what the model said on that round is not to be heard.
         self._flush = False
         self._flush_at = 0.0
-        self._calls = 0
+        self._calls: set[str] = set()
         self._mixed_control_calls: set[str] = set()
         self._await_reply = False
         self._reply_deadline = 0.0
@@ -1180,6 +1255,9 @@ class LectureNarrator(FrameProcessor):
         )
         # A delegation was made and the learner has heard nothing since their turn ended.
         self._delegated_at: float | None = None
+        self._board_call_sequence = 0
+        self._pending_board_calls: dict[str, _BoardCall] = {}
+        self._accepted_board_call: _BoardCall | None = None
         self._bot_spoke = False
         self._state = "idle"
         self._shown = "idle"
@@ -1382,14 +1460,16 @@ class LectureNarrator(FrameProcessor):
             self._set_track_active(track, active)
             if taken_up is not None:
                 track.spoken = taken_up
-                if self._rejoin_held:
+                # A later get_task for the restored deck is a refresh, not a new lesson.
+                if context_id is not None and self._main_context is None:
+                    self._main_context = (update.agent, context_id)
+                if self._hold:
                     await self._set_state("paused")
             elif not (is_main or in_interlude or deletion_only) and (
                 update.data["steps"] or not deleted_ids
             ):
                 self._main_context = (update.agent, context_id) if context_id is not None else None
-                self._lecture_epoch += 1
-                self._live_prepared_contexts.clear()
+                self._reset_lecture_context()
                 self._clear_prepared_invitation()
                 self._redraw_invited = self._pending_redraw_prompt = False
                 await self._leave_other_lectures(key)
@@ -1402,7 +1482,17 @@ class LectureNarrator(FrameProcessor):
             interlude.tracks[key] = track
         had, reached = bool(track.steps), track.reach()
         previous_steps = track.steps
-        new_steps = list(update.data["steps"])
+        # Legacy incremental board replies can carry narration alone. An opening
+        # always needs its HTML, as do current publishers' version-bound steps.
+        if (
+            is_main
+            and key != self._opening_task
+            and "pageDigests" not in update.data
+            and any(other.steps for other in self._active_tracks.values())
+        ):
+            new_steps = list(update.data["steps"])
+        else:
+            new_steps = update.playable_steps()
         spoken_slots = {_step_slot(step) for step in previous_steps if step["id"] in track.spoken}
         if spoken_slots:
             for step in new_steps:
@@ -1442,6 +1532,12 @@ class LectureNarrator(FrameProcessor):
             if len(deck) == 1 or all(other.version for other in deck):
                 current = max(deck, key=lambda other: other.version)
                 self._board_order = [page for page in current.page_order() if page not in known]
+            self._record_course_theme(
+                update.data,
+                deck_key=(track.key[0], track.context_id, track.html_id),
+                version=track.version,
+                deck_max_version=max((other.version for other in deck), default=0),
+            )
         if not in_interlude and self._in_order and self._order_from in self._board_order:
             before = self._board_order[: self._board_order.index(self._order_from)]
             track.spoken.update(step["id"] for step in track.steps if step["pageId"] in before)
@@ -1451,6 +1547,14 @@ class LectureNarrator(FrameProcessor):
                 await self._save_said()
         else:
             await self._refresh_question(track)
+        if self._restored_question and self._restored_question[:2] == key:
+            if question := track.question(self._restored_question[2]):
+                self._restored_question = ()
+                self._hold = self._quiz_paused
+                self._awaiting = (track, question)
+                await self._cue_step(track, question, asked=False)
+                await self._ask(question)
+                await self._set_state("paused" if self._hold else "waiting")
         self._sync_context_state()
         await self._check_what_was_asked(track)
         if not track.left and track.steps and (not had or track.reach() > reached):
@@ -1791,7 +1895,7 @@ class LectureNarrator(FrameProcessor):
             self._asked = None
             self._asked_for_more = self._went_on = False
             if self._asked_of is None:
-                self._delegated_at, self._expect_until = None, 0.0
+                self._clear_board_wait()
             await self._end_interlude(interlude)
             if not aloud:
                 self._lead = None
@@ -1821,7 +1925,7 @@ class LectureNarrator(FrameProcessor):
         self._position = self._view = self._view_id = None
         self._asked = None
         self._asked_for_more = self._went_on = False
-        self._delegated_at, self._expect_until = None, 0.0
+        self._clear_board_wait()
         self._in_order = True
         self._order_from = None
         self._ended_before = False
@@ -2169,11 +2273,24 @@ class LectureNarrator(FrameProcessor):
             if self._prepared_invited == (agent, context_id):
                 self._invited_prepared()
 
+    def playback_wait(self) -> list[str]:
+        """The learner decision that must survive a reconnect, even in playing mode."""
+        if self._awaiting is not None:
+            track, step = self._awaiting
+            return ["paused" if self._hold else "waiting", *track.key, step["id"]]
+        if self._resume_invited:
+            return ["consent"]
+        if self._hold and self._consent_pending:
+            return ["interrupted"]
+        return ["paused"] if self._hold else []
+
     async def _save_said(self) -> None:
         if self._remember is not None:
-            await self._remember(
+            progress = {key: sorted(ids) for key, ids in self._resumed.items()}
+            progress.update(
                 {key: sorted(track.spoken) for key, track in self._tracks.items() if not track.left}
             )
+            await self._remember({} if self._stopped else progress)
 
     async def _leave_other_lectures(self, key: tuple[str, str]) -> None:
         """Keep only the selected Context's deck eligible for playback."""
@@ -2336,6 +2453,12 @@ class LectureNarrator(FrameProcessor):
 
     async def _advance(self) -> None:
         now = self._clock()
+        if (
+            self._retrying_start
+            and now >= self._reply_deadline
+            and not (self._model_busy or self._calls or self._formal_calls)
+        ):
+            self._report_start_failure()
         deletion = self._deletion
         if deletion is not None and deletion.task_id is not None:
             state = self._task_state((deletion.agent, deletion.task_id))
@@ -2452,10 +2575,17 @@ class LectureNarrator(FrameProcessor):
                 for speech in (self._speech, self._ahead)
             ):
                 await self._interrupt()
-            self._delegated_at, self._expect_until, self._stalled_at = None, 0.0, None
+            self._clear_board_wait()
+            self._stalled_at = None
             self._sync_context_state()
             if not self._active_tracks and not self._stopped:
                 await self._set_state("idle")
+        if self._opening_task is not None:
+            key = self._opening_task
+            if self._task_state(key) in REQUIRES_PROCESSING:
+                await self.flush_task_events()
+                if key == self._opening_task and not self._tracks[key].steps:
+                    self._report_start_failure()
         empty_completed = {
             key
             for key, track in self._active_tracks.items()
@@ -2465,7 +2595,8 @@ class LectureNarrator(FrameProcessor):
             for key in empty_completed:
                 self._set_track_active(self._tracks[key], False)
             if not self._active_tracks and not self._formal_calls and asked is None:
-                self._delegated_at, self._expect_until, self._stalled_at = None, 0.0, None
+                self._clear_board_wait()
+                self._stalled_at = None
             self._sync_context_state()
         if self._written and self._written[0] and not self._is_writing_courseware():
             await self._publish_courseware(outline=False)
@@ -2475,7 +2606,7 @@ class LectureNarrator(FrameProcessor):
             if status in {"failed", "canceled", "rejected"}:
                 self._asked = None
                 self._asked_for_more = self._went_on = False
-                self._delegated_at, self._expect_until = None, 0.0
+                self._clear_board_wait()
                 produced = track is not None and any(
                     _turn(step) > asked.reach and (not asked.change or step["pageId"] == asked.page)
                     for step in track.steps
@@ -2494,7 +2625,7 @@ class LectureNarrator(FrameProcessor):
                 else:
                     self._asked = None
                     self._asked_for_more = self._went_on = False
-                    self._delegated_at, self._expect_until = None, 0.0
+                    self._clear_board_wait()
             elif track is not None and track.complete and asked.resume_from_pause:
                 # The final narration can arrive before the Task's terminal status.
                 if not any(_turn(step) > asked.reach for step in track.steps):
@@ -2531,6 +2662,8 @@ class LectureNarrator(FrameProcessor):
         ):
             # Asked for, accepted, and silent so far: say that it is on its way.
             self._delegated_at = None
+            self._pending_board_calls.clear()
+            self._accepted_board_call = None
             await self._speak(
                 self._lines["on_its_way"] if self._asked_for_more else next(self._wait_lines)
             )
@@ -2546,6 +2679,8 @@ class LectureNarrator(FrameProcessor):
         ):
             # A new lecture, announced by the model, whose first page is not there yet.
             self._delegated_at = None
+            self._pending_board_calls.clear()
+            self._accepted_board_call = None
             await self._speak(self._lines["board"])
             return
         quiet = not (self._user_speaking or self._model_busy or self._calls)
@@ -2604,6 +2739,7 @@ class LectureNarrator(FrameProcessor):
             ):
                 self._offer_resume = False
                 self._resume_invited = True
+                await self._save_said()
                 await self._speak(self._lines["resume_question"])
             else:
                 self._offer_resume = self._hold = False
@@ -2641,8 +2777,14 @@ class LectureNarrator(FrameProcessor):
                 self._stalled_at = float("inf")
                 await self._speak(self._lines["stall"])
             return
-        self._delegated_at = self._stalled_at = None
         track, step = picked
+        if self._opening_task == track.key:
+            # Cancelling the tool wait leaves the backend selection in flight.
+            if self._newer_selection_pending(self._confirmed_formal_order):
+                return
+            self._opening_task = None
+        self._clear_board_wait()
+        self._stalled_at = None
         if self._suspended_question == (track, step["id"]):
             if self._asked is not None:
                 return
@@ -2808,7 +2950,7 @@ class LectureNarrator(FrameProcessor):
         self._discard_interlude(interlude)
         if self._speech is not None and self._speech.track.key in interlude.tracks:
             await self._interrupt()
-        self._delegated_at, self._expect_until = None, 0.0
+        self._clear_board_wait()
         if (
             self._stopped
             or interlude.resume_track.left
@@ -2895,6 +3037,7 @@ class LectureNarrator(FrameProcessor):
             await self._ask(current)
             self._nudge_at = now + NUDGE_AFTER_S
             await self._set_state("waiting")
+            await self._save_said()
             return
         track.spoken.add(step["id"])
         track.heard.pop(step["id"], None)
@@ -3029,6 +3172,7 @@ class LectureNarrator(FrameProcessor):
                 self._suspended_question = None
             self._queued_option = None
             await self._set_state("playing")
+            await self._save_said()
         said = str(verdict.get("say", "")) or (
             self._lines["right"] if verdict.get("right") else self._lines["wrong"]
         )
@@ -3089,7 +3233,22 @@ class LectureNarrator(FrameProcessor):
         self._redraw_invited = self._pending_redraw_prompt = False
         if action not in ACTIONS:
             return {"status": "error", "reason": "action is one of " + ", ".join(ACTIONS)}
+        if action == "stop":
+            self.clear_opening()
+            self._opening_task = None
+            self._line = None
+            if not self._tracks and self._formal_calls:
+                self._control_sequence += 1
+                self._last_stop_sequence = self._control_sequence
+                self._stopped = True
+                self._clear_board_wait()
+                return {"status": "ok", "action": action}
         if not self._tracks:
+            if action == "pause" and self._formal_calls:
+                self._control_sequence += 1
+                self._hold = True
+                await self._set_state("paused")
+                return {"status": "ok", "action": action}
             return {"status": "ignored", "reason": "No lecture is being narrated."}
         if action == "switch":
             decks = self._decks()
@@ -3117,10 +3276,12 @@ class LectureNarrator(FrameProcessor):
             page = track.pages()[-1] if track.steps else ""
         target: tuple[_Track, str, str] | None = None
         shown = self._pages()
-        viewed = self._viewed() if aloud else None
+        # Skipping the question advances from where the narration is waiting.
+        use_view = aloud and not (action == "next" and self._awaiting is not None)
+        viewed = self._viewed() if use_view else None
         if viewed is not None:
             viewed = self._page_identified((viewed[0].html_id, viewed[1]), shown)
-        if aloud and action in VIEW_STEPS and self._view_id is not None and viewed is None:
+        if use_view and action in VIEW_STEPS and self._view_id is not None and viewed is None:
             return {"status": "error", "reason": "The selected page has no narration."}
         selected_id = page_id if action in {"goto", "repeat"} else None
         if selected_id is not None:
@@ -3199,7 +3360,7 @@ class LectureNarrator(FrameProcessor):
                 or (target is not None and target[0].key not in interlude.tracks)
             ):
                 self._discard_interlude(interlude)
-                self._delegated_at, self._expect_until = None, 0.0
+                self._clear_board_wait()
             else:
                 interlude.control_sequence = self._control_sequence
                 if action == "pause":
@@ -3209,7 +3370,7 @@ class LectureNarrator(FrameProcessor):
         self._asked = None
         self._asked_for_more = self._went_on = False
         if self._asked_of is None:
-            self._delegated_at, self._expect_until = None, 0.0
+            self._clear_board_wait()
         if action != "pause":
             self._stopped = action == "stop"
         if action not in {"pause", "resume"}:
@@ -3233,8 +3394,7 @@ class LectureNarrator(FrameProcessor):
             if not aloud and was_cut:
                 lead = next(self._bridges)
         elif action == "stop":
-            self._lecture_epoch += 1
-            self._live_prepared_contexts.clear()
+            self._reset_lecture_context()
             self._last_stop_sequence = self._control_sequence
             self._discard_deletion()
             self._hold = False
@@ -3319,10 +3479,10 @@ class LectureNarrator(FrameProcessor):
                 if action == "previous" and index == 0 and aloud:
                     lead = self._lines["repeat"]
             if self._awaiting is not None and self._awaiting[1]["pageId"] == page:
-                self._awaiting = None
+                self._awaiting = self._due = self._queued_option = self._nudge_at = None
             self._hold = False
         now = self._clock()
-        self._offer_resume = self._resume_invited = False
+        self._offer_resume = self._resume_invited = self._consent_pending = False
         if action != "pause":
             self._interjected = False
         self._lead = lead
@@ -3350,12 +3510,21 @@ class LectureNarrator(FrameProcessor):
         """Check the model's reply to the learner for a promise about the board that came
         without the call. Once per learner turn the model is asked to make it or to let it be."""
         said = self._assistant_model_reply.get()
+        if self._retrying_start and not message.interrupted and not self._formal_calls:
+            self._report_start_failure()
+            return
         if not said:
             return
         if not message.interrupted:
             self._reply_asks_question = said.endswith(("？", "?"))
         unchecked, self._reply_unchecked = self._reply_unchecked, False
-        if not unchecked or self._delegated or self._acted or message.interrupted:
+        if (
+            not unchecked
+            or self._formal_calls
+            or self._delegated
+            or self._acted
+            or message.interrupted
+        ):
             return
         elif (self._offer_resume or (self._state == "playing" and not self._hold)) and (
             LEAVING_OFF.search(said)
@@ -3375,6 +3544,7 @@ class LectureNarrator(FrameProcessor):
             prompt = self._lines["keep_start_prompt"] if handing_over else None
         if prompt is None:
             return
+        self._retrying_start = prompt == self._lines["keep_start_prompt"]
         logger.warning("The model promised a lecture or something on the board without the call")
         # The lecture waits for the model's answer, as it does after a learner's turn.
         self._await_reply, self._reply_deadline = True, self._clock() + REPLY_WAIT_S
@@ -3415,28 +3585,33 @@ class LectureNarrator(FrameProcessor):
     async def take_courses(self, courses: Any) -> None:
         """Keep the courses the learner loaded, of those offered, for every lecture request,
         and tell the model what is in them."""
-        if self._language == "en":
-            if self._set_session_context is not None:
-                self._set_session_context(
-                    "courses", "Use original English diagrams. No course clips are loaded."
-                )
-            return
         chosen = courses if isinstance(courses, list) else []
         loaded = tuple(course for course in self._courses if course in chosen)
         changed = loaded != self._loaded
         self._loaded = loaded
         if self._set_session_context is not None:
-            selected = "；".join(
-                f"{self._course_titles[course]}（{course}）"
+            selected = (", ".join if self._language == "en" else "；".join)(
+                (
+                    f"{self._course_titles[course]} ({course})"
+                    if self._language == "en"
+                    else f"{self._course_titles[course]}（{course}）"
+                )
                 if course in self._course_titles
                 else course
                 for course in loaded
             )
-            summary = (
-                f"已启用内置课程动画：{selected}"
-                if selected
-                else "未启用内置课程动画，不依赖预设课程片段"
-            )
+            if self._language == "en":
+                summary = (
+                    f"Loaded course materials: {selected}"
+                    if selected
+                    else "No course materials loaded."
+                )
+            else:
+                summary = (
+                    f"已启用内置课程动画：{selected}"
+                    if selected
+                    else "未启用内置课程动画，不依赖预设课程片段"
+                )
             self._set_session_context("courses", summary)
         names = [name for course in loaded for name in self._course_names.get(course, ())]
         if changed and names:
@@ -3444,19 +3619,134 @@ class LectureNarrator(FrameProcessor):
             await self._user_aggregator.queue_frame(
                 LLMMessagesAppendFrame(
                     messages=[
-                        {"role": "developer", "content": COURSES_PROMPT.format(names=listed_names)}
+                        {
+                            "role": "developer",
+                            "content": (
+                                "The learner loaded course materials on these topics: "
+                                f"{listed_names}. Speech recognition may mishear English names "
+                                "and technical terms. If a spoken name sounds like one of these, "
+                                "use the matching course topic in the handoff. Ask if ambiguous. "
+                                "Do not read this list aloud."
+                                if self._language == "en"
+                                else COURSES_PROMPT.format(names=listed_names)
+                            ),
+                        }
                     ],
                     run_llm=False,
                 )
             )
 
-    def attachment(self, *, context_id: str = "", task_id: str = "") -> str | None:
-        """Attach course markers, and consume uploaded material only for new work."""
+    def _reset_lecture_context(self) -> None:
+        self._lecture_epoch += 1
+        self._live_prepared_contexts.clear()
+        self._course_theme_version = -1
+        self._course_theme_deck = None
+        if self._course_theme is not None or self._course_art_direction is not None:
+            self._course_theme = self._course_art_direction = None
+            if self._set_session_context is not None:
+                self._set_session_context("theme", None)
+
+    def _record_course_theme(
+        self,
+        data: Mapping[str, Any],
+        *,
+        deck_key: tuple[str, str | None, str] | None = None,
+        version: int = 0,
+        deck_max_version: int = 0,
+    ) -> None:
+        if (
+            deck_key is not None
+            and self._course_theme_deck is not None
+            and self._course_theme_deck != deck_key
+        ):
+            self._course_theme_version = -1
+            self._course_theme_deck = deck_key
+        if version < self._course_theme_version or version < deck_max_version:
+            return
+        art = parse_art_direction(data.get("courseArtDirection"))
+        theme = None if art is not None else normalize_theme(data.get("courseTheme"))
+        if art is None and theme is None:
+            pages = data.get("pages")
+            if isinstance(pages, list):
+                for page in reversed(pages):
+                    if not isinstance(page, dict):
+                        continue
+                    raw_source = page.get("source")
+                    if not isinstance(raw_source, str):
+                        continue
+                    for line in raw_source.splitlines():
+                        try:
+                            record = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(record, dict):
+                            continue
+                        raw_art = (
+                            record.get("art_direction")
+                            if "art_direction" in record
+                            else record.get("design")
+                        )
+                        art = parse_art_direction(raw_art)
+                        if art is not None:
+                            break
+                        theme = normalize_theme(record.get("theme"))
+                        if theme is None and isinstance(record.get("learner"), dict):
+                            learner = record["learner"]
+                            learner_art = (
+                                learner.get("art_direction")
+                                if "art_direction" in learner
+                                else learner.get("design")
+                            )
+                            art = parse_art_direction(learner_art)
+                            if art is None:
+                                theme = resolve_theme(
+                                    learner.get("theme"), style=learner.get("style")
+                                )
+                        if art is not None or theme is not None:
+                            break
+                    if art is not None or theme is not None:
+                        break
+        if art is None and theme is None:
+            return
+        self._course_theme_version = version
+        if deck_key is not None:
+            self._course_theme_deck = deck_key
+        if art is not None:
+            art_dict = art.model_dump(mode="json")
+            if art_dict == self._course_art_direction and self._course_theme is None:
+                return
+            self._course_art_direction = art_dict
+            self._course_theme = None
+            if self._set_session_context is not None:
+                marker = designed(art_dict).strip()
+                self._set_session_context(
+                    "theme",
+                    f"当前主课定制视觉画风：{art.name}（{art.mode} 模式）。预备【简短补充】时若"
+                    f"学习者未要求换风格，请原样附带 {marker} 以继承原课视觉画风。",
+                )
+            return
+        if theme == self._course_theme and self._course_art_direction is None:
+            return
+        self._course_theme = theme
+        self._course_art_direction = None
+        if self._set_session_context is not None and theme is not None:
+            self._set_session_context(
+                "theme",
+                f"当前主课视觉主题：{theme}。预备【简短补充】时若学习者未要求换风格，"
+                f"请原样附带 {THEME_OPENS}{theme}{THEME_CLOSES} 以继承原课主题。",
+            )
+
+    def attachment(self, *, context_id: str = "", task_id: str = "") -> str:
+        """Mark the tutor's delegation and attach course material for new work."""
         material = self.material() if not (context_id or task_id) else None
-        return (self.course_attachment() or "") + (material or "") or None
+        opening = f"\n{START_LESSON}"
+        if self.opening_reply:
+            label = "Learner's reply" if self._language == "en" else "学习者的原话"
+            opening += f"\n{label}: {json.dumps(self.opening_reply, ensure_ascii=False)}"
+        return opening + (self.course_attachment() or "") + (material or "")
 
     def course_attachment(self) -> str | None:
-        return listed(self._loaded) if self._courses and self._language == "zh" else None
+        return listed(self._loaded) if self._courses else None
 
     def material(self) -> str | None:
         """The uploaded material as it follows a delegation's words; given once."""
@@ -3667,13 +3957,116 @@ class LectureNarrator(FrameProcessor):
         )
         return True
 
+    async def _retire_pending_opening(self) -> None:
+        """Withdraw an unheard lesson without discarding playback already in progress."""
+        if self._opening_task is None:
+            return
+        self._abandon_task(self._opening_task)
+        self._set_track_active(self._tracks[self._opening_task], False)
+        self._opening_task = self._main_context = None
+        self._sync_context_state()
+        await self._save_said()
+
+    def _report_start_failure(self, *, unknown: bool = False) -> None:
+        self.clear_opening()
+        self._opening_task = None
+        self._clear_board_wait()
+        self._await_reply = self._reply_unchecked = False
+        self._line = self._lines["start_unknown" if unknown else "start_failed"]
+        self._line_context = None
+        self._line_at = self._clock()
+
+    def clear_opening(self) -> None:
+        self._retrying_start = False
+        self.opening_reply = ""
+        if self.opening_topic is not None:
+            self.opening_topic = None
+            if self._set_session_context is not None:
+                self._set_session_context("lecture_opening", None)
+
+    async def on_opening_reply(
+        self, aggregator: FrameProcessor, message: UserTurnMessageAddedMessage
+    ) -> None:
+        self.opening_retry = False
+        if self._consent_pending and self.plain_command(message.content) == "resume":
+            self._consent_pending = False
+        self.opening_reply = message.content if self.opening_topic is not None else ""
+        if self.opening_reply and self._set_session_context is not None:
+            self._set_session_context("lecture_opening", None)
+
+    async def clarify_opening(self, params: FunctionCallParams) -> None:
+        topic = params.arguments.get("topic")
+        missing = params.arguments.get("missing")
+        prepare = params.arguments.get("prepare")
+        if (
+            not isinstance(topic, str)
+            or not (topic := " ".join(topic.split()))
+            or len(topic) > 200
+            or not isinstance(missing, str)
+            or missing not in OPENING_QUESTIONS[self._language]
+            or type(prepare) is not bool
+        ):
+            await params.result_callback(
+                {"status": "error", "reason": "Invalid lesson clarification"}
+            )
+            return
+        if self.opening_topic == topic.casefold():
+            should_retry = bool(self.opening_reply) and not self.opening_retry
+            self.opening_retry = self.opening_retry or should_retry
+            await params.result_callback(
+                {
+                    "status": "already_asked",
+                    "topic": topic,
+                    "next": (
+                        "Start the lesson using the latest reply. Leave other details unknown."
+                        if bool(self.opening_reply)
+                        else "Wait for the learner's reply."
+                    ),
+                },
+                properties=FunctionCallResultProperties(run_llm=should_retry),
+            )
+            return
+
+        # A different lesson is being discussed. Neither an old receipt nor an
+        # opening that was accepted but has not started can answer this question.
+        self._confirmed_formal_order = next(self._formal_call_order)
+        self._formal_selection = True
+        self._retrying_start = False
+        self._clear_board_wait()
+        await self._retire_pending_opening()
+        self.opening_topic = topic.casefold()
+        self.opening_reply = ""
+        self._acted = True
+        if self._set_session_context is not None:
+            self._set_session_context("lecture_opening", topic if prepare else None)
+        question = OPENING_QUESTIONS[self._language][missing]
+        await self._speak(question)
+        await params.result_callback(
+            {"status": "asked", "topic": topic, "question": question},
+            properties=FunctionCallResultProperties(run_llm=False),
+        )
+
     async def handle_tool(self, params: FunctionCallParams) -> None:
         """Model tool callback. The system does the speaking, so no further model round."""
+        if params.function_name == CLARIFY_TOOL.name:
+            await self.clarify_opening(params)
+            return
         if params.function_name == DELETE_TOOL.name:
             await self._delete_pages(params)
             return
         if params.function_name == BOARD_TOOL.name:
             await self._board(params)
+            return
+        if (
+            params.function_name == CONTROL_TOOL.name
+            and params.arguments.get("action") == "resume"
+            and self._hold
+            and self._consent_pending
+        ):
+            await params.result_callback(
+                {"status": "ignored", "reason": "Wait for the learner to ask to continue."},
+                properties=FunctionCallResultProperties(run_llm=False),
+            )
             return
         # A global interruption would cancel the other tools and their spoken results.
         flush_words = params.tool_call_id not in self._mixed_control_calls
@@ -3967,6 +4360,11 @@ class LectureNarrator(FrameProcessor):
             key=lambda report: report.order,
             default=None,
         )
+        if prepared is not None and prepared.kind == "opening_example":
+            await params.result_callback(
+                {"status": "error", "reason": "A private example cannot be played separately."}
+            )
+            return
         prepared_agent = prepared.agent if prepared is not None else track.key[0]
         if target_task is not None:
             key = (prepared_agent, target_task)
@@ -4081,7 +4479,7 @@ class LectureNarrator(FrameProcessor):
                     await self._on_narration(pending_update)
             elif isinstance(result, dict) and result.get("request_id"):
                 if self._control_sequence == control_sequence:
-                    self._delegated_at, self._expect_until = None, 0.0
+                    self._clear_board_wait()
                 result = unconfirmed_board_result(result, self._language)
             await params.result_callback(result, properties=properties)
 
@@ -4198,6 +4596,11 @@ class LectureNarrator(FrameProcessor):
         if task_id is not None:
             arguments["task_id"] = task_id
         if method == "send_message":
+            if context_id is None and THEME_OPENS not in message and DESIGN_OPENS not in message:
+                if self._course_art_direction is not None:
+                    message = message + designed(self._course_art_direction)
+                elif self._course_theme is not None:
+                    message = message + themed(self._course_theme)
             arguments["message"] = message
 
         reported = False
@@ -4296,8 +4699,12 @@ class LectureNarrator(FrameProcessor):
 
     def begin_task_call(self, method: str, call_id: str) -> None:
         if method in {"send_message", "get_task"}:
+            self._retrying_start = self._reply_unchecked = False
             self._formal_selection = True
             self._formal_calls[call_id] = (self._control_sequence, next(self._formal_call_order))
+
+    def _newer_selection_pending(self, order: int) -> bool:
+        return any(pending > order for _, pending in self._formal_calls.values())
 
     async def complete_task_call(
         self,
@@ -4308,6 +4715,10 @@ class LectureNarrator(FrameProcessor):
         """Activate a successful direct delegation before deciding whether it owns speech."""
         await self.flush_task_events()
         selection = self._formal_calls.pop(call_id, None)
+        # A newer selection takes precedence even while its receipt is pending.
+        # An older pending call must not suppress the latest failure or uncertainty.
+        if selection is not None and self._newer_selection_pending(selection[1]):
+            return
         agent, task_id, context_id = (
             result.get("agent"),
             result.get("task_id"),
@@ -4322,6 +4733,18 @@ class LectureNarrator(FrameProcessor):
         ):
             if not self._formal_calls:
                 self._formal_updates.clear()
+            if (
+                selection is not None
+                and selection[0] >= self._last_stop_sequence
+                and selection[1] > self._confirmed_formal_order
+                and (self._lectures is None or isinstance(agent, str) and self._lectures(agent))
+                and (method == "send_message" or not self._active_tracks)
+            ):
+                self._confirmed_formal_order = selection[1]
+                await self._retire_pending_opening()
+                self._report_start_failure(
+                    unknown=result.get("task_state") not in UNPLAYABLE_TASK_STATES
+                )
             return
         key = (agent, task_id)
         context = (agent, context_id)
@@ -4338,6 +4761,12 @@ class LectureNarrator(FrameProcessor):
                 ):
                     self._abandon_task(key)
                 return
+        preparation = self._prepared.get(context)
+        if method == "get_task" and preparation is not None:
+            report = preparation.tasks.get(task_id)
+            if report is not None and report.kind == "opening_example":
+                self._report_start_failure()
+                return
         if interlude is not None:
             pending = interlude.pending.pop(key, None)
             if pending is not None and (update is None or pending.revision > update.revision):
@@ -4351,6 +4780,7 @@ class LectureNarrator(FrameProcessor):
             return
         if selection is not None:
             self._confirmed_formal_order = selection[1]
+        self.clear_opening()
         continues_main = (
             context == self._main_context
             and interlude is None
@@ -4374,14 +4804,18 @@ class LectureNarrator(FrameProcessor):
                 complete=result.get("task_state") == "completed",
             )
         self._set_track_active(track, True)
+        hold_opening = (
+            self._hold and selection is not None and selection[0] < self._control_sequence
+        )
         self._main_context = context
-        self._lecture_epoch += 1
-        self._live_prepared_contexts.clear()
+        self._opening_task = key if not track.steps else None
+        self._reset_lecture_context()
         self._clear_prepared_invitation()
         self._redraw_invited = self._pending_redraw_prompt = False
         self._control_sequence += 1
         await self._leave_other_lectures(key)
-        self._hold = self._offer_resume = self._resume_invited = False
+        self._hold = hold_opening
+        self._offer_resume = self._resume_invited = False
         self._stopped = self._in_order = False
         self._order_from = self._thread = self._lead = None
         self._position = self._view = self._view_id = None
@@ -4389,7 +4823,9 @@ class LectureNarrator(FrameProcessor):
         self._asked = None
         self._asked_for_more = self._went_on = False
         self._board_order = list(track.page_order())
-        await self._set_state("playing" if track.steps else "idle")
+        await self._set_state("paused" if self._hold else "playing" if track.steps else "idle")
+        if hold_opening:
+            await self._save_said()
         if update is not None:
             await self._on_narration(update)
         if track.html_id:
@@ -4443,11 +4879,19 @@ class LectureNarrator(FrameProcessor):
             self._model_reply_parts = None
             self._mixed_control_calls.clear()
 
+    def _clear_board_wait(self) -> None:
+        self._pending_board_calls.clear()
+        self._accepted_board_call = None
+        self._delegated_at, self._expect_until = None, 0.0
+
     def _lecture_coming(self) -> bool:
         """Whether what was last delegated can come back as a lecture."""
-        if self._asked_of is None or self._lectures is None:
+        return self._can_lecture(self._asked_of)
+
+    def _can_lecture(self, agent: str | None) -> bool:
+        if agent is None or self._lectures is None:
             return True
-        return self._lectures(self._asked_of)
+        return self._lectures(agent)
 
     def _pause(self, usual: float) -> float:
         """How long to leave after the model's words before the lecture speaks.
@@ -4569,8 +5013,10 @@ class LectureNarrator(FrameProcessor):
                 self._not_before = max(self._not_before, now + self._pause(RESUME_QUIET_S))
         elif isinstance(frame, UserStartedSpeakingFrame):
             self._user_speaking = True
+            self._retrying_start = False
             if self._state == "playing" and not self._hold:
-                self._hold = self._offer_resume = True
+                self._hold = self._offer_resume = self._consent_pending = True
+                await self._save_said()
             if self._prepared_invited is None:
                 self._prepared_invited_was_resume = False
             self._reply_asks_question = False
@@ -4606,7 +5052,9 @@ class LectureNarrator(FrameProcessor):
                 self._unduck_at = now + UNDUCK_AFTER_S
         elif isinstance(frame, LLMFullResponseStartFrame):
             self._prepared_invited = None
-            self._resume_invited = False
+            if self._resume_invited:
+                self._resume_invited = False
+                await self._save_said()
             self._redraw_invited = self._pending_redraw_prompt = False
             self._pending_replies.add(frame.id)
             self._output_replies.append(frame.id)
@@ -4623,7 +5071,7 @@ class LectureNarrator(FrameProcessor):
                 self._reply_asks_question = said.endswith(("？", "?"))
             self._not_before = max(self._not_before, now + self._pause(REPLY_SETTLE_S))
         elif isinstance(frame, FunctionCallsStartedFrame):
-            self._calls += len(frame.function_calls)
+            self._calls.update(call.tool_call_id for call in frame.function_calls)
             self._acted = True
             handed = [
                 call
@@ -4634,16 +5082,66 @@ class LectureNarrator(FrameProcessor):
                     or invalid_board_identifier(call.arguments or {}) is None
                 )
             ]
-            if handed and handed[-1].function_name in {"send_message", BOARD_TOOL.name}:
+            wait_agents = {
+                call.tool_call_id: (
+                    None
+                    if call.function_name == BOARD_TOOL.name
+                    else str((call.arguments or {}).get("agent") or "")
+                )
+                for call in handed
+                if call.function_name in {"send_message", BOARD_TOOL.name}
+            }
+            # Rank board-capable agents higher within a batch, then retain that order
+            # as parallel calls settle.
+            ordered_agents = sorted(
+                wait_agents.items(), key=lambda call: self._can_lecture(call[1])
+            )
+            for call_id, agent in ordered_agents:
+                self._board_call_sequence += 1
+                self._pending_board_calls[call_id] = _BoardCall(
+                    sequence=self._board_call_sequence, at=now, agent=agent
+                )
+            if handed and handed[-1].tool_call_id in wait_agents:
+                latest = self._pending_board_calls[ordered_agents[-1][0]]
                 self._delegated = True
                 self._expect_until = now + FOLLOW_UP_WAIT_S
-                self._delegated_at = now
-                # More on the board is a lecture for certain; anything else depends on whom.
-                asked = dict(handed[-1].arguments or {}).get("agent")
-                board = handed[-1].function_name == BOARD_TOOL.name
-                self._asked_of = None if board else str(asked or "")
+                self._delegated_at, self._asked_of = latest.at, latest.agent
         elif isinstance(frame, (FunctionCallResultFrame, FunctionCallCancelFrame)):
-            self._calls = max(0, self._calls - 1)
+            is_final = (
+                isinstance(frame, FunctionCallCancelFrame)
+                or frame.properties is None
+                or frame.properties.is_final
+            )
+            if is_final:
+                self._calls.discard(frame.tool_call_id)
+                request = self._pending_board_calls.pop(frame.tool_call_id, None)
+                if request is not None and self._delegated_at is not None:
+                    accepted = (
+                        isinstance(frame, FunctionCallResultFrame)
+                        and isinstance(frame.result, dict)
+                        and (
+                            frame.result.get("status") == "accepted"
+                            or (
+                                frame.function_name == BOARD_TOOL.name
+                                and frame.result.get("status") == "result"
+                            )
+                        )
+                    )
+                    if accepted:
+                        previous = self._accepted_board_call
+                        if previous is None or request.sequence > previous.sequence:
+                            self._accepted_board_call = request
+                    else:
+                        remaining = list(self._pending_board_calls.values())
+                        if self._accepted_board_call is not None:
+                            remaining.append(self._accepted_board_call)
+                        if remaining:
+                            latest = max(remaining, key=lambda call: call.sequence)
+                            self._delegated_at, self._asked_of = latest.at, latest.agent
+                            self._expect_until = self._delegated_at + FOLLOW_UP_WAIT_S
+                        else:
+                            self._delegated = False
+                            self._clear_board_wait()
             if (
                 not self._calls
                 and not self._pending_replies

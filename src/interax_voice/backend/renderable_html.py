@@ -77,7 +77,7 @@ def model_reference(artifact: dict[str, Any]) -> list[Any]:
     return [
         {
             "htmlId": data["htmlId"],
-            "htmlVersion": data["htmlVersion"],
+            "htmlVersion": int(data["htmlVersion"]),
             "pages": [{"id": p["id"], "title": p["title"]} for p in data["pages"]],
         }
     ]

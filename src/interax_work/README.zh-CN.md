@@ -19,6 +19,6 @@
 - `components.py`、`component_runtime.js`：固定画布、隔离组件 iframe、增量渲染、焦点与组件事件转发。宿主发来的 `interax-component-event` 会转给页面内全部组件，并在组件重新加载时重放最新值；组件发出的事件除了转给其他组件，也带上 `pageId` 转给宿主。
 - `harness/`：Session 队列、持久历史、HTTP、quick 请求与目录发现。
 - `mcp/`、`memory/`、`sandbox/`、`tracing/`、`util/`、`run_internal/`：迁移运行时与工具支持模块。
-- `tools_extra.py`：通用外部工具适配，提供天气查询、研究工具、动画 Remotion 渲染，以及 `web_search` / `web_fetch` 适配。
+- `tools_extra.py`：通用外部工具适配，提供天气查询、研究工具，以及 `web_search` / `web_fetch` 适配。
 - `web_tools.py`：DeepSeek 官方 Search / Fetch 客户端与 `web_search`、`web_fetch` 函数工具。
 - `__init__.py`：公开 API 汇总。

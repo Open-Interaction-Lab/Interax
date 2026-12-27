@@ -311,3 +311,154 @@ def test_renderboard_rejects_blank_abstracts() -> None:
             content="x",
             abstract="   ",
         )
+
+
+def test_renderboard_visibility_actions_enforce_expected_revision(tmp_path: Path) -> None:
+    agent = StreamingAgent(name="vis-rev", workspace_parent=tmp_path)
+    board = internal_renderboard(agent)
+    board.apply(
+        RenderboardOperation(
+            action="create_item",
+            pageid=0,
+            item_id="panel",
+            content="<p>v0</p>",
+            hidden=True,
+        )
+    )
+    board.apply(
+        RenderboardOperation(
+            action="show_item",
+            pageid=0,
+            item_id="panel",
+            expected_revision=0,
+        )
+    )
+    assert board.state.items[0].hidden is False
+
+    board.apply(
+        RenderboardOperation(
+            action="update_item",
+            pageid=0,
+            item_id="panel",
+            content="<p>v1</p>",
+            hidden=True,
+            expected_revision=0,
+        )
+    )
+    assert board.state.items[0].active_revision == 1
+    assert board.state.items[0].hidden is True
+
+    with pytest.raises(ValueError, match="Edit conflict"):
+        board.apply(
+            RenderboardOperation(
+                action="show_item",
+                pageid=0,
+                item_id="panel",
+                expected_revision=0,
+            )
+        )
+    assert board.state.items[0].hidden is True
+
+    board.apply(
+        RenderboardOperation(
+            action="show_item",
+            pageid=0,
+            item_id="panel",
+            expected_revision=1,
+        )
+    )
+    assert board.state.items[0].hidden is False
+
+    with pytest.raises(ValueError, match="Edit conflict"):
+        board.apply(
+            RenderboardOperation(
+                action="hide_item",
+                pageid=0,
+                item_id="panel",
+                expected_revision=0,
+            )
+        )
+    assert board.state.items[0].hidden is False
+
+
+def test_renderboard_apply_enforces_expected_peer_states_atomically(tmp_path: Path) -> None:
+    agent = StreamingAgent(name="peer-precond", workspace_parent=tmp_path)
+    board = internal_renderboard(agent)
+    board.apply(
+        RenderboardOperation(
+            action="create_item",
+            pageid=0,
+            item_id="base",
+            content="<p>base-v0</p>",
+        )
+    )
+    board.apply(
+        RenderboardOperation(
+            action="create_item",
+            pageid=0,
+            item_id="overlay",
+            content="<p>overlay-v0</p>",
+            hidden=True,
+        )
+    )
+
+    # Matching peer state succeeds.
+    board.apply(
+        RenderboardOperation(
+            action="update_item",
+            pageid=0,
+            item_id="base",
+            content="<p>base-v1</p>",
+            expected_revision=0,
+        ),
+        expected_peer_states={(0, "overlay"): (0, True)},
+    )
+    base = next(entry for entry in board.state.items if entry.item_id == "base")
+    assert base.active_revision == 1
+
+    # Peer revision or visibility drift atomically rejects the update without mutating target.
+    board.apply(
+        RenderboardOperation(
+            action="update_item",
+            pageid=0,
+            item_id="overlay",
+            content="<p>overlay-v1</p>",
+            hidden=False,
+        )
+    )
+    with pytest.raises(ValueError, match="Edit conflict"):
+        board.apply(
+            RenderboardOperation(
+                action="update_item",
+                pageid=0,
+                item_id="base",
+                content="<p>base-stale-marker</p>",
+                expected_revision=1,
+            ),
+            expected_peer_states={(0, "overlay"): (0, True)},
+        )
+    with pytest.raises(ValueError, match="Edit conflict"):
+        board.apply(
+            RenderboardOperation(
+                action="update_item",
+                pageid=0,
+                item_id="base",
+                content="<p>base-stale-vis</p>",
+                expected_revision=1,
+            ),
+            expected_peer_states={(0, "overlay"): (1, True)},
+        )
+    with pytest.raises(ValueError, match="Edit conflict"):
+        board.apply(
+            RenderboardOperation(
+                action="update_item",
+                pageid=0,
+                item_id="base",
+                content="<p>base-missing-peer</p>",
+                expected_revision=1,
+            ),
+            expected_peer_states={(0, "nonexistent"): (0, False)},
+        )
+    base_after = next(entry for entry in board.state.items if entry.item_id == "base")
+    assert base_after.active_revision == 1
+    assert (agent.workspace_root / base_after.html_path).read_text() == "<p>base-v1</p>"

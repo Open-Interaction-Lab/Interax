@@ -1,0 +1,762 @@
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Recursion: Tower of Hanoi · CS1501</title>
+<style>/* CS1501 动画知识库 · 设计令牌 (Design Tokens)
+   风格方向：Swiss/编辑式技术风 —— 克制网格、强字阶对比、单一语义强调色 + 内存/代码语义色。
+   所有动画统一引用本文件，禁止在单个动画里硬编码调色板/字阶/间距。 */
+
+:root {
+  /* —— 表面与文字 —— */
+  --color-bg: oklch(98.5% 0.004 250);
+  --color-surface: oklch(100% 0 0);
+  --color-surface-2: oklch(96.5% 0.006 250);
+  --color-surface-sunken: oklch(94% 0.008 250);
+  --color-border: oklch(90% 0.01 250);
+  --color-border-strong: oklch(80% 0.02 250);
+  --color-text: oklch(22% 0.02 260);
+  --color-text-soft: oklch(45% 0.02 260);
+  --color-text-faint: oklch(62% 0.015 260);
+
+  /* —— 语义色 —— */
+  --color-accent: oklch(58% 0.19 260);          /* 主强调：当前焦点 / 激活 */
+  --color-accent-soft: oklch(93% 0.05 260);
+  --color-ok: oklch(62% 0.16 150);              /* 正确 / 命中 */
+  --color-ok-soft: oklch(93% 0.06 150);
+  --color-warn: oklch(72% 0.16 70);             /* 注意 / 改变中 */
+  --color-warn-soft: oklch(94% 0.07 70);
+  --color-err: oklch(60% 0.21 25);              /* 错误 / 越界 / 悬垂 */
+  --color-err-soft: oklch(94% 0.07 25);
+  --color-mem: oklch(55% 0.12 300);             /* 内存地址 / 指针 */
+  --color-mem-soft: oklch(94% 0.05 300);
+
+  /* —— 代码高亮 —— */
+  --code-bg: oklch(24% 0.02 260);
+  --code-text: oklch(92% 0.01 260);
+  --code-line-active: oklch(34% 0.06 260);
+  --code-comment: oklch(60% 0.03 150);
+  --code-kw: oklch(78% 0.12 300);
+  --code-num: oklch(80% 0.1 70);
+  --code-str: oklch(80% 0.1 140);
+
+  /* —— 字体 —— */
+  --font-sans: "Inter", system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", "SF Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
+
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-base: clamp(0.95rem, 0.9rem + 0.25vw, 1.0625rem);
+  --text-lg: clamp(1.1rem, 1rem + 0.5vw, 1.35rem);
+  --text-xl: clamp(1.4rem, 1.15rem + 1vw, 2rem);
+  --text-2xl: clamp(1.8rem, 1.3rem + 2vw, 2.75rem);
+  --text-mono: clamp(0.9rem, 0.82rem + 0.4vw, 1.05rem);
+
+  /* —— 间距 —— */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.5rem;
+  --space-6: 2rem;
+  --space-8: 3rem;
+
+  /* —— 圆角 / 阴影 —— */
+  --radius-sm: 6px;
+  --radius: 10px;
+  --radius-lg: 16px;
+  --shadow-sm: 0 1px 2px oklch(20% 0.02 260 / 0.06), 0 1px 1px oklch(20% 0.02 260 / 0.04);
+  --shadow: 0 4px 16px oklch(20% 0.02 260 / 0.08), 0 1px 3px oklch(20% 0.02 260 / 0.06);
+  --shadow-lg: 0 12px 40px oklch(20% 0.02 260 / 0.12);
+
+  /* —— 动效 —— */
+  --duration-fast: 180ms;
+  --duration-normal: 380ms;
+  --duration-slow: 620ms;
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+</style>
+<style>/* CS1501 动画知识库 · 共享组件样式
+   提供统一的页面骨架、舞台、内存格子、代码面板、控制条、徽章等可复用原语。
+   动画专属的元素样式写在各 .html 内联 <style> 里，但通用原语一律用这里的类。 */
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html { -webkit-text-size-adjust: 100%; }
+
+body.anim-page {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  line-height: 1.6;
+  color: var(--color-text);
+  background:
+    radial-gradient(120% 80% at 50% -10%, var(--color-surface-2), transparent 60%),
+    var(--color-bg);
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: clamp(var(--space-4), 4vw, var(--space-8)) var(--space-4);
+}
+
+/* —— 顶部信息条 —— */
+.anim-head {
+  width: min(100%, 920px);
+  margin-bottom: var(--space-5);
+}
+.anim-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-accent);
+  background: var(--color-accent-soft);
+  padding: var(--space-1) var(--space-3);
+  border-radius: 999px;
+}
+.anim-title {
+  font-size: var(--text-2xl);
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+  margin: var(--space-3) 0 var(--space-2);
+}
+.anim-subtitle {
+  font-size: var(--text-lg);
+  color: var(--color-text-soft);
+  margin: 0;
+  max-width: 60ch;
+}
+
+/* —— 主卡片 —— */
+.anim-card {
+  width: min(100%, 920px);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+
+/* 舞台：动画主体所在区域 */
+.stage {
+  position: relative;
+  padding: clamp(var(--space-4), 4vw, var(--space-6));
+  min-height: 280px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  background:
+    linear-gradient(var(--color-surface), var(--color-surface)) padding-box,
+    repeating-linear-gradient(0deg, var(--color-surface-sunken) 0 1px, transparent 1px 28px);
+}
+.stage-row { display: flex; flex-wrap: wrap; gap: var(--space-4); align-items: flex-start; }
+.stage-col { display: flex; flex-direction: column; gap: var(--space-3); }
+.stage-center { align-items: center; justify-content: center; }
+
+/* —— 内存格子（变量 / 数组 / 堆栈通用） —— */
+.mem-grid { display: flex; flex-wrap: wrap; gap: 0; }
+.mem-cell {
+  --cell-bg: var(--color-surface-2);
+  --cell-border: var(--color-border-strong);
+  position: relative;
+  min-width: 56px;
+  min-height: 56px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+  font-weight: 600;
+  background: var(--cell-bg);
+  border: 1.5px solid var(--cell-border);
+  margin: -0.75px;
+  transition: background var(--duration-normal) var(--ease-out-expo),
+              border-color var(--duration-normal) var(--ease-out-expo),
+              transform var(--duration-normal) var(--ease-spring),
+              color var(--duration-normal) var(--ease-out-expo);
+  will-change: transform;
+}
+.mem-cell .cell-name {
+  position: absolute; top: -1.4em; left: 0;
+  font-size: var(--text-xs); font-weight: 700; color: var(--color-text-soft);
+  font-family: var(--font-sans); letter-spacing: 0;
+}
+.mem-cell .cell-addr {
+  position: absolute; bottom: -1.4em; left: 0; right: 0;
+  font-size: 0.62rem; color: var(--color-mem);
+  font-family: var(--font-mono); text-align: center; white-space: nowrap;
+}
+.mem-cell.is-active { --cell-bg: var(--color-accent-soft); --cell-border: var(--color-accent); transform: translateY(-3px); z-index: 2; }
+.mem-cell.is-changed { --cell-bg: var(--color-warn-soft); --cell-border: var(--color-warn); }
+.mem-cell.is-ok { --cell-bg: var(--color-ok-soft); --cell-border: var(--color-ok); }
+.mem-cell.is-err { --cell-bg: var(--color-err-soft); --cell-border: var(--color-err); }
+.mem-cell.is-empty { color: var(--color-text-faint); font-weight: 400; }
+.mem-cell.is-pointer { --cell-bg: var(--color-mem-soft); --cell-border: var(--color-mem); color: var(--color-mem); }
+
+/* 索引标尺（数组下标） */
+.idx-label { font-size: var(--text-xs); color: var(--color-text-faint); text-align: center; font-family: var(--font-mono); margin-top: var(--space-1); }
+
+/* —— 指针箭头 —— */
+.arrow {
+  position: absolute;
+  stroke: var(--color-mem);
+  stroke-width: 2;
+  fill: none;
+  pointer-events: none;
+  transition: opacity var(--duration-normal) var(--ease-out-expo);
+}
+.arrow-head { fill: var(--color-mem); stroke: none; }
+
+/* —— 代码面板 —— */
+.code-panel {
+  background: var(--code-bg);
+  color: var(--code-text);
+  border-radius: var(--radius);
+  padding: var(--space-4);
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+  line-height: 1.7;
+  overflow-x: auto;
+  counter-reset: ln;
+  tab-size: 2;
+}
+.code-line {
+  display: block;
+  position: relative;
+  padding: 0 var(--space-3) 0 2.6em;
+  border-radius: var(--radius-sm);
+  white-space: pre;
+  transition: background var(--duration-fast) var(--ease-out-expo);
+}
+.code-line::before {
+  counter-increment: ln;
+  content: counter(ln);
+  position: absolute; left: 0; width: 2em; text-align: right;
+  color: oklch(60% 0.02 260); opacity: 0.6;
+}
+.code-line.is-active { background: var(--code-line-active); }
+.code-line.is-active::after {
+  content: "›"; position: absolute; left: 1.8em; color: var(--color-accent); font-weight: 700;
+}
+.tok-kw { color: var(--code-kw); }
+.tok-num { color: var(--code-num); }
+.tok-str { color: var(--code-str); }
+.tok-com { color: var(--code-comment); font-style: italic; }
+
+/* —— 徽章 / 标签 —— */
+.badge {
+  display: inline-flex; align-items: center; gap: 0.35em;
+  font-size: var(--text-xs); font-weight: 700;
+  padding: 0.2em 0.6em; border-radius: 999px;
+  font-family: var(--font-mono);
+}
+.badge-ok { color: var(--color-ok); background: var(--color-ok-soft); }
+.badge-warn { color: var(--color-warn); background: var(--color-warn-soft); }
+.badge-err { color: var(--color-err); background: var(--color-err-soft); }
+.badge-mem { color: var(--color-mem); background: var(--color-mem-soft); }
+.badge-accent { color: var(--color-accent); background: var(--color-accent-soft); }
+
+/* —— 控制条（由 anim.js 注入） —— */
+.anim-controls {
+  display: flex; align-items: center; gap: var(--space-3);
+  padding: var(--space-3) clamp(var(--space-4), 4vw, var(--space-6));
+  border-top: 1px solid var(--color-border);
+  background: var(--color-surface-2);
+  flex-wrap: wrap;
+}
+.anim-btn {
+  appearance: none; border: 1px solid var(--color-border-strong);
+  background: var(--color-surface); color: var(--color-text);
+  font-family: var(--font-sans); font-size: var(--text-sm); font-weight: 600;
+  padding: var(--space-2) var(--space-4); border-radius: var(--radius-sm);
+  cursor: pointer; display: inline-flex; align-items: center; gap: 0.4em;
+  transition: background var(--duration-fast), border-color var(--duration-fast), transform var(--duration-fast);
+}
+.anim-btn:hover { background: var(--color-surface-2); border-color: var(--color-accent); }
+.anim-btn:active { transform: scale(0.97); }
+.anim-btn:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.anim-btn[disabled] { opacity: 0.4; cursor: not-allowed; }
+.anim-btn-primary { background: var(--color-accent); color: oklch(100% 0 0); border-color: transparent; }
+.anim-btn-primary:hover { background: oklch(52% 0.19 260); }
+
+.anim-progress { flex: 1; min-width: 80px; height: 6px; border-radius: 999px; background: var(--color-surface-sunken); overflow: hidden; }
+.anim-progress-bar { height: 100%; width: 0; background: var(--color-accent); border-radius: 999px; transition: width var(--duration-normal) var(--ease-out-expo); }
+.anim-step-count { font-family: var(--font-mono); font-size: var(--text-sm); color: var(--color-text-soft); white-space: nowrap; }
+
+/* —— 解说字幕 —— */
+.anim-caption {
+  padding: var(--space-4) clamp(var(--space-4), 4vw, var(--space-6));
+  border-top: 1px solid var(--color-border);
+  font-size: var(--text-base);
+  color: var(--color-text);
+  min-height: 3.2em;
+  display: flex; align-items: center;
+}
+.anim-caption b, .anim-caption strong { color: var(--color-accent); }
+.anim-caption code { font-family: var(--font-mono); background: var(--color-surface-sunken); padding: 0.1em 0.4em; border-radius: 4px; font-size: 0.9em; }
+
+/* —— 底部要点 —— */
+.anim-takeaway {
+  width: min(100%, 920px);
+  margin-top: var(--space-5);
+  padding: var(--space-4) var(--space-5);
+  background: var(--color-accent-soft);
+  border: 1px solid var(--color-accent);
+  border-radius: var(--radius);
+  font-size: var(--text-base);
+}
+.anim-takeaway h3 { margin: 0 0 var(--space-2); font-size: var(--text-sm); text-transform: uppercase; letter-spacing: 0.06em; color: var(--color-accent); }
+.anim-takeaway ul { margin: 0; padding-left: 1.2em; }
+.anim-takeaway li { margin: var(--space-1) 0; }
+
+.anim-backlink { width: min(100%, 920px); margin-bottom: var(--space-4); }
+.anim-backlink a { color: var(--color-text-soft); text-decoration: none; font-size: var(--text-sm); }
+.anim-backlink a:hover { color: var(--color-accent); }
+
+/* —— 减少动效 —— */
+@media (prefers-reduced-motion: reduce) {
+  * { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; }
+}
+
+@media (max-width: 560px) {
+  .mem-cell { min-width: 46px; min-height: 46px; font-size: var(--text-sm); }
+  .anim-controls { gap: var(--space-2); }
+}
+</style>
+<style>
+  /* 本动画专属：三根柱子 + 圆盘 */
+  .han-layout { gap: var(--space-6); align-items: flex-start; justify-content: center; flex-wrap: wrap; }
+
+  .han-pegs {
+    display: flex; gap: var(--space-5);
+    padding: var(--space-3) var(--space-4) 0;
+    border-radius: var(--radius);
+    background: var(--color-surface-sunken);
+    border: 1px dashed var(--color-border);
+  }
+
+  .han-peg { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); }
+
+  /* 柱子：底座 + 立杆，圆盘从底向上堆叠 */
+  .han-rod {
+    position: relative;
+    width: 132px; height: 168px;
+    display: flex; flex-direction: column-reverse; align-items: center;
+    justify-content: flex-start;
+    gap: 4px;
+    padding-bottom: 6px;
+  }
+  .han-rod::before {            /* 立杆 */
+    content: ''; position: absolute; bottom: 6px; left: 50%;
+    width: 6px; height: 150px; transform: translateX(-50%);
+    background: var(--color-border-strong); border-radius: 3px;
+  }
+  .han-rod::after {             /* 底座 */
+    content: ''; position: absolute; bottom: 0; left: 50%;
+    width: 132px; height: 6px; transform: translateX(-50%);
+    background: var(--color-border-strong); border-radius: 3px;
+  }
+  .han-peg.is-active .han-rod::before,
+  .han-peg.is-active .han-rod::after { background: var(--color-accent); }
+
+  .han-label { font-weight: 700; font-size: var(--text-base); color: var(--color-text-soft); }
+  .han-peg.is-active .han-label { color: var(--color-accent); }
+  .han-role { font-size: var(--text-xs); color: var(--color-text-faint); font-weight: 600; min-height: 1em; }
+
+  /* 圆盘：用 mem-cell 语义色，按大小分宽度 */
+  .han-disk {
+    position: relative; z-index: 1;
+    height: 24px; line-height: 24px; text-align: center;
+    border-radius: var(--radius-sm);
+    font-size: var(--text-sm); font-weight: 700; color: var(--color-text);
+    border: 1.5px solid var(--color-border-strong);
+    background: var(--color-surface-2);
+    transition: transform var(--duration-normal) var(--ease-out-expo),
+                background-color var(--duration-normal) var(--ease-in-out),
+                border-color var(--duration-normal) var(--ease-in-out),
+                box-shadow var(--duration-normal) var(--ease-in-out);
+  }
+  .han-disk[data-size="1"] { width: 48px;  background: var(--color-accent-soft); border-color: var(--color-accent); }
+  .han-disk[data-size="2"] { width: 84px;  background: var(--color-mem-soft);    border-color: var(--color-mem); }
+  .han-disk[data-size="3"] { width: 120px; background: var(--color-warn-soft);   border-color: var(--color-warn); }
+  /* 刚移动的盘高亮抬起 */
+  .han-disk.is-moved { transform: translateY(-3px); box-shadow: 0 4px 12px var(--color-accent-soft); }
+
+  .han-side { max-width: 380px; }
+  .han-rule { font-size: var(--text-sm); color: var(--color-text-soft); margin: var(--space-3) 0; line-height: 1.7; }
+  .han-rule b { color: var(--color-text); }
+  .han-badges { display: flex; gap: var(--space-2); flex-wrap: wrap; margin-top: var(--space-3); }
+
+  /* 窄屏：缩小柱子与间距，避免横向溢出 */
+  @media (max-width: 480px) {
+    .han-pegs { gap: var(--space-2); padding: var(--space-2) var(--space-2) 0; }
+    .han-rod { width: 96px; height: 150px; }
+    .han-rod::after { width: 96px; }
+    .han-disk[data-size="1"] { width: 36px; }
+    .han-disk[data-size="2"] { width: 62px; }
+    .han-disk[data-size="3"] { width: 88px; }
+    .han-side { max-width: 100%; }
+  }
+</style>
+<style>
+.anim-backlink, .anim-head, .anim-takeaway { display: none !important; }
+body.anim-page { min-height: 0; padding: 0; background: transparent; }
+.anim-card { width: min(100%, 920px); margin: 0 auto; box-shadow: none; flex: none; }
+.is-narrated .anim-controls { display: none; }
+</style></head>
+<body class="anim-page">
+
+  <nav class="anim-backlink"><a href="../index.html">← Back to Animation Overview</a></nav>
+
+  <header class="anim-head">
+    <span class="anim-eyebrow">Chapter 6 · Functions</span>
+    <h1 class="anim-title">Recursion: Tower of Hanoi</h1>
+    <p class="anim-subtitle">Move n disks from A to C: first move the top n−1 to B (using C), then move the largest disk to C, and finally move n−1 from B to C (using A). Divide and conquer.</p>
+  </header>
+
+  <main class="anim-card">
+    <div class="stage" id="stage">
+      <div class="stage-row han-layout">
+
+        <!-- 左：三根柱子 -->
+        <div class="han-pegs">
+          <div class="han-peg" id="peg-A">
+            <div class="han-rod" id="rod-A"></div>
+            <span class="han-label">A</span>
+            <span class="han-role" id="role-A"></span>
+          </div>
+          <div class="han-peg" id="peg-B">
+            <div class="han-rod" id="rod-B"></div>
+            <span class="han-label">B</span>
+            <span class="han-role" id="role-B"></span>
+          </div>
+          <div class="han-peg" id="peg-C">
+            <div class="han-rod" id="rod-C"></div>
+            <span class="han-label">C</span>
+            <span class="han-role" id="role-C"></span>
+          </div>
+        </div>
+
+        <!-- 右：代码 + 规则 + 计数 -->
+        <div class="stage-col han-side">
+          <pre class="code-panel" aria-label="Tower of Hanoi recursive code"><code><span class="code-line" id="L1"><span class="tok-kw">void</span> Hanoi(<span class="tok-kw">int</span> n, <span class="tok-kw">char</span> src, <span class="tok-kw">char</span> dst, <span class="tok-kw">char</span> aux) {</span><span class="code-line" id="L2">  <span class="tok-kw">if</span> (n == <span class="tok-num">1</span>) move(src, dst);   <span class="tok-com">// base case</span></span><span class="code-line" id="L3">  <span class="tok-kw">else</span> {</span><span class="code-line" id="L4">    Hanoi(n<span class="tok-num">-1</span>, src, aux, dst); <span class="tok-com">// n-1 → via</span></span><span class="code-line" id="L5">    move(src, dst);              <span class="tok-com">// largest disk</span></span><span class="code-line" id="L6">    Hanoi(n<span class="tok-num">-1</span>, aux, dst, src); <span class="tok-com">// n-1 → back</span></span><span class="code-line" id="L7">  }</span><span class="code-line" id="L8">}</span></code></pre>
+          <p class="han-rule" id="rule-text"></p>
+          <div class="han-badges">
+            <span class="badge badge-accent" id="badge-move">Move 0 / 7</span>
+            <span class="badge badge-mem" id="badge-formula">2³ − 1 = 7 moves</span>
+          </div>
+        </div>
+
+      </div>
+    </div>
+  </main>
+
+  <aside class="anim-takeaway">
+    <h3>Key points</h3>
+    <ul>
+      <li><b>Divide and conquer</b>: moving n disks = move n−1 (using destination peg) → move largest disk → move n−1 again (using source peg). The three peg roles swap at each level.</li>
+      <li><b>Base case</b> <code>n == 1</code> Essential: directly move one disk so recursion can terminate; without it, infinite recursion and stack overflow.</li>
+      <li>Moving n disks takes exactly <code>2ⁿ − 1</code>  moves (7 moves for n=3), and the move count grows with n <b>exponentially</b>。</li>
+      <li>Common pitfall: the recursive call's<b>argument order</b>(which peg borrows which among src/dst/aux) is wrong, and the movement rules are violated (a larger disk on a smaller one).</li>
+    </ul>
+  </aside>
+
+  <script>/* CS1501 动画知识库 · 共享播放器 (Stepper)
+ *
+ * 统一的「单步 / 自动播放」控制器。每个动画只需定义一组 step：
+ *   { caption: "这一步在讲什么(可含 <b> <code>)", apply(stage, ctx){ ...改变 DOM 类/属性... } }
+ * Stepper 负责：注入控制条、进度、字幕、键盘(←/→/空格)、prefers-reduced-motion、自动播放。
+ *
+ * 用法：
+ *   import 不需要——直接 <script src="../shared/anim.js"><\/script>，然后：
+ *   CS.mount({
+ *     stage: '#stage',
+ *     steps: [ {caption:'…', apply(st){…}}, … ],
+ *     autoplayDelay: 1600,          // 可选，自动播放每步间隔(ms)
+ *     loop: false                   // 可选，自动播放到末尾是否回到开头
+ *   });
+ *
+ * 约定：apply(stage, ctx) 必须是「幂等」的——给定 step 索引，能从任何状态正确渲染该步的最终画面，
+ * 这样前进/后退/跳转都正确。不要在 apply 里做相对增量（除非自己处理回退）。
+ */
+(function () {
+  const prefersReduced = window.matchMedia &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  class Stepper {
+    constructor(opts) {
+      this.stage = typeof opts.stage === 'string' ? document.querySelector(opts.stage) : opts.stage;
+      this.steps = opts.steps || [];
+      this.autoplayDelay = opts.autoplayDelay || 1700;
+      this.loop = !!opts.loop;
+      this.ctx = opts.ctx || {};
+      this.i = -1;
+      this.playing = false;
+      this._timer = null;
+      this._build();
+      // 支持 ?step=N 深链到指定步（从1开始，便于截图/分享），?autoplay=1 自动播放
+      let start = 0;
+      try {
+        const p = new URLSearchParams(location.search);
+        const s = parseInt(p.get('step'), 10);
+        if (!isNaN(s)) start = Math.max(0, Math.min(this.steps.length - 1, s - 1));
+        this.go(start);
+        if (p.get('autoplay') === '1') this.play();
+        else return;
+      } catch (e) { /* ignore */ }
+      this.go(start);
+    }
+
+    _build() {
+      // 字幕区
+      this.captionEl = document.createElement('div');
+      this.captionEl.className = 'anim-caption';
+      this.captionEl.setAttribute('aria-live', 'polite');
+
+      // 控制条
+      const bar = document.createElement('div');
+      bar.className = 'anim-controls';
+      bar.innerHTML = `
+        <button class="anim-btn" data-act="restart" title="Restart (R)" aria-label="Restart">↺</button>
+        <button class="anim-btn" data-act="prev" title="Previous step (←)" aria-label="Previous step">‹ Previous</button>
+        <button class="anim-btn anim-btn-primary" data-act="play" title="Play/Pause (Space)" aria-label="Play">▶ Play</button>
+        <button class="anim-btn" data-act="next" title="Next step (→)" aria-label="Next step">Next ›</button>
+        <div class="anim-progress" role="progressbar" aria-label="Progress"><div class="anim-progress-bar"></div></div>
+        <span class="anim-step-count"></span>`;
+      this.bar = bar;
+      this.barEl = {
+        restart: bar.querySelector('[data-act=restart]'),
+        prev: bar.querySelector('[data-act=prev]'),
+        play: bar.querySelector('[data-act=play]'),
+        next: bar.querySelector('[data-act=next]'),
+        progress: bar.querySelector('.anim-progress-bar'),
+        count: bar.querySelector('.anim-step-count'),
+      };
+
+      const card = this.stage.closest('.anim-card') || this.stage.parentElement;
+      card.appendChild(this.captionEl);
+      card.appendChild(bar);
+
+      this.barEl.restart.addEventListener('click', () => { this.pause(); this.go(0); });
+      this.barEl.prev.addEventListener('click', () => { this.pause(); this.prev(); });
+      this.barEl.next.addEventListener('click', () => { this.pause(); this.next(); });
+      this.barEl.play.addEventListener('click', () => this.toggle());
+
+      document.addEventListener('keydown', (e) => {
+        if (e.target.matches('input,textarea')) return;
+        if (e.key === 'ArrowLeft') { this.pause(); this.prev(); }
+        else if (e.key === 'ArrowRight') { this.pause(); this.next(); }
+        else if (e.key === ' ') { e.preventDefault(); this.toggle(); }
+        else if (e.key.toLowerCase() === 'r') { this.pause(); this.go(0); }
+      });
+    }
+
+    go(idx) {
+      if (idx < 0 || idx >= this.steps.length) return;
+      this.i = idx;
+      const step = this.steps[idx];
+      try { step.apply && step.apply(this.stage, this.ctx); }
+      catch (err) { console.error('[CS animation] step', idx, 'failed:', err); }
+      this.captionEl.innerHTML = step.caption || '';
+      const pct = this.steps.length <= 1 ? 100 : (idx / (this.steps.length - 1)) * 100;
+      this.barEl.progress.style.width = pct + '%';
+      this.barEl.count.textContent = `${idx + 1} / ${this.steps.length}`;
+      this.barEl.prev.disabled = idx === 0;
+      this.barEl.next.disabled = idx === this.steps.length - 1 && !this.loop;
+    }
+
+    next() {
+      if (this.i < this.steps.length - 1) this.go(this.i + 1);
+      else if (this.loop) this.go(0);
+      else this.pause();
+    }
+    prev() { if (this.i > 0) this.go(this.i - 1); }
+
+    toggle() { this.playing ? this.pause() : this.play(); }
+    play() {
+      if (this.i >= this.steps.length - 1 && !this.loop) this.go(0);
+      this.playing = true;
+      this.barEl.play.innerHTML = '❚❚ Pause';
+      const tick = () => {
+        if (!this.playing) return;
+        if (this.i >= this.steps.length - 1 && !this.loop) { this.pause(); return; }
+        this.next();
+        if (this.playing) this._timer = setTimeout(tick, this.autoplayDelay);
+      };
+      this._timer = setTimeout(tick, prefersReduced ? this.autoplayDelay * 0.6 : this.autoplayDelay);
+    }
+    pause() {
+      this.playing = false;
+      this.barEl.play.innerHTML = '▶ Play';
+      clearTimeout(this._timer);
+    }
+  }
+
+  // 便捷工厂
+  function mount(opts) { return new Stepper(opts); }
+
+  // 小工具：批量切换类
+  function setClass(el, cls, on) { el && el.classList.toggle(cls, !!on); }
+  function clearAll(nodeList, ...cls) {
+    nodeList.forEach(el => cls.forEach(c => el.classList.remove(c)));
+  }
+
+  window.CS = { Stepper, mount, setClass, clearAll, prefersReduced };
+})();
+</script><script>
+(() => {
+  const mount = CS.mount;
+  let player = null;
+  CS.mount = (options) => (player = mount(options));
+  addEventListener("message", (event) => {
+    const message = event.data;
+    if (message?.type !== "interax-component-event" || message.topic !== "lecture:cue") return;
+    const cue = message.payload ?? {};
+    const narrated = cue.mode === "step" && Number.isInteger(cue.step);
+    document.documentElement.classList.toggle("is-narrated", narrated);
+    if (narrated && player) { player.pause(); player.go(Math.max(0, cue.step - 1)); }
+  });
+})();
+</script>
+  <script>
+    const $ = id => document.getElementById(id);
+    const set = CS.setClass;
+    const rods = { A: $('rod-A'), B: $('rod-B'), C: $('rod-C') };
+    const pegs = { A: $('peg-A'), B: $('peg-B'), C: $('peg-C') };
+    const roles = { A: $('role-A'), B: $('role-B'), C: $('role-C') };
+    const codeLines = Array.from({ length: 8 }, (_, k) => $('L' + (k + 1)));
+
+    // n=3，目标 A→C，辅助 B。标准 7 步移动序列（每步：from→to，搬的盘大小）
+    const MOVES = [
+      { from: 'A', to: 'C', size: 1 },
+      { from: 'A', to: 'B', size: 2 },
+      { from: 'C', to: 'B', size: 1 },
+      { from: 'A', to: 'C', size: 3 },
+      { from: 'B', to: 'A', size: 1 },
+      { from: 'B', to: 'C', size: 2 },
+      { from: 'A', to: 'C', size: 1 },
+    ];
+
+    // 给定「已完成的移动数」，幂等地重建三杆上的圆盘分布（绝对状态）
+    function stateAfter(k) {
+      const st = { A: [3, 2, 1], B: [], C: [] }; // 数组末尾=顶部（小盘）
+      for (let i = 0; i < k; i++) {
+        const m = MOVES[i];
+        st[m.from].pop();
+        st[m.to].push(m.size);
+      }
+      return st;
+    }
+
+    function renderDisks(k) {
+      const st = stateAfter(k);
+      const lastMoved = k > 0 ? MOVES[k - 1] : null;
+      for (const peg of ['A', 'B', 'C']) {
+        rods[peg].innerHTML = '';
+        // 从底（大）到顶（小）渲染；column-reverse 使数组首元素在底
+        st[peg].forEach(size => {
+          const d = document.createElement('div');
+          d.className = 'han-disk';
+          d.dataset.size = String(size);
+          d.textContent = size;
+          if (lastMoved && peg === lastMoved.to && size === lastMoved.size) {
+            d.classList.add('is-moved');
+          }
+          rods[peg].appendChild(d);
+        });
+      }
+    }
+
+    function activeLines(...ns) {
+      codeLines.forEach((l, i) => set(l, 'is-active', ns.includes(i + 1)));
+    }
+    function setRoles(a, b, c) {
+      roles.A.textContent = a; roles.B.textContent = b; roles.C.textContent = c;
+    }
+    function activePeg(...names) {
+      for (const p of ['A', 'B', 'C']) set(pegs[p], 'is-active', names.includes(p));
+    }
+    function badgeMove(k) { $('badge-move').textContent = `Move ${k} / 7`; }
+    function rule(html) { $('rule-text').innerHTML = html; }
+
+    CS.mount({
+      stage: '#stage',
+      autoplayDelay: 2100,
+      steps: [
+        {
+          caption: 'Initial: 3 disks stacked on A with <b>largest at bottom, smallest on top</b>. Goal—move the whole stack to <b>C</b>, with B as auxiliary peg.',
+          apply() {
+            renderDisks(0); activeLines(1);
+            activePeg('A'); setRoles('Source src', 'Auxiliary aux', 'Target dst'); badgeMove(0);
+            rule('Call <code>Hanoi(3, A, C, B)</code>: n=3 is not a base case, so enter the <code>else</code> branch and complete in <b>three steps</b>.');
+          }
+        },
+        {
+          caption: 'Step ①: first move the top <b>n−1 = 2</b> disks from A to <b>B</b> (now B is the target and C is auxiliary). This is a recursive subcall <code>Hanoi(2, A, B, C)</code>.',
+          apply() {
+            renderDisks(0); activeLines(4);
+            activePeg('A', 'B'); setRoles('Source src', 'Sub-target', 'Sub-aux'); badgeMove(0);
+            rule('① <code>Hanoi(n-1, src, aux, dst)</code>: move 2 disks to the <b>auxiliary peg B</b> to clear the way for the largest disk. Below we expand how to move these 2 disks →');
+          }
+        },
+        {
+          caption: 'Inside the subrecursion: small disk <code>1</code> first goes A→C as a temporary move (move 1: A→C).',
+          apply() {
+            renderDisks(1); activeLines(4, 2);
+            activePeg('A', 'C'); setRoles('Source src', 'Sub-target', 'Sub-aux'); badgeMove(1);
+            rule('Subproblem <code>Hanoi(2,A,B,C)</code> splits again: B is this level\'s target and C its auxiliary; first move the small disk to auxiliary peg C temporarily.');
+          }
+        },
+        {
+          caption: 'Disk <code>2</code> moves from A to B (move 2: A→B), then disk <code>1</code> is placed from C onto B (move 3: C→B). Step ① complete: only the largest disk remains on A.',
+          apply() {
+            renderDisks(3); activeLines(4);
+            activePeg('A', 'B'); setRoles('Source src', 'Sub-target', ''); badgeMove(3);
+            rule('① Complete: disks 1 and 2 are on <b>B</b>. Now only the largest disk <code>3</code> remains on A.');
+          }
+        },
+        {
+          caption: 'Step ②: move the <b>largest disk 3</b> directly from A to target <b>C</b> (move 4: A→C). This is exactly the middle line <code>move(src, dst)</code> in <code>else</code>.',
+          apply() {
+            renderDisks(4); activeLines(5);
+            activePeg('A', 'C'); setRoles('Source src', 'Auxiliary aux', 'Target dst'); badgeMove(4);
+            rule('② <code>move(src, dst)</code>: the largest disk goes directly to the bottom of <b>C</b> and never moves again.');
+          }
+        },
+        {
+          caption: 'Step ③: move the <b>n−1 = 2</b> disks from B to C again (B is source, A is auxiliary), i.e. <code>Hanoi(2, B, C, A)</code>.',
+          apply() {
+            renderDisks(4); activeLines(6);
+            activePeg('B', 'C'); setRoles('Sub-aux', 'Sub-source', 'Sub-target'); badgeMove(4);
+            rule('③ <code>Hanoi(n-1, aux, dst, src)</code>: move the 2 disks stored temporarily on B back to <b>C</b>, on top of the largest disk →');
+          }
+        },
+        {
+          caption: 'Inside the subrecursion: disk <code>1</code> first goes B→A as a temporary move (move 5), then disk <code>2</code> moves from B to C (move 6).',
+          apply() {
+            renderDisks(6); activeLines(6, 2);
+            activePeg('A', 'B', 'C'); setRoles('Sub-aux', 'Sub-source', 'Sub-target'); badgeMove(6);
+            rule('③ Unpacking <code>Hanoi(2,B,C,A)</code>: B is the sub-source, C is the sub-target, and A is auxiliary. The small disk waits on A, disk 2 lands on C, and only placing the small disk on top remains.');
+          }
+        },
+        {
+          caption: 'Finally move disk <code>1</code> from A to C (move 7: A→C). <b>All 3 disks are stacked in order on C</b>, completed in 7 moves = 2³ − 1.',
+          apply() {
+            renderDisks(7); activeLines(8);
+            activePeg('C'); setRoles('', '', 'Target dst ✓'); badgeMove(7);
+            rule('Done! The whole stack moved from A via B to <b>C</b> in exactly <code>2ⁿ − 1 = 7</code> moves, with no larger disk ever on a smaller one.');
+          }
+        }
+      ]
+    });
+  </script>
+</body>
+</html>

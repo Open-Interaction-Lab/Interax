@@ -5,18 +5,13 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
-import tempfile
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 
 import requests
-from pydantic import BaseModel, ConfigDict, Field
 
 from .logger import logger
-from .run_context import RunContextWrapper
 from .tool import function_tool
 from .web_tools import (
     WebToolRuntime,
@@ -25,7 +20,6 @@ from .web_tools import (
     fetch_web_page,
     search_web,
 )
-from .workspace import TaskContext
 
 _WEATHER_CODES = {
     0: "clear sky",
@@ -404,140 +398,6 @@ def weather(city: str, units: Literal["metric", "imperial"] = "metric") -> str:
     return fetch_weather(city, units)
 
 
-class _VideoSettings(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    width: int = Field(gt=0)
-    height: int = Field(gt=0)
-    fps: int = Field(gt=0)
-    duration_seconds: float = Field(gt=0)
-    max_duration_seconds: float = Field(gt=0)
-
-
-def render_remotion_video(
-    workspace_root: Path,
-    scene: str,
-    duration_seconds: float | None = None,
-    *,
-    project_root: Path | None = None,
-) -> str:
-    """Render a Remotion composition and return its Renderboard asset URL."""
-    if not scene.strip():
-        raise ValueError("Scene description requires text")
-    root = workspace_root.resolve()
-    interax_root = root / ".interax"
-    assets_root = root / "renderboard" / "assets"
-    interax_root.mkdir(parents=True, exist_ok=True)
-    assets_root.mkdir(parents=True, exist_ok=True)
-    configured_root = os.environ.get("INTERAX_REMOTION_PROJECT")
-    if configured_root:
-        project_root = Path(configured_root).resolve()
-    elif project_root is None:
-        packaged = Path(__file__).parent / "skills_builtin" / "animation" / "remotion"
-        project_root = (
-            packaged
-            if packaged.is_dir()
-            else Path(__file__).parents[2] / "skills/animation/remotion"
-        )
-    if (
-        not (project_root / "package.json").is_file()
-        or not (project_root / "src" / "index.tsx").is_file()
-    ):
-        raise FileNotFoundError(f"Remotion project files are missing from {project_root}")
-    settings = _VideoSettings.model_validate_json(
-        (project_root / "render.json").read_text(encoding="utf-8")
-    )
-    duration_seconds = settings.duration_seconds if duration_seconds is None else duration_seconds
-    if not 0 < duration_seconds <= settings.max_duration_seconds:
-        raise ValueError(
-            f"Remotion duration must be between 0 and {settings.max_duration_seconds:g} seconds"
-        )
-    frame_count = round(duration_seconds * settings.fps)
-    if frame_count < 1:
-        raise ValueError("Remotion duration requires at least one frame")
-    identity = uuid.uuid4().hex
-    output_temp = assets_root / f".rendering-{identity}.mp4"
-    output_path = assets_root / f"teaching-{identity}.mp4"
-
-    try:
-        with tempfile.TemporaryDirectory(prefix="remotion-", dir=interax_root) as temporary:
-            props_path = Path(temporary) / "props.json"
-            props_path.write_text(
-                json.dumps({"scene": scene}, ensure_ascii=False), encoding="utf-8"
-            )
-            result = subprocess.run(
-                [
-                    "npm",
-                    "exec",
-                    "--offline",
-                    "--",
-                    "remotion",
-                    "render",
-                    "src/index.tsx",
-                    "InteraxScene",
-                    str(output_temp),
-                    f"--props={props_path}",
-                    f"--frames=0-{frame_count - 1}",
-                ],
-                cwd=project_root,
-                capture_output=True,
-                check=False,
-                text=True,
-                timeout=300,
-            )
-        if result.returncode != 0:
-            message = (result.stderr or result.stdout).strip()[-4000:]
-            raise RuntimeError(f"Remotion rendering failed: {message}")
-        if not output_temp.is_file() or output_temp.stat().st_size == 0:
-            raise RuntimeError("Remotion completed without producing a video file")
-        os.replace(output_temp, output_path)
-    finally:
-        output_temp.unlink(missing_ok=True)
-
-    return json.dumps(
-        {
-            "asset_url": f"../assets/{output_path.name}",
-            "duration_seconds": duration_seconds,
-            "fps": settings.fps,
-            "width": settings.width,
-            "height": settings.height,
-        },
-        ensure_ascii=False,
-    )
-
-
-def _remotion_render_tool(project_root: Path | None = None) -> Any:
-    @function_tool(failure_error_function=None)
-    async def remotion_render(
-        context: RunContextWrapper[TaskContext],
-        scene: str,
-        duration_seconds: float | None = None,
-    ) -> str:
-        """Render a teaching animation and return its URL for a Renderboard video element."""
-        result = await context.context.run_file_operation(
-            lambda: render_remotion_video(
-                context.context.session.root,
-                scene,
-                duration_seconds,
-                project_root=project_root,
-            )
-        )
-        if getattr(context.context, "ephemeral", False):
-            import base64
-
-            metadata = json.loads(result)
-            name = metadata["asset_url"].rsplit("/", 1)[-1]
-            path = context.context.session.root / "renderboard" / "assets" / name
-            encoded = await context.context.run_file_operation(
-                lambda: base64.b64encode(path.read_bytes()).decode("ascii")
-            )
-            metadata["asset_url"] = f"data:video/mp4;base64,{encoded}"
-            return json.dumps(metadata)
-        return result
-
-    return remotion_render
-
-
 def external_tools(
     names: set[str],
     *,
@@ -579,6 +439,4 @@ def external_tools(
             tools.append(configured_research_topic)
     if "weather" in names:
         tools.append(weather)
-    if "remotion_render" in names:
-        tools.append(_remotion_render_tool(skill_root / "remotion" if skill_root else None))
     return tools

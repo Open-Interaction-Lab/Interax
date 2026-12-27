@@ -16,7 +16,7 @@
       "identity": "A Page owns at most one figure Item with the stable identity figure.",
       "abstract": "State what the diagram depicts and the relationship it makes visible.",
       "revision": "One revision is one complete rendered figure; an improved depiction creates a new revision of the same Item.",
-      "max_generated_chars": 9000
+      "max_generated_chars": 16000
     },
     {
       "kind": "demo",
@@ -25,6 +25,14 @@
       "abstract": "State what the learner can change and what they should see happen.",
       "revision": "One revision is one complete working demo; a rebuilt demo creates a new revision of the same Item.",
       "max_generated_chars": 140000
+    },
+    {
+      "kind": "canvas",
+      "unit": "one self-contained full-page visual canvas covering the 1280x720 slide",
+      "identity": "A Page owns at most one canvas Item with the stable identity canvas.",
+      "abstract": "State what the full-page canvas depicts and how it reveals along the spoken steps.",
+      "revision": "One revision is one complete 1280x720 canvas; a rebuilt canvas creates a new revision of the same Item.",
+      "max_generated_chars": 48000
     }
   ]
 }

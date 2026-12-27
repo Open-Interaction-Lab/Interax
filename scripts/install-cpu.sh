@@ -4,19 +4,53 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
-if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
-  echo "CPU installation requires Linux x86_64." >&2
-  exit 1
-fi
+skip_memory=0
+usage() {
+  cat <<'EOF'
+Usage: scripts/install-cpu.sh [--skip-memory]
+
+Install the CPU framework and Voice frontend for use with remote or cloud model services.
+  --skip-memory  Skip VoiceMem/Torch extras and Hugging Face audio checkpoint downloads.
+EOF
+}
+
+while (($# > 0)); do
+  case "$1" in
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    --skip-memory)
+      skip_memory=1
+      shift
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
 for command in node npm uv ffmpeg curl; do
   if ! command -v "$command" >/dev/null 2>&1; then
     echo "Missing command: $command. Install Python 3.12, Node.js 22.18+, and uv first." >&2
     exit 1
   fi
 done
-if ! ldconfig -p 2>/dev/null | grep 'libsndfile\.so' >/dev/null; then
-  echo "libsndfile is missing. On Debian or Ubuntu, install libsndfile1." >&2
+if ! uv --version | grep -Eq '^uv 0\.(11\.([7-9]|[1-9][0-9]+)|1[2-4]\.[0-9]+)([[:space:]]|$)'; then
+  echo "This repository supports uv 0.11.7 through 0.14.x. Install one with: uv self update 0.14.0" >&2
   exit 1
+fi
+if ! node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major > 22 || (major === 22 && minor >= 18) ? 0 : 1)'; then
+  echo "Node.js 22.18+ is required. Install it with nvm, fnm, or the Node.js Linux binary." >&2
+  exit 1
+fi
+if [[ "$(uname -s)" == Linux ]]; then
+  if ! ldconfig -p 2>/dev/null | grep 'libsndfile\.so' >/dev/null; then
+    echo "libsndfile is missing. On Debian or Ubuntu, install libsndfile1." >&2
+    exit 1
+  fi
 fi
 unset VIRTUAL_ENV UV_PROJECT_ENVIRONMENT
 export HF_HOME="${HF_HOME:-$root/.checkpoints/huggingface}"
@@ -38,8 +72,12 @@ if [[ "$venv_python_version" != 3.12 ]]; then
   echo "Creating the CPU Python 3.12 environment at $root/.venv."
   uv venv --clear --python "$python_312" "$root/.venv"
 fi
-UV_PROJECT_ENVIRONMENT="$root/.venv" uv sync --project "$root" --python "$python_312" --locked \
-  --extra dev --extra voice --extra a2a --extra lecture --extra voice-mem --extra voice-mem-audio
+if [[ "$skip_memory" == 1 ]]; then
+  extras=(--extra dev --extra voice --extra a2a --extra lecture)
+else
+  extras=(--extra dev --extra voice --extra a2a --extra lecture --extra voice-mem --extra voice-mem-audio)
+fi
+UV_PROJECT_ENVIRONMENT="$root/.venv" uv sync --project "$root" --python "$python_312" --locked "${extras[@]}"
 if [[ ! -x "$root/.venv/bin/python" ]]; then
   echo "The CPU environment was not created: $root/.venv/bin/python is not executable." >&2
   exit 1
@@ -50,8 +88,9 @@ if [[ ! -e "interax.toml" ]]; then
 fi
 config="${INTERAX_CONFIG:-$root/interax.toml}"
 
-echo "Downloading VoiceMem and audio checkpoints into $HF_HOME."
-HF_HUB_OFFLINE=0 .venv/bin/python - <<'PY'
+if [[ "$skip_memory" == 0 ]]; then
+  echo "Downloading VoiceMem and audio checkpoints into $HF_HOME."
+  HF_HUB_OFFLINE=0 .venv/bin/python - <<'PY'
 from huggingface_hub import hf_hub_download, snapshot_download
 from voice_mem.audio import SENSEVOICE_REPO, SPEAKER_MODEL, SPEAKER_REPO
 from voice_mem.store import E5_ALLOWED_FILES, E5_REPO
@@ -62,6 +101,9 @@ for filename in ("model.int8.onnx", "tokens.txt"):
     hf_hub_download(SENSEVOICE_REPO, filename)
 hf_hub_download(SPEAKER_REPO, SPEAKER_MODEL)
 PY
+else
+  echo "Skipping VoiceMem extras and checkpoint downloads (--skip-memory)."
+fi
 
 echo "Checking the ASR endpoint configured in interax.toml."
 .venv/bin/python - "$config" <<'PY'
@@ -112,7 +154,7 @@ PY
 
 cat <<'EOF'
 The CPU environment is ready. Next:
-  1. Configure model endpoints and credentials in interax.toml.
+  1. Verify endpoints in interax.toml and export the configured API key variables.
   2. Run ./scripts/start-interax.sh to start the Work, A2A, and Voice services.
 See docs/README.md for configuration and deployment details.
 EOF

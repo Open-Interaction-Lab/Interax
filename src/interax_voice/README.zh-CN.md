@@ -174,7 +174,7 @@ provider 配置和 GPT-Live 音频路径见 [Voice 模型配置指南](../../doc
 
 浏览器建连时发送 `language=en` 或 `language=zh`，默认使用英文。需要切换语言时，先开启新对话，再在连接前点击顶栏按钮。应用可通过 `VoiceSession.conversation_language` 读取会话语言。
 
-ASR 默认自动识别语种，独立于回复语言。Qwen 实时识别发送空值。旧版 GPU 转接服务会将空值转成字符串 `"None"`，使用默认配置前需更新。OpenAI 和百炼实时识别省略语言字段。百炼 inference 同时提示中文和英文。如需限制识别语种，可显式配置 `[asr].language`。
+Voice 将选定的会话语言传给外部 ASR。Qwen 实时识别接收 `English` 或 `Chinese`，兼容 OpenAI 的转写服务使用 `en` 或 `zh`，百炼接收对应的语言提示。客户端单独创建 ASR 服务时，如果没有传入会话语言，服务才会使用 `[asr].language` 或默认的自动识别设置。
 
 Qwen 和百炼实时 TTS 按会话语言发送 `English` 或 `Chinese`。默认百炼预设使用 CosyVoice inference，在 `run-task` 中通过 `language_hints` 发送单个会话语言提示（`["en"]` 或 `["zh"]`）。Sambert 等其他 inference 模型省略此字段。
 

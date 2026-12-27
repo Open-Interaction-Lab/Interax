@@ -1,3 +1,5 @@
+from typing import Literal
+
 import pytest
 
 pytest.importorskip("pipecat")
@@ -48,6 +50,16 @@ def test_default_qwen_realtime_asr_uses_language_detection() -> None:
     assert isinstance(service, QwenRealtimeSTTService)
     assert service._url == "http://127.0.0.1:8000/v1/realtime/sessions"
     assert service._settings.language is None
+
+
+@pytest.mark.parametrize(("page_language", "expected"), [("en", "English"), ("zh", "Chinese")])
+def test_qwen_realtime_asr_uses_page_language(
+    page_language: Literal["en", "zh"], expected: str
+) -> None:
+    service = QwenRealtimeASRConfig(language="Auto").build(page_language)
+
+    assert isinstance(service, QwenRealtimeSTTService)
+    assert service._settings.language == expected
 
 
 async def test_openai_auto_asr_omits_language_on_the_wire() -> None:

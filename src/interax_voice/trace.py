@@ -21,6 +21,7 @@ from pipecat.frames.frames import (
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMContextFrame,
+    LLMContextUserTurnFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
@@ -167,7 +168,7 @@ TRACK_KINDS: dict[str, dict[str, AttrSpec]] = {
         },
     },
     "delegation": {
-        "submit": {"outcome": frozenset({"accepted", "failed"})},
+        "submit": {"outcome": frozenset({"accepted", "failed", "unconfirmed"})},
         "status": {
             "outcome": frozenset({"changed", "failed"}),
             "num_done_items": None,
@@ -369,6 +370,7 @@ OBSERVED_FRAMES = (
     InterimTranscriptionFrame,
     TranscriptionFrame,
     LLMContextFrame,
+    LLMContextUserTurnFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
     LLMFullResponseEndFrame,
@@ -392,8 +394,8 @@ class TraceObserver(BaseObserver):
     A frame passes many processors, so each is counted at one hop: ASR frames as the STT
     service pushes them on, an ``LLMContextFrame`` as it reaches the LLM service, the rest on
     their first push downstream. A user turn runs from ``UserStartedSpeakingFrame`` until the
-    bot stops speaking after it; a context ending in a developer message reaching the LLM
-    outside a turn, or after a user turn that got no reply, starts an announcement turn.
+    bot stops speaking after it. A developer message can start an announcement turn when
+    there is no committed user message still waiting for a response.
 
     An LLM request ends when its processing metric arrives; a speculative one is then
     ``released`` if the user turn ends before a withdrawal, ``withdrawn`` otherwise. A
@@ -418,7 +420,9 @@ class TraceObserver(BaseObserver):
         self._user_speaking = False
         # The user turn ended since it last started, as the speculation gate tracks it.
         self._turn_ended = False
-        # The current user turn led to an LLM request or bot speech.
+        # The aggregator committed text from this turn to the context.
+        self._has_user_message = False
+        # The current user turn led to a committed LLM request or bot speech.
         self._answered = False
         # Oldest first; a request leaves once its processing metric arrives.
         self._generating: list[LLMRequest] = []
@@ -513,6 +517,7 @@ class TraceObserver(BaseObserver):
             self._rerun_owed = False
             self._user_speaking = True
             self._turn_ended = False
+            self._has_user_message = False
             self._answered = False
             self._trace.open_turn()
             self._trace.record("turn", "user_started", now)
@@ -521,6 +526,8 @@ class TraceObserver(BaseObserver):
             self._turn_ended = True
             self._trace.record("turn", "user_stopped", now)
             self.settle_speculation("released", now)
+        elif isinstance(frame, LLMContextUserTurnFrame):
+            self._has_user_message = True
         elif isinstance(frame, EagerEndOfTurnCancelFrame):
             self.settle_speculation("withdrawn", now)
         elif isinstance(frame, InterruptionFrame):
@@ -583,12 +590,13 @@ class TraceObserver(BaseObserver):
             None,
         )
         role = last.get("role") if isinstance(last, dict) else None
+        unanswered_user = self._has_user_message and not self._answered
         if frame.speculation:
             purpose = "speculative"
         elif self._rerun_owed or role == "tool":
             purpose = "tool_rerun"
             self._rerun_owed = False
-        elif role == "developer":
+        elif role == "developer" and not unanswered_user:
             purpose = "announcement"
             # A user turn the bot never answered (a cough, an empty transcript) never ends.
             unanswered = self._turn_ended and not self._answered
@@ -597,7 +605,7 @@ class TraceObserver(BaseObserver):
                 self._trace.record("turn", "announcement", now)
         else:
             purpose = "user"
-        self._answered = True
+        self._answered |= not frame.speculation or self._turn_ended
         request = LLMRequest(start=now, purpose=purpose, turn=self._trace.turn)
         if frame.speculation and self._turn_ended:
             request.outcome = "released"
@@ -629,11 +637,13 @@ class TraceObserver(BaseObserver):
     def settle_speculation(self, outcome: str, now: float):
         """Give the speculative request its outcome, recording it if it is done generating."""
         if self._held is not None:
+            self._answered |= outcome == "released"
             self.finish(self._held, outcome, now)
             self._held = None
         for request in self._generating:
             if request.purpose == "speculative" and request.outcome is None:
                 if outcome == "released":
+                    self._answered = True
                     request.outcome = outcome
                 else:
                     self._generating.remove(request)

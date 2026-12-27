@@ -1,16 +1,35 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Literal
+from collections.abc import AsyncIterator
+from typing import Any, Literal, cast
 
 import httpx2
 import pytest
-from openai import APIConnectionError, AsyncOpenAI
+from openai import APIConnectionError, AsyncOpenAI, AsyncStream
+from openai.types.chat import ChatCompletionChunk
+from openai.types.chat.chat_completion_chunk import (
+    Choice as ChunkChoice,
+)
+from openai.types.chat.chat_completion_chunk import (
+    ChoiceDelta,
+    ChoiceDeltaToolCall,
+    ChoiceDeltaToolCallFunction,
+)
+from openai.types.responses import (
+    Response,
+    ResponseCompletedEvent,
+    ResponseFunctionToolCall,
+    ResponseIncompleteEvent,
+    ResponseOutputMessage,
+    ResponseOutputText,
+)
 from openai.types.shared import Reasoning
 from pydantic import BaseModel
 
 from interax_work import AgentOutputSchema, function_tool
 from interax_work.config import InteraxConfig, ProviderConfig, build_provider
+from interax_work.exceptions import ModelBehaviorError
 from interax_work.interax_model_settings import default_model_settings
 from interax_work.interax_models import (
     DeepSeekChatCompletionsModel,
@@ -23,6 +42,7 @@ from interax_work.model_settings import ModelSettings
 from interax_work.models._openai_retry import (
     _build_normalized_error,  # pyright: ignore[reportPrivateUsage]
 )
+from interax_work.models.chatcmpl_stream_handler import ChatCmplStreamHandler
 from interax_work.models.interface import ModelTracing
 from interax_work.models.openai_chatcompletions import OpenAIChatCompletionsModel
 from interax_work.retry import (
@@ -540,3 +560,293 @@ async def test_non_deepseek_chat_keeps_json_schema_response_format() -> None:
 
     assert bodies[0]["response_format"]["type"] == "json_schema"
     assert bodies[0]["tools"][0]["function"]["strict"] is True
+
+
+def _initial_stream_response(model: str = "test-model") -> Response:
+    return Response(
+        id="resp-test",
+        created_at=1.0,
+        model=model,
+        object="response",
+        output=[],
+        tool_choice="auto",
+        top_p=None,
+        temperature=None,
+        tools=[],
+        parallel_tool_calls=False,
+    )
+
+
+async def _chunk_stream(
+    chunks: list[ChatCompletionChunk],
+) -> AsyncIterator[ChatCompletionChunk]:
+    for chunk in chunks:
+        yield chunk
+
+
+async def test_chatcmpl_stream_handler_marks_partial_length_truncation_incomplete() -> None:
+    chunks = [
+        ChatCompletionChunk(
+            id="chat-len-1",
+            created=1,
+            model="test-model",
+            object="chat.completion.chunk",
+            choices=[
+                ChunkChoice(
+                    index=0,
+                    delta=ChoiceDelta(role="assistant", content="<div>partial"),
+                    finish_reason=None,
+                )
+            ],
+        ),
+        ChatCompletionChunk(
+            id="chat-len-1",
+            created=1,
+            model="test-model",
+            object="chat.completion.chunk",
+            choices=[
+                ChunkChoice(
+                    index=0,
+                    delta=ChoiceDelta(),
+                    finish_reason="length",
+                )
+            ],
+        ),
+    ]
+    events = [
+        event
+        async for event in ChatCmplStreamHandler.handle_stream(
+            _initial_stream_response(),
+            cast(AsyncStream[ChatCompletionChunk], _chunk_stream(chunks)),
+            model="test-model",
+            raise_on_length_truncation=True,
+        )
+    ]
+
+    assert not any(isinstance(event, ResponseCompletedEvent) for event in events)
+    terminal = events[-1]
+    assert isinstance(terminal, ResponseIncompleteEvent)
+    assert terminal.response.status == "incomplete"
+    assert terminal.response.incomplete_details is not None
+    assert terminal.response.incomplete_details.reason == "max_output_tokens"
+    assert len(terminal.response.output) == 1
+    message = terminal.response.output[0]
+    assert isinstance(message, ResponseOutputMessage)
+    assert message.status == "incomplete"
+    assert isinstance(message.content[0], ResponseOutputText)
+    assert message.content[0].text == "<div>partial"
+
+
+async def test_chatcmpl_stream_handler_marks_partial_tool_call_length_truncation_incomplete() -> (
+    None
+):
+    chunks = [
+        ChatCompletionChunk(
+            id="chat-len-tool",
+            created=1,
+            model="test-model",
+            object="chat.completion.chunk",
+            choices=[
+                ChunkChoice(
+                    index=0,
+                    delta=ChoiceDelta(
+                        role="assistant",
+                        tool_calls=[
+                            ChoiceDeltaToolCall(
+                                index=0,
+                                id="call_1",
+                                type="function",
+                                function=ChoiceDeltaToolCallFunction(
+                                    name="lookup",
+                                    arguments='{"query":"trunc',
+                                ),
+                            )
+                        ],
+                    ),
+                    finish_reason=None,
+                )
+            ],
+        ),
+        ChatCompletionChunk(
+            id="chat-len-tool",
+            created=1,
+            model="test-model",
+            object="chat.completion.chunk",
+            choices=[
+                ChunkChoice(
+                    index=0,
+                    delta=ChoiceDelta(),
+                    finish_reason="length",
+                )
+            ],
+        ),
+    ]
+    events = [
+        event
+        async for event in ChatCmplStreamHandler.handle_stream(
+            _initial_stream_response(),
+            cast(AsyncStream[ChatCompletionChunk], _chunk_stream(chunks)),
+            model="test-model",
+            raise_on_length_truncation=True,
+        )
+    ]
+
+    terminal = events[-1]
+    assert isinstance(terminal, ResponseIncompleteEvent)
+    assert terminal.response.status == "incomplete"
+    assert terminal.response.incomplete_details is not None
+    assert terminal.response.incomplete_details.reason == "max_output_tokens"
+    assert len(terminal.response.output) == 1
+    call = terminal.response.output[0]
+    assert isinstance(call, ResponseFunctionToolCall)
+    assert call.status == "incomplete"
+    assert call.arguments == '{"query":"trunc'
+
+
+async def test_chatcmpl_stream_response_emits_incomplete_and_raises_model_behavior_error() -> None:
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        chunks: list[dict[str, Any]] = [
+            {
+                "id": "chat-trunc",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "gateway-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": "<section>cut"},
+                        "finish_reason": None,
+                    }
+                ],
+            },
+            {
+                "id": "chat-trunc",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "gateway-model",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+            },
+        ]
+        payload = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=payload + "data: [DONE]\n\n",
+        )
+
+    observed: list[Any] = []
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as transport:
+        client = AsyncOpenAI(
+            api_key="test", base_url="https://gateway.example", http_client=transport
+        )
+        model = OpenAIChatCompletionsModel(model="gateway-model", openai_client=client)
+        with pytest.raises(ModelBehaviorError, match="response\\.incomplete.*max_output_tokens"):
+            async for event in model.stream_response(
+                system_instructions=None,
+                input="Generate fragment",
+                model_settings=ModelSettings(),
+                tools=[],
+                output_schema=None,
+                handoffs=[],
+                tracing=ModelTracing.DISABLED,
+            ):
+                observed.append(event)
+
+    assert any(isinstance(event, ResponseIncompleteEvent) for event in observed)
+    incomplete = next(event for event in observed if isinstance(event, ResponseIncompleteEvent))
+    assert incomplete.response.status == "incomplete"
+    assert incomplete.response.incomplete_details is not None
+    assert incomplete.response.incomplete_details.reason == "max_output_tokens"
+
+
+async def test_chatcmpl_stream_response_empty_length_still_raises_model_behavior_error() -> None:
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        chunk: dict[str, Any] = {
+            "id": "chat-empty-trunc",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "gateway-model",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+        }
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n",
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as transport:
+        client = AsyncOpenAI(
+            api_key="test", base_url="https://gateway.example", http_client=transport
+        )
+        model = OpenAIChatCompletionsModel(model="gateway-model", openai_client=client)
+        with pytest.raises(
+            ModelBehaviorError, match="produced no assistant text, tool call, or refusal"
+        ):
+            async for _ in model.stream_response(
+                system_instructions=None,
+                input="Generate fragment",
+                model_settings=ModelSettings(),
+                tools=[],
+                output_schema=None,
+                handoffs=[],
+                tracing=ModelTracing.DISABLED,
+            ):
+                pass
+
+
+async def test_chatcmpl_stream_response_emits_incomplete_on_partial_content_filter() -> None:
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        chunks: list[dict[str, Any]] = [
+            {
+                "id": "chat-cf",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "gateway-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": "<section>partial"},
+                        "finish_reason": None,
+                    }
+                ],
+            },
+            {
+                "id": "chat-cf",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "gateway-model",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "content_filter"}],
+            },
+        ]
+        payload = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=payload + "data: [DONE]\n\n",
+        )
+
+    observed: list[Any] = []
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as transport:
+        client = AsyncOpenAI(
+            api_key="test", base_url="https://gateway.example", http_client=transport
+        )
+        model = OpenAIChatCompletionsModel(model="gateway-model", openai_client=client)
+        with pytest.raises(ModelBehaviorError, match="response\\.incomplete.*content_filter"):
+            async for event in model.stream_response(
+                system_instructions=None,
+                input="Generate fragment",
+                model_settings=ModelSettings(),
+                tools=[],
+                output_schema=None,
+                handoffs=[],
+                tracing=ModelTracing.DISABLED,
+            ):
+                observed.append(event)
+
+    assert any(isinstance(event, ResponseIncompleteEvent) for event in observed)
+    incomplete = next(event for event in observed if isinstance(event, ResponseIncompleteEvent))
+    assert incomplete.response.status == "incomplete"
+    assert incomplete.response.incomplete_details is not None
+    assert incomplete.response.incomplete_details.reason == "content_filter"
+    assert isinstance(incomplete.response.output[0], ResponseOutputMessage)
+    assert incomplete.response.output[0].status == "incomplete"

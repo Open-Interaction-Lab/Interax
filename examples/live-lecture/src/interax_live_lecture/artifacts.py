@@ -20,7 +20,14 @@ from google.protobuf.json_format import ParseDict
 
 from a2a_adapters.artifacts import active_revision, generated_visible
 from interax_live_lecture.page_titles import plain_page_title
-from interax_work.status_view import StatusSnapshot
+from interax_live_lecture.themes import (
+    ArtDirection,
+    ThemeName,
+    normalize_theme,
+    parse_art_direction,
+    resolve_theme,
+)
+from interax_work.status_view import PlanStatus, StatusSnapshot
 
 EXTENSION = "urn:interax:a2a:narration:v1"
 ARTIFACT_ID = "narration"
@@ -83,37 +90,78 @@ def _steps(page_id: str, title: str, content: str, request_id: str | None) -> St
     return steps
 
 
-def page_narration(snapshot: StatusSnapshot) -> list[tuple[str, Steps | None]]:
-    """Every page that has Items, in display order, with its steps.
+def _pending_slide_plans(snapshot: StatusSnapshot) -> dict[int, PlanStatus]:
+    """Map pageid -> active pending/processing slide PlanStatus, excluding deleted pages."""
+    deleted_pageids = {
+        page.pageid for page in snapshot.renderboard.pages if page.status == "deleted"
+    }
+    pending: dict[int, PlanStatus] = {}
+    for plan in snapshot.plan_items:
+        if (
+            plan.kind == "slide"
+            and plan.pageid is not None
+            and plan.pageid not in deleted_pageids
+            and plan.status in {"pending", "processing"}
+        ):
+            pending[plan.pageid] = plan
+    return pending
 
-    ``None`` marks a page whose Items exist but none carries a script yet: its narration may
-    still be on the way, so a publisher holds later pages back while the request is running.
-    """
-    pages: list[tuple[str, Steps | None]] = []
-    for page in sorted(snapshot.renderboard.pages, key=lambda p: (p.index, p.pageid)):
-        if page.status == "deleted":
+
+def _ordered_course_pages(
+    snapshot: StatusSnapshot, pending_slides: dict[int, PlanStatus]
+) -> list[tuple[int, str]]:
+    """Return active renderboard pages and pending unmaterialized slides in display order."""
+    entries: list[tuple[int, str]] = [
+        (page.pageid, plain_page_title(page.title) or f"页面 {page.pageid}")
+        for page in sorted(snapshot.renderboard.pages, key=lambda p: (p.index, p.pageid))
+        if page.status != "deleted"
+    ]
+    existing_ids = {pageid for pageid, _ in entries}
+    for pageid in sorted(pending_slides):
+        if pageid in existing_ids:
             continue
-        items = [item for item in snapshot.items if item.pageid == page.pageid and not item.deleted]
+        title = plain_page_title(pending_slides[pageid].title) or f"页面 {pageid}"
+        insert_at = next(
+            (idx for idx, (existing_id, _) in enumerate(entries) if existing_id > pageid),
+            len(entries),
+        )
+        entries.insert(insert_at, (pageid, title))
+    return entries
+
+
+def page_narration(snapshot: StatusSnapshot) -> list[tuple[str, Steps | None]]:
+    """Every page that has Items or an active planned slide, in display order, with its steps.
+
+    ``None`` marks a page whose slide is planned or whose Items exist without a script yet: its
+    narration may still be on the way, so a publisher holds later pages back while the request is
+    running.
+    """
+    pending_slides = _pending_slide_plans(snapshot)
+    pages: list[tuple[str, Steps | None]] = []
+    for pageid, title in _ordered_course_pages(snapshot, pending_slides):
+        items = [item for item in snapshot.items if item.pageid == pageid and not item.deleted]
         if not items:
+            if pageid in pending_slides:
+                pages.append((str(pageid), None))
             continue
         steps: Steps | None = None
         for item in items:
             revision = active_revision(item)
             if generated_visible(item) and revision is not None and revision.content:
                 steps = _steps(
-                    str(page.pageid),
-                    plain_page_title(page.title) or f"页面 {page.pageid}",
+                    str(pageid),
+                    title,
                     revision.content,
                     revision.request_id,
                 )
                 if steps is not None:
                     break
-        pages.append((str(page.pageid), steps))
+        pages.append((str(pageid), steps))
     return pages
 
 
 def waiting_requests(snapshot: StatusSnapshot) -> dict[str, str | None]:
-    """For every page that has Items, the request that last wrote one of them.
+    """For every page that has Items or a pending slide, the request that owns its pending script.
 
     A page still waiting for its script holds back only the pages of its own request: a page a
     follow-up puts in the middle of the lecture must not take back the pages after it.
@@ -123,6 +171,9 @@ def waiting_requests(snapshot: StatusSnapshot) -> dict[str, str | None]:
         revision = active_revision(item)
         if item.pageid is not None and not item.deleted and revision is not None:
             written[str(item.pageid)] = revision.request_id
+    for pageid, plan in _pending_slide_plans(snapshot).items():
+        if plan.request_id is not None or str(pageid) not in written:
+            written[str(pageid)] = plan.request_id
     return written
 
 
@@ -132,23 +183,18 @@ def page_views(snapshot: StatusSnapshot) -> list[dict[str, str]]:
     A frontend whose model speaks with the learner cannot look at the pages. With this it can
     say what is on any of them and knows what the learner is looking at.
     """
+    pending_slides = _pending_slide_plans(snapshot)
     views: list[dict[str, str]] = []
-    for page in sorted(snapshot.renderboard.pages, key=lambda p: (p.index, p.pageid)):
-        if page.status == "deleted":
-            continue
+    for pageid, title in _ordered_course_pages(snapshot, pending_slides):
         shown = sorted(
-            (
-                item
-                for item in snapshot.items
-                if item.pageid == page.pageid and generated_visible(item)
-            ),
+            (item for item in snapshot.items if item.pageid == pageid and generated_visible(item)),
             key=lambda item: item.z_index,
         )
         abstracts = [item.abstract for item in shown if item.abstract]
         if abstracts:
             view = {
-                "pageId": str(page.pageid),
-                "title": plain_page_title(page.title) or f"页面 {page.pageid}",
+                "pageId": str(pageid),
+                "title": title,
                 "shows": " ".join(abstracts),
             }
             revisions = [active_revision(item) for item in shown]
@@ -166,6 +212,8 @@ def page_views(snapshot: StatusSnapshot) -> list[dict[str, str]]:
                     json.dumps(json.loads(source), ensure_ascii=False) for source in sources
                 )
             views.append(view)
+        elif pageid in pending_slides:
+            views.append({"pageId": str(pageid), "title": title, "shows": ""})
     return views
 
 
@@ -217,6 +265,86 @@ def narration_steps(
     return sorted(steps, key=lambda step: step.get("turn", 0))
 
 
+def _latest_course_visual(snapshot: StatusSnapshot) -> tuple[ThemeName | None, ArtDirection | None]:
+    """Resolve the chronologically latest active course theme or custom art direction."""
+    active_pages = {page.pageid for page in snapshot.renderboard.pages if page.status == "active"}
+    request_order = {record.request_id: index for index, record in enumerate(snapshot.requests)}
+    plan_order = {plan.id: index for index, plan in enumerate(snapshot.plan_items)}
+    plan_request = {plan.id: plan.request_id for plan in snapshot.plan_items}
+
+    slides: list[tuple[tuple[int, int, str, int, int], str]] = []
+    for item in snapshot.items:
+        if item.deleted or item.pageid is None:
+            continue
+        if active_pages and item.pageid not in active_pages:
+            continue
+        if not (item.id == "slide" or item.id.endswith(":slide")):
+            continue
+        revision = active_revision(item)
+        if revision is None or not revision.content:
+            continue
+        plan_id = revision.plan_item_id
+        req_id = revision.request_id or (plan_request.get(plan_id) if plan_id is not None else None)
+        key = (
+            request_order.get(req_id, -1) if req_id is not None else -1,
+            plan_order.get(plan_id, -1) if plan_id is not None else -1,
+            revision.created_at,
+            item.active_revision,
+            item.pageid,
+        )
+        slides.append((key, revision.content))
+
+    for _, content in sorted(slides, key=lambda pair: pair[0], reverse=True):
+        source_match = _SOURCE.search(content)
+        if source_match is not None:
+            try:
+                carried = json.loads(source_match.group(1))
+            except ValueError:
+                carried = None
+            if isinstance(carried, dict):
+                raw_art = (
+                    carried.get("art_direction")
+                    if "art_direction" in carried
+                    else carried.get("design")
+                )
+                art = parse_art_direction(raw_art)
+                if art is not None:
+                    return (None, art)
+                matched = normalize_theme(carried.get("theme"))
+                if matched is not None:
+                    return (matched, None)
+
+    for _, content in sorted(slides, key=lambda pair: pair[0][-1]):
+        script_match = _SCRIPT.search(content)
+        if script_match is not None:
+            try:
+                script = json.loads(script_match.group(1))
+            except ValueError:
+                script = None
+            if isinstance(script, dict) and isinstance(script.get("learner"), dict):
+                learner = cast(dict[str, Any], script["learner"])
+                raw_art = (
+                    learner.get("art_direction")
+                    if "art_direction" in learner
+                    else learner.get("design")
+                )
+                art = parse_art_direction(raw_art)
+                if art is not None:
+                    return (None, art)
+                return (resolve_theme(learner.get("theme"), style=learner.get("style")), None)
+    return (None, None)
+
+
+def course_theme(snapshot: StatusSnapshot) -> ThemeName | None:
+    """Resolve the chronologically latest active preset course theme from lecture slides."""
+    return _latest_course_visual(snapshot)[0]
+
+
+def course_art_direction(snapshot: StatusSnapshot) -> ArtDirection | None:
+    """Resolve the chronologically latest active custom art direction from lecture slides."""
+    return _latest_course_visual(snapshot)[1]
+
+
 def narration_artifact(
     session_id: str,
     steps: Steps,
@@ -224,6 +352,10 @@ def narration_artifact(
     complete: bool,
     pages: Sequence[dict[str, str]] = (),
     deleted_pages: Sequence[str] = (),
+    page_digests: dict[str, str] | None = None,
+    heard_pages: Sequence[str] = (),
+    theme: ThemeName | None = None,
+    art_direction: ArtDirection | None = None,
 ) -> Artifact:
     part = Part(media_type="application/json")
     ParseDict(
@@ -233,7 +365,15 @@ def narration_artifact(
             "steps": steps,
             "complete": complete,
             "pages": list(pages),
+            **({"pageDigests": page_digests} if page_digests else {}),
             **({"deletedPageIds": list(deleted_pages)} if deleted_pages else {}),
+            **({"heardPageIds": list(heard_pages)} if heard_pages else {}),
+            **({"courseTheme": theme} if theme is not None else {}),
+            **(
+                {"courseArtDirection": art_direction.model_dump(mode="json")}
+                if art_direction is not None
+                else {}
+            ),
         },
         part.data,
     )

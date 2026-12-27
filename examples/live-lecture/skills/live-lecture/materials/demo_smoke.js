@@ -80,6 +80,23 @@ const sandbox = {
   cancelIdleCallback: quiet, addEventListener: hear,
 };
 for (const name of OFFERED) sandbox[name] = standIn();
+sandbox.CS = {
+  setClass: quiet,
+  clearAll: quiet,
+  link: quiet,
+  prefersReduced: false,
+  mount(opts) {
+    const stage = standIn();
+    const ctx = opts && typeof opts === "object" && opts.ctx ? opts.ctx : {};
+    const steps = opts && Array.isArray(opts.steps) ? opts.steps : [];
+    for (const step of steps) {
+      if (step && typeof step.apply === "function") {
+        later.push(() => step.apply(stage, ctx));
+      }
+    }
+    return standIn();
+  },
+};
 for (const name of JSON.parse(fs.readFileSync(namesFile, "utf8"))) sandbox[name] ??= standIn();
 for (const name of ["window", "self", "globalThis", "top", "parent"]) sandbox[name] = sandbox;
 const context = vm.createContext(sandbox);

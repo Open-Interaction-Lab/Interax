@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from collections.abc import Awaitable, Callable, Sequence
 from importlib import import_module
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -49,6 +50,7 @@ def main(
     application: str | None = None,
     allow_quick_answer: bool = True,
     skill_root: Path = Path("skills"),
+    on_shutdown: Sequence[Callable[[], Awaitable[None]]] = (),
 ) -> None:
     parser = argparse.ArgumentParser(description="Interax Work A2A 1.0 server")
     parser.add_argument("--config", type=Path, default=Path("interax.toml"))
@@ -94,6 +96,7 @@ def main(
         allow_quick_answer=allow_quick_answer,
         token=token,
         artifact_publishers=artifact_publishers,
+        on_shutdown=on_shutdown,
     )
     uvicorn.run(app, host=args.host, port=args.port, timeout_graceful_shutdown=5)
 

@@ -118,6 +118,15 @@ def test_component_documents_autoplay_video_with_a_sound_fallback() -> None:
     source = component_document("<video controls src='scene.mp4'></video>")
     assert "video.autoplay=true" in source
     assert "video.play()" in source
+
+
+def test_component_documents_keep_fragment_links_inside_the_component() -> None:
+    source = component_document(
+        '<a href="#details">Details</a><section id="details">Text</section>'
+    )
+
+    assert "href.startsWith('#')" in source
+    assert "scrollIntoView" in source
     assert "video.muted=true" in source
     assert "开启声音" in source
     assert "loadeddata" in source
@@ -475,7 +484,7 @@ async def test_generic_item_restore_resolves_renderboard_identity(tmp_path: Path
         await agent.restore_content_item("renderboard:0:missing", 0)
 
 
-async def test_independent_generators_overlap_and_same_item_remains_exclusive(
+async def test_generators_on_different_pages_overlap_and_same_page_remains_exclusive(
     tmp_path: Path,
 ) -> None:
     agent = configured_agent(tmp_path)
@@ -495,15 +504,17 @@ async def test_independent_generators_overlap_and_same_item_remains_exclusive(
             files=(),
             generate_content=True,
             renderboard_operation=RenderboardOperation(
-                action="create_item", pageid=0, item_id=identity, content="Loading"
+                action="create_item", pageid=pageid, item_id=identity, content="Loading"
             ),
         )
-        for identity in ("first", "second")
+        for pageid, identity in enumerate(("first", "second"))
     ]
     from interax_work.plans import conflicts
 
     assert not conflicts(plans[0], plans[1])
     assert conflicts(plans[0], plans[0])
+    same_page = plans[1].renderboard_operation.model_copy(update={"pageid": 0})
+    assert conflicts(plans[0], plans[1].model_copy(update={"renderboard_operation": same_page}))
     add_plan(internal_session(agent), plans)
     result = await agent.run(executor=CallbackExecutor(generate))
     assert result.completed

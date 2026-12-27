@@ -1,0 +1,2250 @@
+[
+  {
+    "id": "01-1",
+    "course": "cs1501",
+    "title": "Compilation and Execution Pipeline",
+    "shows": "Source code .cpp goes through the pipeline Preprocess → Compile → Assemble → Link → Executable → Load into memory and run. Highlight one box per stage to show how one line of hello.cpp becomes a machine-runnable program, emphasizing that compiled languages “translate first, then run.”",
+    "steps": [
+      {
+        "text": "Start: The programmer writes the source file hello.cpp, containing human-readable C++ code that the CPU cannot yet understand.",
+        "say": "We write hello.cpp, human-readable C++ code that the CPU cannot yet understand."
+      },
+      {
+        "text": "Preprocessing: expand #include, replace macros, and remove comments. Line 2's <iostream> is inserted in full, yielding “clean” source code.",
+        "say": "Preprocessing expands include, replaces macros, and removes comments, inserting the entire iostream header to yield clean source code."
+      },
+      {
+        "text": "Compilation: The compiler translates this C++ source code into corresponding assembly code (mnemonics such as mov / call).",
+        "say": "Compilation translates C++ source code into assembly code—mnemonics such as mov and call."
+      },
+      {
+        "text": "Assembly: The assembler translates the assembly code instruction by instruction into binary machine code, producing the object file hello.o (which cannot yet be run directly).",
+        "say": "The assembler translates the assembly code instruction by instruction into binary machine code, producing hello.o, but it cannot yet be run directly."
+      },
+      {
+        "text": "Linking (link): merge hello.o with code such as cout from the standard library, resolve cross-file symbols, and assemble a complete executable file.",
+        "say": "Linking merges hello.o with code such as cout from the standard library, resolves cross-file symbols, and assembles a complete executable file."
+      },
+      {
+        "text": "Produce the executable file a.out: it contains all the required machine code, is stored on disk, and can now run independently.",
+        "say": "This produces a.out, which contains all the required machine code, is stored on disk, and can now run independently."
+      },
+      {
+        "text": "Load (load) + Run: read a.out into memory; the CPU fetches and executes instructions, and the screen prints Hello, CS1501!",
+        "say": "During loading, a.out is read into memory; the CPU fetches and executes instructions, and the screen prints Hello, CS1501! The linking stage is the most error-prone: if symbol resolution fails, an error is reported."
+      }
+    ]
+  },
+  {
+    "id": "01-2",
+    "course": "cs1501",
+    "title": "Von Neumann Architecture",
+    "shows": "Five major components: CPU (arithmetic unit + control unit), memory, input, output. The animation shows the stored-program concept: instructions and data are both stored in memory; the CPU runs a Fetch → Decode → Execute loop; data flows along the bus.",
+    "steps": [
+      {
+        "text": "The five major components of the von Neumann architecture: input device, memory, output device, and the control unit and arithmetic unit that make up the CPU.",
+        "say": "Let's start with the five major components of the von Neumann architecture: input, output, memory, plus the control unit and arithmetic unit inside the CPU."
+      },
+      {
+        "text": "Stored-program concept: instructions and data are both stored in binary in the same memory. This is exactly what distinguishes it from ENIAC.",
+        "say": "Its core idea is the stored-program concept: instructions and data are both stored in binary in the same memory. That is the biggest difference from ENIAC."
+      },
+      {
+        "text": "The program is loaded from the input device into memory. The PC (program counter) points to the address of the next instruction to execute, 0x00.",
+        "say": "The program is first loaded from the input device into memory. The program counter PC points to the address of the next instruction to execute, here address zero."
+      },
+      {
+        "text": "Fetch: using PC=0x00, the control unit fetches the instruction LOAD from memory and sends it along the data flow to the control unit's IR (instruction register).",
+        "say": "In the fetch stage, the control unit uses PC equal to address zero to fetch the LOAD instruction from memory and send it to the instruction register IR."
+      },
+      {
+        "text": "Decode: the control unit decodes LOAD in IR into control signals (control flow, dashed lines); meanwhile PC automatically +4, pointing ahead to the next instruction at 0x04.",
+        "say": "In the decode stage, the control unit translates LOAD in IR into control signals; meanwhile PC automatically increments by four, pointing ahead to the next instruction at address four."
+      },
+      {
+        "text": "Execute: LOAD reads data 7 from memory into the arithmetic unit register acc. Control signals drive the ALU to complete the operation.",
+        "say": "In the execute stage, LOAD reads data 7 from memory into the arithmetic unit's accumulator acc, and control signals drive the ALU to complete the operation."
+      },
+      {
+        "text": "Loop: the same Fetch → Decode → Execute cycle runs again — fetch ADD using PC=0x04, compute acc = 7 + 3 = 10, then present the result via the output device.",
+        "say": "Next comes the loop: the same fetch, decode, execute cycle runs again. Using PC equal to address four, fetch ADD, compute acc = 7 + 3 = 10, and present the result through the output device."
+      },
+      {
+        "text": "In one sentence: the CPU continuously repeats Fetch → Decode → Execute; instructions and data share memory, and all memory contents are lost after power-off.",
+        "say": "To summarize, the CPU continuously repeats fetch, decode, execute; instructions and data both live in memory, and memory contents are lost after power-off — this is the easiest point to overlook."
+      }
+    ]
+  },
+  {
+    "id": "02-1",
+    "course": "cs1501",
+    "title": "Variables and Assignment",
+    "shows": "Variables = named memory boxes; int a=3; int b=5; a=b; demonstrates that assignment is a one-way copy that overwrites the old value while b stays unchanged. See the finished form in TEMPLATE.html for direct reference.",
+    "steps": [
+      {
+        "text": "Two variables a and b are defined but have no valid value yet; treat their boxes as empty for now.",
+        "say": "We have two variables, a and b. They are like named boxes, and they are still empty."
+      },
+      {
+        "text": "Execute int a = 3; — write the literal 3 into a's box (this is initialization).",
+        "say": "Execute int a = 3 to put 3 into a's box; this is called initialization."
+      },
+      {
+        "text": "Execute int b = 5; — write 5 into b's box. At this point a=3, b=5.",
+        "say": "Execute int b = 5 to put 5 into b's box. Now a is 3 and b is 5."
+      },
+      {
+        "text": "Execute a = b; Step ①: read b's current value 5 and prepare to copy it. b is only read and remains unaffected.",
+        "say": "Execute a = b. First, read b's value, 5; b itself does not change."
+      },
+      {
+        "text": "Step ②: write the copied 5 into a; a's original 3 is overwritten and permanently lost.",
+        "say": "Second, write 5 into a; a's original 3 is overwritten and gone."
+      },
+      {
+        "text": "End: a == 5, b == 5. They have the same value but are independent—assignment is a one-way copy, not binding.",
+        "say": "At the end, a and b are both 5, but they are two independent boxes. Assignment is just a copy, not binding."
+      }
+    ]
+  },
+  {
+    "id": "02-2",
+    "course": "cs1501",
+    "title": "Integer Division vs Floating-Point Division",
+    "shows": "9/5 gives 1 (integer division truncation), 9.0/5 gives 1.8. Compare both expressions; emphasize that operand types determine the operation type and the trap that double x=9/4 still yields 2.0.",
+    "steps": [
+      {
+        "text": "The same / can yield different results. First look at the types of the operands on both sides.",
+        "say": "The same division operator can yield different results; the key is the operand types."
+      },
+      {
+        "text": "Left: 9 / 5 — both sides are int. Two integers divided → integer division.",
+        "say": "On the left, 9 divided by 5: both sides are int, so it performs integer division."
+      },
+      {
+        "text": "Integer division drops the fractional part directly (truncation, not rounding): 1.8 truncates to 1.",
+        "say": "Integer division drops the fractional part directly; it does not round, so 1.8 truncates to 1."
+      },
+      {
+        "text": "Right: 9.0 / 5 — 9.0 is double, so integer 5 is promoted to double before division.",
+        "say": "On the right, 9.0 is double; integer 5 is promoted to double before division."
+      },
+      {
+        "text": "Floating-point division keeps decimals: 9.0/5 == 1.8. In short: operand types determine the operation type.",
+        "say": "Floating-point division keeps decimals: 9.0 divided by 5 gives 1.8, so operand types determine the operation type."
+      },
+      {
+        "text": "Trap: double x = 9 / 4; — the right side is evaluated as int first, and 9/4 truncates to 2.",
+        "say": "Here is a trap: with double x = 9 / 4;, the right side is evaluated as int first, so 9/4 truncates to 2."
+      },
+      {
+        "text": "Assigning to double only pads 2 to 2.0; it never becomes 2.25 again—the division was already done before assignment!",
+        "say": "Assigning to double only turns 2 into 2.0; it does not become 2.25, because the division was already done before assignment."
+      },
+      {
+        "text": "Want 2.25? Make the division itself floating-point: write 9.0/4 or cast (double)9/4.",
+        "say": "To get 2.25, make the division floating-point: write 9.0/4 or cast 9 to double before dividing."
+      }
+    ]
+  },
+  {
+    "id": "02-3",
+    "course": "cs1501",
+    "title": "Sign-Magnitude / Ones' Complement / Two's Complement",
+    "shows": "Use 8 bits to demonstrate -5's sign-magnitude → ones' complement → two's complement conversion (sign bit, bitwise inversion, +1), and explain that computers store negatives in two's complement, turning subtraction into addition. Show the bit cells changing one by one.",
+    "steps": [
+      {
+        "text": "The number to represent is -5. First, sign-magnitude: the leftmost bit is the sign bit; 1 means negative. The right 7 bits are the binary of absolute value 5: 0000101.",
+        "say": "We want to represent negative five. Start with sign-magnitude: the leftmost bit is the sign bit; one means negative, and the right seven bits are five in binary."
+      },
+      {
+        "text": "For positive numbers, all three representations are identical; only negative numbers need conversion. Now convert sign-magnitude to ones' complement.",
+        "say": "For positive numbers, all three forms are the same; only negative numbers need conversion. Now convert sign-magnitude to ones' complement."
+      },
+      {
+        "text": "Ones' complement rule: leave the sign bit unchanged; invert all 7 magnitude bits one by one (0↔1). Yellow marks the bits about to flip.",
+        "say": "The ones' complement rule is to leave the sign bit unchanged and invert the seven magnitude bits one by one. Watch the yellow bits."
+      },
+      {
+        "text": "Inversion complete: 0000101 → 1111010; the sign bit is still 1. The ones' complement is 1 1111010.",
+        "say": "Inversion complete, giving the ones' complement. The sign bit is still one, and the magnitude bits are now 1111010."
+      },
+      {
+        "text": "Two's complement rule: add 1 to the ones' complement. Here the least significant bit is 0 + 1 = 1, so there is no carry; only the rightmost bit changes (yellow).",
+        "say": "To get two's complement, add one to the ones' complement. Here the least significant bit gives zero plus one equals one, with no carry, so only the rightmost bit changes."
+      },
+      {
+        "text": "Adding 1 is complete: the two's complement is 1 1111011. This is how -5 is actually stored in memory.",
+        "say": "Adding one is complete, giving the two's complement 11111011. This is how negative five is actually stored in memory."
+      },
+      {
+        "text": "Why bother converting to two's complement? Because it turns subtraction into addition. Verify: add 3 to the two's complement of -5.",
+        "say": "Why bother converting to two's complement? Because it turns subtraction into addition. Let's verify by adding three to negative five's two's complement."
+      },
+      {
+        "text": "11111011(-5) + 00000011(3); discard the overflow beyond the highest bit = 11111110, exactly the two's complement of -2. The CPU performs subtraction with a single adder.",
+        "say": "Negative five's two's complement plus three, discarding the overflow beyond the highest bit, gives 11111110, exactly the two's complement of negative two. The CPU completes subtraction using just one adder."
+      }
+    ]
+  },
+  {
+    "id": "02-4",
+    "course": "cs1501",
+    "title": "Prefix ++i and Postfix i++",
+    "shows": "Difference: ++i increments then yields the value; i++ yields the old value then increments. Compare variable boxes and expression-result timing along the two lines j=i++ vs. j=++i.",
+    "steps": [
+      {
+        "text": "Initial state: on both sides i = 3 and j is unassigned. We compare j = i++ with j = ++i.",
+        "say": "Let's start with both sides at i equal to 3, with j still unassigned, and compare postfix with prefix."
+      },
+      {
+        "text": "First look only at the left postfix i++. Step 1: read i's old value 3 as the expression's value (i has not changed yet).",
+        "say": "Start with the left postfix i plus plus. First, read i's old value, 3, as the expression value; i hasn't changed yet."
+      },
+      {
+        "text": "Postfix i++ step 2: i increments to 4. Note that the expression's value is still the saved old value 3; it does not change.",
+        "say": "Step two: i increments to 4, but the expression value is still the saved old value, 3; it doesn't change."
+      },
+      {
+        "text": "Postfix i++ step 3: assign the expression's value 3 to j. Result: i==4, j==3.",
+        "say": "Step three: assign the expression value 3 to j, so the result is i equal to 4 and j equal to 3."
+      },
+      {
+        "text": "Now look at the right prefix ++i. Step 1: increment i to 4 first (the reverse of postfix order).",
+        "say": "Now look at the right prefix plus plus i. Step one is to increment i to 4 first, the reverse of postfix order."
+      },
+      {
+        "text": "Prefix ++i step 2: read i's new value 4 as the expression's value.",
+        "say": "Step two: read i's new value, 4, as the expression value."
+      },
+      {
+        "text": "Prefix ++i step 3: assign the expression's value 4 to j. Result: i==4, j==4.",
+        "say": "Step three: assign the expression value 4 to j, so the result is i equal to 4 and j equal to 4."
+      },
+      {
+        "text": "Side-by-side: i is 4 on both sides (the increment effect is the same); the only difference is j — postfix takes the old value 3, prefix takes the new value 4.",
+        "say": "Side by side, i is 4 in both cases, so the increment effect is the same. The difference is only in j: postfix takes the old value 3, while prefix takes the new value 4. That timing of when the value is taken is the easiest thing to get wrong."
+      }
+    ]
+  },
+  {
+    "id": "02-5",
+    "course": "cs1501",
+    "title": "Implicit Type Conversion and Promotion",
+    "shows": "When mixing int + double, int is promoted to double; assigning to a lower-precision type truncates. Show the promotion of 3 + 4.5 and the truncation of int x = 4.7 to 4.",
+    "steps": [
+      {
+        "text": "Look at the expression 3 + 4.5: the left side is int, the right side is double—the two types differ.",
+        "say": "Let's look at this expression: the left side is the integer 3, and the right side is the floating-point value 4.5. Their types are different."
+      },
+      {
+        "text": "Promotion: the smaller-range int 3 is automatically converted to double 3.0 to match double.",
+        "say": "Before the operation, the integer 3 is promoted to the floating-point value 3.0 to match the higher-precision double."
+      },
+      {
+        "text": "Now both sides are double, so 3.0 + 4.5 gives 7.5, also a double.",
+        "say": "Now both sides are double, so adding them gives 7.5, and the result is also double."
+      },
+      {
+        "text": "In the other direction: assign double 4.7 to int x—the target type has lower precision.",
+        "say": "In reverse, assign the floating-point value 4.7 to the integer x. The target type has lower precision."
+      },
+      {
+        "text": "Truncation: assignment simply discards the fractional part; 4.7 becomes 4 (not rounding!).",
+        "say": "The fractional part is simply discarded during assignment: 4.7 becomes 4. Note that this is not rounding."
+      },
+      {
+        "text": "In short: operations promote to higher precision, and assignments truncate to lower precision. Beware the trap in double r = 9/4;: integer division first yields 2, then converts to 2.0.",
+        "say": "To summarize: operations promote toward higher precision, while assignments truncate toward lower precision. The easiest mistake is integer division: for example, 9 divided by 4 first gives 2, which is then converted to 2.0."
+      }
+    ]
+  },
+  {
+    "id": "03-1",
+    "course": "cs1501",
+    "title": "if-else Execution Flow",
+    "shows": "A true condition takes the if branch; a false condition takes the else branch—always one of two. Highlight the decision diamond and both paths, with score>=60 as a pass/fail check.",
+    "steps": [
+      {
+        "text": "Start with Scenario 1: score = 75. We are about to enter the if-else decision.",
+        "say": "Let's start with Scenario 1. score is 75, and we're about to enter the if-else decision."
+      },
+      {
+        "text": "Execute if (score >= 60): evaluate the condition first. 75 >= 60 is true, so the result is true.",
+        "say": "We reach the if condition. First, is 75 greater than or equal to 60? Yes, so the result is true."
+      },
+      {
+        "text": "Condition is true → take the if branch and print \"passed\"; the else branch is skipped entirely.",
+        "say": "The condition is true, so take the if branch and print passed. The else branch is skipped entirely."
+      },
+      {
+        "text": "Now Scenario 2: change score to 50 and re-enter the same if-else.",
+        "say": "Now Scenario 2. Change score to 50 and re-enter the same if-else."
+      },
+      {
+        "text": "Execute if (score >= 60): 50 >= 60 is false, so the result is false.",
+        "say": "We execute the if condition. Is 50 greater than or equal to 60? No, so the result is false."
+      },
+      {
+        "text": "Condition is false → skip the if branch and execute the else branch, printing \"failed\".",
+        "say": "The condition is false, so skip the if branch and go to the else branch, printing failed."
+      },
+      {
+        "text": "Summary: in the same if-else, the condition's truth value decides which path to take—exactly one of the two branches always runs, and both merge back into the following statements.",
+        "say": "To sum up, in the same if-else, the condition's truth value decides which path to take. Exactly one of the two branches always runs, and both merge back into the following statements. The most common mistake is forgetting that the else branch runs only when the condition is false."
+      }
+    ]
+  },
+  {
+    "id": "03-2",
+    "course": "cs1501",
+    "title": "Dangling else",
+    "shows": "else always binds to the nearest unmatched if. Show misleading indentation vs actual pairing, and compare behavior before and after adding braces. Classic pitfall.",
+    "steps": [
+      {
+        "text": "A nested if: outer if (x>=90) contains inner if (x>=95), with an else at the end. Question: which if does this else belong to?",
+        "say": "Let's look at this nested if: which if does the final else pair with?"
+      },
+      {
+        "text": "Indentation pushes else to the far left, making it look paired with the outer if (x>=90) — that's the programmer's intent.",
+        "say": "Look at the indentation: else is at the far left, as if it pairs with the outer if. That's our intuition."
+      },
+      {
+        "text": "But the compiler follows only the binding rule: else binds to the nearest unmatched if before it — that's the inner if (x>=95).",
+        "say": "But the compiler ignores indentation and follows one rule: else binds to the nearest unmatched if, so it pairs with the inner if."
+      },
+      {
+        "text": "Trace with x = 80: outer if (x>=90) is false, so the whole nested block is skipped — neither the inner if nor its else runs.",
+        "say": "Substitute x = 80: the outer if condition is false, so the whole block is skipped; neither the inner if nor its else runs."
+      },
+      {
+        "text": "Behavior differs from intent: intended “give B when x is in [90,95)”, but else can trigger only after entering the outer if. Fix — wrap the inner if in {}.",
+        "say": "So behavior differs from intent: we intended B for x in 90 to 95, but else never gets a chance. The fix is to add braces around the inner if."
+      },
+      {
+        "text": "After adding braces, the nearest unmatched if becomes the outer if (x>=90), and else binds to it as intended — behavior finally matches indentation.",
+        "say": "With braces, the nearest unmatched if becomes the outer if, so else binds to it and behavior matches indentation. The easiest mistake is forgetting braces and letting else pair with the wrong if."
+      }
+    ]
+  },
+  {
+    "id": "03-3",
+    "course": "cs1501",
+    "title": "switch and fall-through",
+    "shows": "After matching a case, without break, execution continues downward through later cases. The animation demonstrates both paths with and without break, emphasizing break's role and intentional fall-through usage.",
+    "steps": [
+      {
+        "text": "Scenario: grade = 8 (score in the 80s). switch compares it with each case constant one by one.",
+        "say": "We look at this switch and compare grade's value 8 against each case constant, searching from front to back for a match."
+      },
+      {
+        "text": "Comparison hits case 8 — control flow enters here. Note case 9 does not match and is skipped.",
+        "say": "When the comparison reaches case 8, it matches, so execution enters here; the preceding case 9 does not match and is skipped."
+      },
+      {
+        "text": "Execute the case 8 statement: cout << \"B\", outputting B.",
+        "say": "Execute the output inside case 8, printing the letter B."
+      },
+      {
+        "text": "Encounter break; — exit the entire switch; the later case 7 / default do not execute. Final output is only B.",
+        "say": "On hitting break, exit the whole switch; the later case 7 and default do not execute, so only B is output."
+      },
+      {
+        "text": "Now delete all three break statements (strikethrough means absent). With grade = 8 again, it hits case 8; see what happens…",
+        "say": "Now delete all three break statements, still with grade equal to 8, hitting case 8; let's see what happens."
+      },
+      {
+        "text": "Matching case 8 outputs B; without break, control flow does not stop and continues falling through to case 7, outputting C.",
+        "say": "Matching case 8 outputs B, but with no break, control does not stop and falls through to case 7, outputting C."
+      },
+      {
+        "text": "It falls all the way through, executing even default and outputting D. The result becomes \"BCD\" — the classic bug from forgetting break.",
+        "say": "It falls all the way through, executing even default and outputting D, so the result becomes \"BCD\" — the classic bug from forgetting break."
+      },
+      {
+        "text": "Conclusion: break is what makes switch \"execute only the matched section.\" Intentional empty-case fall-through (e.g., case 10: case 9: both assign A) is valid usage, but forgetting break is the top trap.",
+        "say": "Remember, break is what makes switch \"execute only the matched section\"; intentional empty-case fall-through is valid usage, but forgetting break is the top trap."
+      }
+    ]
+  },
+  {
+    "id": "03-4",
+    "course": "cs1501",
+    "title": "Short-Circuit Evaluation && and ||",
+    "shows": "&& stops when the left side is false; || stops when the left side is true; the right side is not evaluated. Use (p!=0 && x/p>1) to demonstrate how short-circuiting avoids division by zero, highlighting the skipped right operand.",
+    "steps": [
+      {
+        "text": "Scenario: p = 0, x = 8; evaluate p != 0 && x / p > 1. Note that x / p has a division-by-zero risk.",
+        "say": "Let's look at short-circuit evaluation. Here p is 0 and x is 8, and we are evaluating whether p is not 0 AND x divided by p is greater than 1. Note that x divided by p has a division-by-zero risk."
+      },
+      {
+        "text": "First evaluate the left operand p != 0: p is 0, so 0 != 0 is false.",
+        "say": "First, evaluate the left side: p is not equal to 0. p is 0, so 0 is not equal to 0 is false."
+      },
+      {
+        "text": "&& left side is false → the whole expression must be false. The right operand is skipped by short-circuiting; x / p is never executed, avoiding division by zero.",
+        "say": "The left side of AND is already false, so the whole expression must be false. The right side is short-circuited and skipped; x divided by p is never executed, so division by zero is avoided."
+      },
+      {
+        "text": "Contrast: change p to 2. The left operand 2 != 0 is true, so no early conclusion is possible; evaluation must continue with the right operand.",
+        "say": "For comparison, change p to 2. The left side 2 != 0 is true, so we cannot decide yet and must continue evaluating the right side."
+      },
+      {
+        "text": "Now safely evaluate the right operand: x / p = 8 / 2 = 4, and 4 > 1 is true. Both sides are true → the whole expression is true.",
+        "say": "Now safely evaluate the right side: x divided by p equals 8 divided by 2, which is 4, and 4 is greater than 1 is true. Both sides are true, so the whole expression is true."
+      },
+      {
+        "text": "Likewise, || is the reverse: replace && with ||. If the left side p != 0 is true, stop immediately (the whole expression is already true), and skip the right side; only when the left side is false do you continue to the right side.",
+        "say": "OR works the opposite way: replace AND with OR. If the left side p != 0 is true, stop immediately because the whole expression is already true, and skip the right side; only when the left side is false do you continue to the right side. The most common mistake is assuming both sides are always evaluated."
+      }
+    ]
+  },
+  {
+    "id": "03-5",
+    "course": "cs1501",
+    "title": "Conditional operator ?:",
+    "shows": "max = (a>b) ? a : b; The ternary operator is an expression form equivalent to if-else. Shows which branch value is taken when the condition is true/false.",
+    "steps": [
+      {
+        "text": "Initial: a = 3, b = 7, max is not yet determined. We will use the ternary operator to find the larger value.",
+        "say": "We see a is 3 and b is 7, and max is not set yet. Use the ternary operator to find the larger one."
+      },
+      {
+        "text": "Execute line 2: first evaluate the condition (a > b), i.e. 3 > 7. This step determines which branch is taken.",
+        "say": "First evaluate the condition a greater than b, which is 3 greater than 7, to see which branch is taken."
+      },
+      {
+        "text": "The condition result is false (3 is not greater than 7). The condition box turns red, indicating the false branch.",
+        "say": "3 is not greater than 7, so the condition is false; take the false branch after the colon."
+      },
+      {
+        "text": "Because the condition is false: take b on the right side of the colon as the value of the whole expression; the left side a is skipped and not evaluated.",
+        "say": "The false branch takes the value of b, so the a on the left is not evaluated."
+      },
+      {
+        "text": "Assign the branch value 7 to max. The ternary expression as a whole evaluates to 7 and writes it into the box.",
+        "say": "Assign b's value 7 to max; the whole expression evaluates to 7."
+      },
+      {
+        "text": "End: max == 7. It is equivalent to if (a>b) max=a; else max=b;, but written as a one-line expression.",
+        "say": "So max is 7. It is equivalent to if-else, but written as a one-line expression; note that when the condition is false, the value on the right of the colon is taken."
+      }
+    ]
+  },
+  {
+    "id": "04-1",
+    "course": "cs1501",
+    "title": "for Loop Execution Flow",
+    "shows": "Exact order of for(init; cond; update): init once → check cond → if true run body → update → check again… Illustrated with counter boxes + four-step loop arrow animation.",
+    "steps": [
+      {
+        "text": "Setup: int sum = 0; initializes the accumulator outside the loop. i does not exist yet.",
+        "say": "First, initialize sum to 0 outside the loop; i does not exist yet."
+      },
+      {
+        "text": "① init: Execute int i = 1. This runs only once, assigning the loop variable its initial value.",
+        "say": "Step one is init: execute int i = 1. This happens only once, assigning the loop variable its initial value."
+      },
+      {
+        "text": "② cond: Check i <= 3 → 1<=3 is true, so enter the loop body.",
+        "say": "Step two checks the condition: i is less than or equal to 3, so we enter the loop body."
+      },
+      {
+        "text": "③ body: Execute sum += i → sum = 0+1 = 1.",
+        "say": "Step three runs the loop body: add i to sum; sum is now 1."
+      },
+      {
+        "text": "④ update: After the loop body, execute i++ → i becomes 2, then return to ② to check again.",
+        "say": "Step four is update: increment i to 2, then return to step two and check again."
+      },
+      {
+        "text": "Round 2 (combined): 2<=3 true → body computes sum = 1+2 = 3 → update changes i to 3.",
+        "say": "In round two, 2 is less than or equal to 3, so sum becomes 3, then i increments to 3."
+      },
+      {
+        "text": "Round 3 (combined): 3<=3 true → body computes sum = 3+3 = 6 → update changes i to 4.",
+        "say": "In round three, 3 is less than or equal to 3, so sum becomes 6, then i increments to 4."
+      },
+      {
+        "text": "② cond again: 4<=3 is false → loop ends. sum == 6, and i immediately goes out of scope.",
+        "say": "Check the condition again: 4 is not less than or equal to 3, so the loop ends. Note that sum is 6, and i disappears when it goes out of scope."
+      }
+    ]
+  },
+  {
+    "id": "04-2",
+    "course": "cs1501",
+    "title": "while vs do-while",
+    "shows": "while checks first, then executes (possibly 0 times); do-while executes first, then checks (at least 1 time). Compare the execution counts with an example whose condition is initially false.",
+    "steps": [
+      {
+        "text": "Initial: n = 5. Both sides use the same condition n < 3 — and it is false from the start (5 is not less than 3).",
+        "say": "We see n starts at 5. Both conditions are n less than 3, which is false from the beginning."
+      },
+      {
+        "text": "while: The first step is to check n < 3. It checks the condition before deciding whether to enter the loop body.",
+        "say": "A while loop checks the condition first, then decides whether to enter the loop body."
+      },
+      {
+        "text": "while: Condition is false → the loop body is skipped, executes zero times, and ends immediately.",
+        "say": "The condition is false, so the loop body does not execute even once and ends immediately."
+      },
+      {
+        "text": "do-while: The first step directly executes the loop body. It runs once without checking the condition first.",
+        "say": "do-while is different: it executes the loop body first without checking the condition at all."
+      },
+      {
+        "text": "do-while: Only after running does it reach the trailing while (n < 3) to check. Condition is false → no more looping, ends.",
+        "say": "After one execution, it checks the condition. Since it is false, the loop stops."
+      },
+      {
+        "text": "Conclusion: With the same initially false condition, while runs 0 times and do-while runs 1 time. The difference comes only from the order of “check” and “execute”.",
+        "say": "So with the same false condition, while runs 0 times and do-while runs 1 time. The easiest mistake is forgetting that do-while always runs at least once."
+      }
+    ]
+  },
+  {
+    "id": "04-3",
+    "course": "cs1501",
+    "title": "break and continue",
+    "shows": "break exits the entire loop; continue skips the rest of the current iteration and proceeds to the next. Compare where both control-flow jumps land in the same loop.",
+    "steps": [
+      {
+        "text": "Both loop structures are identical: i runs from 1 to 5; the only difference is that when i==3, one uses break and the other uses continue.",
+        "say": "Let's look at two almost identical loops, both with i running from 1 to 5. The only difference is that at i equal to 3, one uses break and the other uses continue."
+      },
+      {
+        "text": "i = 1: not equal to 3, so cout << i; executes normally — both sides print 1.",
+        "say": "i equals 1, not 3, so both sides print 1 normally."
+      },
+      {
+        "text": "After i++, i = 2: still not equal to 3; both sides print 2.",
+        "say": "i becomes 2, still not equal to 3, so both sides print 2."
+      },
+      {
+        "text": "i = 3: the condition i==3 is true; both enter the branch — but their next jumps differ.",
+        "say": "Now i equals 3, so the condition is true. Both enter the branch, but what happens next is different."
+      },
+      {
+        "text": "break: control flow ⤵ exits the entire loop directly; continue: ↻ skips this iteration's cout and goes to i++ to enter the next iteration.",
+        "say": "break jumps straight out of the entire loop; continue skips this iteration's print and goes to i++ to start the next iteration."
+      },
+      {
+        "text": "On the break side: the loop has ended; control jumps to // after the loop. 3, 4, and 5 are never printed.",
+        "say": "On the break side, the loop has already ended, so 3, 4, and 5 are never printed."
+      },
+      {
+        "text": "On the continue side: the loop does not stop; i = 4 and i = 5 are not equal to 3, so it keeps printing 4 and 5.",
+        "say": "On the continue side, the loop does not stop. When i equals 4 and 5, it keeps printing."
+      },
+      {
+        "text": "Result: break outputs 1 2 (terminates early); continue outputs 1 2 4 5 (only the skipped 3 is missing; the loop runs to completion).",
+        "say": "So break outputs 1 and 2, while continue outputs 1, 2, 4, and 5. Remember, continue only skips the current iteration; the loop itself keeps going."
+      }
+    ]
+  },
+  {
+    "id": "04-4",
+    "course": "cs1501",
+    "title": "Nested Loops",
+    "shows": "The outer loop takes one step while the inner loop completes a full cycle. A 2D counter demonstrates the changing rhythms of i and j using a multiplication table / star triangle.",
+    "steps": [
+      {
+        "text": "Start: outer i and inner j have not started; the output area below is empty.",
+        "say": "Let's look at nested loops: the outer loop advances one step, and the inner loop must complete a full cycle."
+      },
+      {
+        "text": "Outer loop starts: i = 1; enter the inner loop and initialize j to 1.",
+        "say": "Outer i starts at 1, then we enter the inner loop and set j to 1 as well."
+      },
+      {
+        "text": "Inner loop, 1st time: j=1 <= i=1 is true; print one *.",
+        "say": "On the first inner check, j is 1 and i is 1, so the condition is true and one star is printed."
+      },
+      {
+        "text": "Key step: outer ++i sets i = 2; inner resets j to 1 and begins a new round.",
+        "say": "Notice here: outer i increments to 2, and inner j is reset to 1 to start a new round."
+      },
+      {
+        "text": "This round's inner condition j <= 2: print one for j=1 and one for j=2; this row gets two *.",
+        "say": "This round the inner condition is j <= 2, so j=1 and j=2 each print once, giving two stars on this row."
+      },
+      {
+        "text": "Outer ++i → i = 3; j resets to 1 again; this round runs three times, printing three *.",
+        "say": "Outer i increments to 3, and j resets to 1 again; this round runs three times and prints three stars."
+      },
+      {
+        "text": "Done: outer takes 3 steps; inner runs 1, 2, and 3 times, for 6 * total, forming a triangle.",
+        "say": "Finally, the outer loop took three steps, and the inner loop ran one, two, and three times, for six stars total, forming a triangle. The most common mistake is forgetting to reinitialize j each time; otherwise the loop counts go wrong."
+      }
+    ]
+  },
+  {
+    "id": "04-5",
+    "course": "cs1501",
+    "title": "Accumulation and Counting",
+    "shows": "sum=0; the accumulator pattern with sum+=i in a loop. Show the sum box accumulating each iteration, emphasizing the accumulator's initial value and the loop invariant.",
+    "steps": [
+      {
+        "text": "Step 1: int sum = 0; clear the accumulator first. This is essential to the accumulator pattern; omitting it yields an indeterminate garbage value.",
+        "say": "First clear the accumulator sum; this is essential to the accumulator pattern, and omitting it yields an indeterminate garbage value."
+      },
+      {
+        "text": "Enter the for loop: i = 1, i <= 5 is true → enter the loop body. Counter i takes its first value, 1.",
+        "say": "Enter the for loop. Counter i starts at 1, and 1 is less than or equal to 5, so enter the loop body."
+      },
+      {
+        "text": "i = 1: sum += i → read the old sum(0), add 1, and write back sum = 1.",
+        "say": "When i is 1, add 1 to the old sum value 0 and write it back to sum; sum is now 1."
+      },
+      {
+        "text": "i = 2: sum += i → 1 + 2, sum = 3. Accumulated numbers are highlighted green.",
+        "say": "i is 2; sum becomes 1 plus 2, which equals 3. The numbers already accumulated are highlighted green."
+      },
+      {
+        "text": "i = 3: sum += i → 3 + 3, sum = 6.",
+        "say": "i is 3; sum becomes 3 plus 3, which equals 6."
+      },
+      {
+        "text": "i = 4: sum += i → 6 + 4, sum = 10.",
+        "say": "i is 4; sum becomes 6 plus 4, which equals 10."
+      },
+      {
+        "text": "i = 5: sum += i → 10 + 5, sum = 15. The last number has been accumulated.",
+        "say": "i is 5; sum becomes 10 plus 5, which equals 15. The last number has been accumulated."
+      },
+      {
+        "text": "After i++, i = 6; 6 <= 5 is false → exit the loop. sum = 15, which is 1+2+3+4+5.",
+        "say": "After i increments, it becomes 6; 6 is not less than or equal to 5, so exit the loop. sum equals 15, which is 1 through 5 added together. The most common mistakes are forgetting to clear sum or writing the loop condition incorrectly."
+      }
+    ]
+  },
+  {
+    "id": "05-1",
+    "course": "cs1501",
+    "title": "Array Indexing and Memory Layout",
+    "shows": "Arrays are stored contiguously in memory; the address of a[i] = base address + i × element size. Indexing starts at 0. Horizontal row of cells with address labels; highlight a[2] to demonstrate addressing.",
+    "steps": [
+      {
+        "text": "Define int a[5] — reserve 5 contiguous int slots in memory, storing 10..50 in order.",
+        "say": "We define an integer array a of length 5, so memory reserves 5 contiguous int cells, holding 10 through 50 in order."
+      },
+      {
+        "text": "The array name a is the starting address (base address) of this space, assumed to be 100 here; each int occupies 4 bytes.",
+        "say": "As you see, the array name a is the starting address of this space, assumed to be address 100; each int occupies 4 bytes."
+      },
+      {
+        "text": "Adjacent elements differ by 4 in address: 100 → 104 → 108 ... Indices start at 0; the valid range is 0 .. 4.",
+        "say": "So adjacent elements differ by 4 in address, from 100 to 104 to 108; indices start at 0, and the valid range is 0 through 4."
+      },
+      {
+        "text": "Access a[2]: first compute the address with the formula — base 100 + index 2 × 4-byte element.",
+        "say": "To access element 2 of a, first compute the address: base 100 plus index 2 times the element size of 4 bytes."
+      },
+      {
+        "text": "The computed address is 108, exactly the a[2] cell — read its value, 30.",
+        "say": "The result is address 108, exactly the cell for element 2 of a; read the value inside, 30."
+      },
+      {
+        "text": "The last cell is a[4]. The address of a[5] = 100+5×4 = 120, landing in the red cell outside the array — out-of-bounds index; C++ reports no error, but behavior is undefined.",
+        "say": "The last cell is element 4 of a. If you access element 5 of a, its computed address is 120, landing in the red cell outside the array. This is an out-of-bounds index; C++ reports no error, but behavior is undefined — a common source of bugs."
+      }
+    ]
+  },
+  {
+    "id": "05-2",
+    "course": "cs1501",
+    "title": "Array Out-of-Bounds",
+    "shows": "Array a[5] has size 5; valid indices are 0..4. Accessing a[5] is out of bounds and reads/writes adjacent memory (undefined behavior). Use a red out-of-bounds cell as a warning, marked as an incorrect example.",
+    "steps": [
+      {
+        "text": "int a[5] occupies 5 consecutive slots in memory (starting at address 1000; each int takes 4 bytes). Immediately after it is another variable x.",
+        "say": "Let's look: int a[5] occupies five consecutive slots in memory starting at address 1000, with each int taking four bytes. Right after it is another variable x."
+      },
+      {
+        "text": "int x = 99; happens to be placed right after the array (address 1020). It does not belong to a, but it is physically adjacent.",
+        "say": "As you can see, int x = 99 is placed right after the array at address 1020. It is not part of array a, but it sits physically next to it."
+      },
+      {
+        "text": "Accessing a[4] — legal. Address = 1000 + 4×4 = 1016, exactly the last slot of the array.",
+        "say": "Accessing the element at index 4 of a is legal: address 1000 + 4×4 = 1016, exactly the last slot of the array."
+      },
+      {
+        "text": "Writing a[5] — outside indices 0..4, there is no such slot at all! But the compiler does not report an error; it still computes the address: 1000 + 5×4 = 1020.",
+        "say": "Now write to index 5 of a. Beyond indices 0 to 4, there is no such slot at all, but the compiler does not report an error. It still computes the address: 1000 + 5×4 = 1020."
+      },
+      {
+        "text": "1020 is exactly the address of x! a[5]=0 quietly changes x to 0—corrupting an unrelated variable. This is undefined behavior.",
+        "say": "1020 is exactly the address of x, so assigning 0 to index 5 of a quietly changes x to 0, corrupting an unrelated variable. This is undefined behavior."
+      },
+      {
+        "text": "Correct approach: check index validity before access with if (i >= 0 && i < 5) to block out-of-bounds access.",
+        "say": "So the correct approach is to check the index before access: if i is greater than or equal to 0 and i is less than 5, block out-of-bounds access. The easiest mistake is forgetting to check the index range."
+      }
+    ]
+  },
+  {
+    "id": "05-3",
+    "course": "cs1501",
+    "title": "Linear Search",
+    "shows": "Compare one by one from start to end until the target is found or the end is reached. The pointer scans cell by cell; a hit turns green, comparison count is tracked, leading to O(n).",
+    "steps": [
+      {
+        "text": "Target key = 16. The pointer starts from index k = 0 and will compare one by one forward.",
+        "say": "Our target is 16; the pointer starts at index 0 and compares one by one moving forward."
+      },
+      {
+        "text": "Compare a[0]=4 with 16: not equal. Comparison count +1; pointer ++k advances.",
+        "say": "First, a[0] is 4, not equal to 16. The comparison count increases by one, and the pointer moves forward."
+      },
+      {
+        "text": "Compare a[1]=8 with 16: still not equal; comparison count +1; continue forward.",
+        "say": "Next, a[1] is 8, still not equal. The count increases by one again, and we continue forward."
+      },
+      {
+        "text": "Compare a[2]=15 with 16: close, but still not equal; comparison count +1.",
+        "say": "The element at index 2 is 15—close, but not equal; the comparison count becomes 3."
+      },
+      {
+        "text": "Compare a[3]=16 with 16: hit! Execute break to exit the loop immediately; now k = 3.",
+        "say": "The element at index 3 is exactly 16—a hit! We immediately break out of the loop; now k equals 3."
+      },
+      {
+        "text": "Done: target found at index 3 with only 4 comparisons. The later a[4], a[5] were never examined—this is “stop on hit”.",
+        "say": "We found the target at index 3 with only 4 comparisons; the last two elements were never examined. That is stop on hit."
+      },
+      {
+        "text": "If the target is not in the array, the loop runs until k == n before stopping—n comparisons. Worst case O(n).",
+        "say": "If the target is not in the array, the loop runs until k equals n, making n comparisons. The worst case is O(n)."
+      }
+    ]
+  },
+  {
+    "id": "05-4",
+    "course": "cs1501",
+    "title": "Binary Search",
+    "shows": "Compare the middle element in a sorted array and discard half each time. Show low/mid/high pointers contracting; emphasize the sorted prerequisite and O(log n) complexity.",
+    "steps": [
+      {
+        "text": "An array sorted in ascending order; target x = 95. Use lower bound lh = 0 and upper bound rh = 11 to define the search range—the entire array is currently in range.",
+        "say": "We have an ascending array and want to find target 95. Use lower bound lh and upper bound rh to define the range; initially it is the whole array."
+      },
+      {
+        "text": "Pass 1: mid = (0+11)/2 = 5 (integer division rounds down), array[5] = 40.",
+        "say": "First, take the middle position: 0 plus 11 divided by 2 gives 5, so look at array element 5, which is 40."
+      },
+      {
+        "text": "Compare: 95 > 40 → target is in the right half. The entire left half (including mid) is discarded, lh = mid + 1 = 6.",
+        "say": "95 is greater than 40, so the target is in the right half. Discard the entire left half including mid, and move the lower bound to 6."
+      },
+      {
+        "text": "Pass 2: range [6, 11], mid = (6+11)/2 = 8, array[8] = 78.",
+        "say": "The second range is 6 to 11, so the middle position is 8; array element 8 is 78."
+      },
+      {
+        "text": "Compare: 95 > 78 → still in the right half. Discard the left half again, lh = mid + 1 = 9.",
+        "say": "95 is still greater than 78, so discard the left half again and move the lower bound to 9."
+      },
+      {
+        "text": "Pass 3: range [9, 11], mid = (9+11)/2 = 10, array[10] = 95.",
+        "say": "The third range is 9 to 11, so the middle position is 10; array element 10 is exactly 95."
+      },
+      {
+        "text": "Compare: 95 == 95 → found! break exits the loop, and mid = 10 is the target position. Only 3 comparisons across 12 elements.",
+        "say": "Equal means found; exit the loop. mid = 10 is the target position. Only 3 comparisons for 12 elements. Remember, the array must be sorted."
+      }
+    ]
+  },
+  {
+    "id": "05-5",
+    "course": "cs1501",
+    "title": "Bubble Sort",
+    "shows": "Compare adjacent pairs and swap when out of order. Each pass bubbles the maximum element to the end. Highlights the current comparison pair and swap action as the sorted region grows.",
+    "steps": [
+      {
+        "text": "Array to sort: {5, 1, 4, 2}; target ascending order. Bubble sort works via adjacent comparisons + swaps.",
+        "say": "Let's look at bubble sort. It compares adjacent elements in pairs, swaps larger ones backward, and ends in ascending order."
+      },
+      {
+        "text": "Pass 1: compare a[0]=5 and a[1]=1. Smaller follows larger → out of order → swap.",
+        "say": "On the first pass, compare element 0 (5) and element 1 (1). Since 5 > 1, they are out of order, so swap them."
+      },
+      {
+        "text": "After the swap: {1, 5, 4, 2}. Continue with a[1]=5 and a[2]=4; still out of order → swap.",
+        "say": "After swapping, the array is 1, 5, 4, 2. Next compare a[1]=5 and a[2]=4; still out of order, so swap again."
+      },
+      {
+        "text": "Now {1, 4, 5, 2}. Compare a[2]=5 and a[3]=2; out of order → swap. This pass bubbles the maximum 5 to the end.",
+        "say": "Now it's 1, 4, 5, 2. Compare a[2]=5 and a[3]=2; swap them because they're out of order. The maximum 5 has bubbled to the end."
+      },
+      {
+        "text": "Pass 1 ends: {1, 4, 2, 5}. 5 is in place (green). The next pass shrinks the inner upper bound and skips it.",
+        "say": "At the end of pass 1, the array is 1, 4, 2, 5. 5 is in place; the inner loop's upper bound shrinks next pass, so it won't be touched."
+      },
+      {
+        "text": "Pass 2 (only scan 0..1; skip fixed 5): compare a[0]=1 and a[1]=4. Smaller already comes first, in order → no swap.",
+        "say": "The second pass scans only the first three elements. It compares element 0 (1) and element 1 (4); they are already in ascending order, so no swap."
+      },
+      {
+        "text": "Continue with a[1]=4 and a[2]=2: smaller follows larger, out of order → swap → {1, 2, 4, 5}. This pass's maximum, 4, bubbles into place.",
+        "say": "Continue with a[1]=4 and a[2]=2; they are out of order, so swap, giving 1, 2, 4, 5. This pass's maximum, 4, also bubbles into place."
+      },
+      {
+        "text": "Pass 3 (only scan 0..0): compare a[0]=1 and a[1]=2; already ascending, no swap needed. This pass flag remains false → break early; sorting complete: {1, 2, 4, 5}. Complexity O(n²).",
+        "say": "On the third pass, compare only a[0]=1 and a[1]=2; they're already ascending, so no swap. This pass makes no swaps, so we break early. Sorting is complete, with time complexity O(n²)."
+      }
+    ]
+  },
+  {
+    "id": "05-6",
+    "course": "cs1501",
+    "title": "Selection Sort",
+    "shows": "Each pass finds the minimum in the unsorted region and places it at the end of the sorted region. Shows the 'current minimum' pointer scan and a single swap into place, contrasting with bubble sort.",
+    "steps": [
+      {
+        "text": "Initial array is unsorted. The green region is in place (currently empty); the rest is the unsorted region. Goal: ascending order.",
+        "say": "Let's look at selection sort. At the start the whole array is unsorted; the green region represents the sorted part, which is currently empty."
+      },
+      {
+        "text": "Pass 1 begins: set lh=0, initially assume the minimum is at rh=lh=0 (value 29, purple).",
+        "say": "On the first pass, set lh to 0 and assume the minimum is at position 0, which is 29, marked in purple."
+      },
+      {
+        "text": "Cursor k scans from lh to the end (the green dot is k's current position); whenever a smaller value is found, point rh to it. After the scan, rh rests on the minimum 10 (index 1, purple).",
+        "say": "Cursor k scans forward from lh; whenever it finds a smaller number, it points rh there. After the scan, rh rests on the minimum 10 at index 1."
+      },
+      {
+        "text": "One swap: exchange array[rh]=10 with array[lh]=29 (three-step method using tmp). Index 0 is in place.",
+        "say": "Now perform one swap: exchange the 10 at rh with the 29 at lh, so index 0 is sorted."
+      },
+      {
+        "text": "Pass 2: scan the unsorted region starting at index 1; the minimum is 13 (index 4), swapped with array[1]=29. Indices 0 and 1 are in place.",
+        "say": "On the second pass, scan the unsorted region starting at index 1 and find the minimum 13 at index 4; swap it with the 29 at array 1. Now the first two positions are in place."
+      },
+      {
+        "text": "Pass 3: scan from index 2; the minimum is 14 itself, rh==lh, so swapping it with itself changes nothing. Indices 0–2 are in place.",
+        "say": "On the third pass, scan from index 2; the minimum is 14 itself, and rh equals lh. Swapping it with itself changes nothing, so the first three positions are in place."
+      },
+      {
+        "text": "Pass 4: from index 3, the minimum is 29 (index 4), swapped with array[3]=37. The final cell is automatically in place.",
+        "say": "On the fourth pass, start at index 3; the minimum is 29 at index 4, swapped with the 37 at array 3. The last remaining position is automatically in place."
+      },
+      {
+        "text": "Done: the array is sorted in ascending order. It makes n(n+1)/2 comparisons → time complexity O(n²); but there are only n passes and at most n swaps.",
+        "say": "Sorting is complete; the array is sorted in ascending order. The number of comparisons is n times n plus 1 divided by 2, so the time complexity is O(n²), but there are at most n swaps—the biggest difference from bubble sort."
+      }
+    ]
+  },
+  {
+    "id": "05-7",
+    "course": "cs1501",
+    "title": "Row-Major Storage of 2D Arrays",
+    "shows": "Logically, a[2][3] is a table, but in memory it is stored linearly in row-major order. Show how a 2D grid flattens into 1D memory: a[i][j] offset = i × column count + j.",
+    "steps": [
+      {
+        "text": "Logically, int a[2][3] is a 2-row, 3-column table, but memory is actually a one-dimensional line (the 6 cells below; · means no value yet).",
+        "say": "Here, logically a is a two-row, three-column table, but in memory it is a contiguous one-dimensional arrangement. The six cells below are still empty."
+      },
+      {
+        "text": "row-major lays out row 0 first: a[0][0] a[0][1] a[0][2] go into memory [0][1][2] in order.",
+        "say": "Row-major lays out row zero first: a[0][0], a[0][1], and a[0][2] go into memory cells zero, one, and two in order."
+      },
+      {
+        "text": "After row 0, row 1 follows immediately: a[1][0] a[1][1] a[1][2] → memory [3][4][5]. Rows are contiguous.",
+        "say": "After row zero, row one comes right next: a[1][0], a[1][1], and a[1][2] go into cells three, four, and five. Rows are packed together."
+      },
+      {
+        "text": "Locate a[1][2]: offset = i × column count + j = 1 × 3 + 2 = 5, hitting cell 5 exactly.",
+        "say": "To locate a[1][2], the offset is row index times column count plus column index: one times three plus two equals five, landing exactly in cell five."
+      },
+      {
+        "text": "Now a[0][2]: offset = 0 × 3 + 2 = 2, hitting cell 2. Same formula; different indices give a different position.",
+        "say": "Now a[0][2]: zero times three plus two equals two, hitting cell two. Same formula; change the indices and the position changes."
+      },
+      {
+        "text": "Conclusion: row-major makes outer-row, inner-column traversal match memory order — following addresses gives high cache hits and top speed.",
+        "say": "So with row-major, traversing outer row and inner column exactly matches memory order. Follow the addresses for high cache hits and maximum speed."
+      }
+    ]
+  },
+  {
+    "id": "05-8",
+    "course": "cs1501",
+    "title": "Strings and '\\0'",
+    "shows": "A C-style string is a character array terminated by '\\0'. \"Hi\" occupies 3 bytes (H,i,\\0). Show the terminator's role and the risk of out-of-bounds reads if it is omitted or overwritten.",
+    "steps": [
+      {
+        "text": "A string variable is really just a run of consecutive char cells. The question is: how does the program know where the string ends?",
+        "say": "Let's look at a string. It's really just a run of consecutive character cells, but how does the program know where it ends?"
+      },
+      {
+        "text": "Execute char s[] = \"Hi\"; — the literal \"Hi\" has 2 visible characters, written to s[0]='H' and s[1]='i'.",
+        "say": "Now execute char s[] = \"Hi\"; — it puts H and i into cells 0 and 1 of s."
+      },
+      {
+        "text": "Key point: the compiler automatically appends '\\0' (the null character). So the array length is 3, not 2.",
+        "say": "Notice the compiler automatically adds a backslash-zero, the null character, at the end. So the array length is 3, not 2."
+      },
+      {
+        "text": "Execute cout << s; — it reads and outputs bytes starting from s[0]. First it reads s[0]='H'.",
+        "say": "Next, output s. cout starts reading from the first cell, sees H, and prints it."
+      },
+      {
+        "text": "It continues to s[1]='i'. This is still not '\\0', so it outputs i. The output so far is Hi.",
+        "say": "It reads the next cell, i. That's not the terminator, so it prints that too. The output is now Hi."
+      },
+      {
+        "text": "It reads s[2]='\\0' — terminator hit! cout stops immediately and correctly prints Hi.",
+        "say": "It reads the next cell, which is exactly backslash-zero, the terminator. cout stops immediately, so it correctly prints Hi."
+      },
+      {
+        "text": "⚠ Bad example: If \\0 is omitted or overwritten with '!', cout cannot find the end and reads past the array into adjacent memory.",
+        "say": "The most common mistake is this terminator. If it is omitted or overwritten with an exclamation mark, cout cannot find the end and reads past the array into adjacent memory. That is very dangerous."
+      }
+    ]
+  },
+  {
+    "id": "06-1",
+    "course": "cs1501",
+    "title": "Function Calls and Returns",
+    "shows": "On a call, control jumps to the function body with arguments passed in; return brings the result back to the call site and execution continues. Use caller/callee blocks plus control-flow arrows to show the jump and return.",
+    "steps": [
+      {
+        "text": "main is executing: local variables a=10, b=20 are ready; ave is still to be computed. The Average stack frame has not been created yet.",
+        "say": "We see that a and b in main are ready, but ave has not been computed yet; the Average stack frame has not appeared."
+      },
+      {
+        "text": "Execution reaches Average(a, b): first evaluate the arguments a=10 and b=20, then prepare to hand control to Average.",
+        "say": "Now execution reaches Average(a, b); first evaluate the arguments a and b, then prepare to jump into the function."
+      },
+      {
+        "text": "Jump into Average and push a new stack frame; arguments are copied one-way to parameters: a→x, b→y. main is suspended and waits.",
+        "say": "When jumping into Average, a new stack frame is opened; arguments 10 and 20 are copied one-way to parameters x and y, and main is suspended waiting."
+      },
+      {
+        "text": "Execute the function body: result = (x + y) / 2 = (10+20)/2 = 15.",
+        "say": "In the function body, result equals x plus y divided by 2, that is 10 plus 20 divided by 2, giving 15."
+      },
+      {
+        "text": "return result; — compute the return value 15 and prepare to bring it back to the call site.",
+        "say": "At return result, first compute the return value 15 and prepare to bring it back to the call site."
+      },
+      {
+        "text": "Jump back to main: return value 15 replaces Average(a,b) and is assigned to ave; the Average stack frame is destroyed, and x/y/result disappear.",
+        "say": "After jumping back to main, 15 replaces the Average(a, b) call and is assigned to ave; the Average stack frame is destroyed, and x, y, and result are gone."
+      },
+      {
+        "text": "Done: ave == 15. a and b never changed (pass by value). main continues with return 0;.",
+        "say": "Finally ave is 15, and a and b never changed; that's pass by value. The most common mistake is thinking parameters can change arguments; they are only copies."
+      }
+    ]
+  },
+  {
+    "id": "06-2",
+    "course": "cs1501",
+    "title": "Pass by Value vs Pass by Reference",
+    "shows": "Use swap as a contrast: pass by value swaps copies inside the function, leaving the caller unchanged; pass by reference operates on the originals, so the caller really gets swapped. The side-by-side demo is key.",
+    "steps": [
+      {
+        "text": "Initial: in main, a=5, b=8. Both sides use the same data and same swap logic; only the parameter-passing method differs.",
+        "say": "Let's start with the initial state: in main, a is 5 and b is 8. Both sides have the same data and the same swap logic; only the parameter-passing method differs."
+      },
+      {
+        "text": "Call swap(a, b). Pass by value: copies a and b's values into new variables x and y (independent memory, yellow). Pass by reference: x and y are not copies; they directly become aliases of a and b.",
+        "say": "When swap is called, pass by value copies a and b into new variables x and y, which occupy independent memory; pass by reference does not copy x and y—they directly become aliases for a and b."
+      },
+      {
+        "text": "Swap step 1: x = y; (earlier int t=x; saved old x=5 in t). Value side: copy x is written as 8. Reference side: x aliases a, so this directly changes a in main (a→8).",
+        "say": "In the first swap step, x = y. On the value side, copy x becomes 8; on the reference side, x is an alias for a, so this directly changes a in main, making a equal 8."
+      },
+      {
+        "text": "Swap step 2: y = t; (t holds old x=5). Value side: copy y→5; both copies are now swapped. Reference side: y aliases b, so b in main→5.",
+        "say": "In the second swap step, y = t, and t holds the original x, which is 5. On the value side, copy y becomes 5, so both copies are swapped; on the reference side, y is an alias for b, so b in main becomes 5."
+      },
+      {
+        "text": "The function returns, and the swap stack frame is destroyed. Value side: the swapped copies x and y disappear with the frame; main's a and b were never touched.",
+        "say": "The function returns, and swap's stack frame is destroyed. On the value side, the swapped copies x and y disappear with it; a and b in main were never touched."
+      },
+      {
+        "text": "Result comparison: pass by value a=5, b=8 (not swapped, counterexample); pass by reference a=8, b=5 (really swapped). That is the value of pass by reference.",
+        "say": "Finally, look at the results: pass by value leaves a as 5 and b as 8—the swap failed; pass by reference gives a=8 and b=5—the swap really happened. The most common mistake is forgetting that pass by value only changes copies, leaving the caller unchanged."
+      }
+    ]
+  },
+  {
+    "id": "06-3",
+    "course": "cs1501",
+    "title": "Call Stack",
+    "shows": "Each function call pushes a stack frame (parameters/local variables) and pops it on return. Shows main→f→g pushing and unwinding frame by frame, emphasizing LIFO and local variables destroyed with their frames.",
+    "steps": [
+      {
+        "text": "Program starts at main: the main frame is pushed at the bottom of the stack, with local variables x=2, y=3.",
+        "say": "The program starts at main; the main frame is pushed at the bottom of the stack and holds local variables x and y."
+      },
+      {
+        "text": "Execute max(x, y): control jumps into max, pushes the max frame, and copies the argument values to parameters a=2, b=3.",
+        "say": "When max is called, the values of arguments x and y are copied to parameters a and b, and the max frame is pushed onto the stack."
+      },
+      {
+        "text": "max calls fact(a): another fact frame is pushed (n=2), and it computes s=2. There are now 3 frames on the stack; only the top fact frame executes.",
+        "say": "max calls fact, pushing another fact frame. There are now three frames on the stack; only the fact frame at the top is executing."
+      },
+      {
+        "text": "fact(2) computes s=2 and returns: the fact frame is popped, and return value 2 is assigned to n1 in max. Local s is destroyed with the frame.",
+        "say": "fact finishes and returns; its frame is popped, local variable s is gone, and the return value is assigned to n1 in max."
+      },
+      {
+        "text": "max calls fact(b) again: a fact frame is pushed again at the same position (n=3), a different frame from the previous fact.",
+        "say": "max calls fact again, this time passing b. The newly pushed fact frame is not the same as the previous one."
+      },
+      {
+        "text": "fact(3) computes s=6 and returns: the fact frame is popped, and return value 6 is assigned to n2.",
+        "say": "This fact returns 6; its frame is popped, and the return value is assigned to n2."
+      },
+      {
+        "text": "max returns n1>n2 ? n1 : n2 = 6: the max frame is popped, and the return value goes back to the call site in main.",
+        "say": "After comparing n1 and n2, max returns 6; its frame is also popped, and the return value goes back to the call site in main."
+      },
+      {
+        "text": "Back in main, execution continues and outputs 6. Only the main frame remains; the stack is finally cleared when main returns.",
+        "say": "Back in main, execution continues and outputs 6. Only the main frame remains, and the whole stack is cleared when main returns."
+      }
+    ]
+  },
+  {
+    "id": "06-4",
+    "course": "cs1501",
+    "title": "Scope: Local vs Global",
+    "shows": "A local variable is visible only inside its block and shadows a global with the same name. Show the visibility and shadowing of a global x and a local x inside a function.",
+    "steps": [
+      {
+        "text": "int x = 10; is defined outside all functions — this is a global variable, visible from here to the end of the file.",
+        "say": "Let's start with a global variable x defined outside all functions. It is usable from this line to the end of the file."
+      },
+      {
+        "text": "Enter main(). cout << x; — only the global x is visible here, so it outputs 10.",
+        "say": "Inside main, we output x directly. No other x exists yet, so we see the global 10."
+      },
+      {
+        "text": "f(); calls the function, and control flow enters f()'s local scope.",
+        "say": "Next, f is called. Execution jumps into f's body, and the scope changes."
+      },
+      {
+        "text": "int x = 3; defines local x inside f(). It and the global x occupy separate memory.",
+        "say": "Inside f, another x is defined. Despite the same name, it is a new local variable with memory completely separate from the global one."
+      },
+      {
+        "text": "cout << x; inside f() — local x shadows the global x, so it outputs 3.",
+        "say": "Now, outputting x inside f, the local variable is closer and hides the global x, so it outputs 3."
+      },
+      {
+        "text": "f() returns, and local x is destroyed when the block ends. The global x was never touched and remains 10.",
+        "say": "When f ends, the local x is gone; the global x was never modified and is still 10. The most common mistake is thinking that the same name modifies the global variable."
+      }
+    ]
+  },
+  {
+    "id": "06-5",
+    "course": "cs1501",
+    "title": "static Local Variable Lifetime",
+    "shows": "A static local variable is initialized only once and retains its value across calls (lifetime = entire program, but scope remains local). Use a counter function called multiple times to show value accumulation.",
+    "steps": [
+      {
+        "text": "Two functions named tick(): the left cnt is declared static, the right one is not. We call each 3 times and watch what happens to cnt.",
+        "say": "Let's look at two functions named tick: the left cnt is static, the right one is not. We'll call each three times and see how cnt behaves differently."
+      },
+      {
+        "text": "First call: both execute the initialization cnt = 0, then ++cnt gives 1. No difference is visible yet.",
+        "say": "On the first call, both execute the initialization cnt = 0, then increment it to 1. No difference is visible yet."
+      },
+      {
+        "text": "Second call · static version first (leave the normal version on the right for now): the static initialization is skipped; cnt is still 1 from last time, ++cnt → 2. The value persists across calls.",
+        "say": "Second call: look at the static version first. Initialization is skipped, cnt is still 1 from last time, and after incrementing it becomes 2. The value persists across calls."
+      },
+      {
+        "text": "Second call · now the normal version: the function is re-entered, its stack frame is rebuilt, cnt is initialized to 0 again, ++cnt → 1. It always starts from scratch.",
+        "say": "Now look at the normal version. The function is re-entered, its stack frame is rebuilt, cnt is initialized to 0 again, and after incrementing it is still 1. It always starts from scratch."
+      },
+      {
+        "text": "Third call: the static version accumulates to 3; the normal version is reset again and outputs 1. The gap is now clear.",
+        "say": "On the third call, the static version accumulates to 3, while the normal version is reset again and outputs 1. The gap is now fully clear."
+      },
+      {
+        "text": "Summary: the static version outputs 1 → 2 → 3 (value retained); the normal version outputs 1 → 1 → 1 (reset each time). static lets a local variable live for the whole program, while its scope remains confined to the function.",
+        "say": "In summary, the static version outputs 1, 2, 3, retaining its value; the normal version outputs 1, 1, 1, resetting every time. static lets a local variable live for the whole program, but its scope remains limited to this function."
+      }
+    ]
+  },
+  {
+    "id": "06-6",
+    "course": "cs1501",
+    "title": "Recursion: Factorial",
+    "shows": "factorial(n)=n×factorial(n-1); recurse down to the base case n<=1, then return layer by layer and multiply. Shows the two phases: recursing down and pushing frames to the bottom, then unwinding and computing.",
+    "steps": [
+      {
+        "text": "Call factorial(4). It is not a base case; we must first compute factorial(3) — so we recurse down.",
+        "say": "We call factorial 4. It is not a base case, so we must first compute factorial 3; this begins the descent."
+      },
+      {
+        "text": "Down, level 2: factorial(3) depends on factorial(2), so keep pushing frames.",
+        "say": "Now at level 2, factorial 3 depends on factorial 2, so we push another frame and recurse one level deeper."
+      },
+      {
+        "text": "Down, level 3: factorial(2) depends on factorial(1), so push one more frame.",
+        "say": "At level 3, factorial 2 depends on factorial 1. We push one more frame and keep going down."
+      },
+      {
+        "text": "Reach the base case n ≤ 1: factorial(1) immediately executes return 1 and stops recursing. The descent ends.",
+        "say": "At n less than or equal to 1, we reach the base case: factorial 1 returns 1 directly and stops recursing. The descent phase is over."
+      },
+      {
+        "text": "Start the unwind: factorial(2) gets back 1, computes 2 × 1 = 2, and pops its stack frame.",
+        "say": "Now the unwind begins. factorial 2 receives the returned 1, computes 2 times 1 equals 2, then pops this frame."
+      },
+      {
+        "text": "Continue unwinding: factorial(3) gets back 2, computes 3 × 2 = 6, and pops.",
+        "say": "Continue unwinding: factorial 3 receives 2, computes 3 times 2 equals 6, and pops its stack frame as well."
+      },
+      {
+        "text": "Back to the outermost call: factorial(4) gets back 6 and computes 4 × 6 = 24.",
+        "say": "Back at the outermost call, factorial 4 receives 6 and computes 4 times 6 equals 24."
+      },
+      {
+        "text": "Done: every frame's result has been computed, factorial(4) == 24. First recurse all the way down, then unwind layer by layer and multiply: these are the two phases of recursion.",
+        "say": "Finally, every stack frame's result is computed, and factorial 4 is 24. Remember: recursion goes all the way down first, then unwinds layer by layer and multiplies."
+      }
+    ]
+  },
+  {
+    "id": "06-7",
+    "course": "cs1501",
+    "title": "Recursion: Tower of Hanoi",
+    "shows": "Move n disks from A to C via B: first move n-1 to B, move the largest disk to C, then move n-1 to C. Demonstrate divide-and-conquer recursion with 3 pegs and moving disks (n=3).",
+    "steps": [
+      {
+        "text": "Initial: 3 disks stacked on A with the largest at bottom and smallest on top. Goal—move the whole stack to C, with B as auxiliary peg.",
+        "say": "Here we see three disks stacked on A from smallest to largest. The goal is to move the whole stack to C using B as a temporary peg."
+      },
+      {
+        "text": "Step ①: first move the top n−1 = 2 disks from A to B (now B is the target and C is auxiliary). This is a recursive subcall Hanoi(2, A, B, C).",
+        "say": "First, move the top two disks from A to B. Now B is the target and C is auxiliary—this is one recursive subcall."
+      },
+      {
+        "text": "Inside the subrecursion: small disk 1 first moves A→C as a temporary move (move 1: A→C).",
+        "say": "Inside the subrecursion, small disk 1 first goes from A to C temporarily, because it cannot sit directly on a larger disk."
+      },
+      {
+        "text": "Disk 2 moves from A to B (move 2: A→B), then disk 1 moves from C onto B (move 3: C→B). Step ① complete: only the largest disk remains on A.",
+        "say": "Then disk 2 goes from A to B, and disk 1 moves from C onto B, so the top two disks are now together on B."
+      },
+      {
+        "text": "Step ②: move the largest disk 3 directly from A to target C (move 4: A→C). This is exactly the middle line move(src, dst) in else.",
+        "say": "Step two: the largest disk 3 moves directly from A to C—this is the middle move line in the recursion."
+      },
+      {
+        "text": "Step ③: move the n−1 = 2 disks from B to C again (B is source, A is auxiliary), i.e. Hanoi(2, B, C, A).",
+        "say": "Step three: move the two disks from B to C. Now B is the source and A is auxiliary, so another recursive subcall is made."
+      },
+      {
+        "text": "Inside the subrecursion: disk 1 first moves B→A as a temporary move (move 5), then disk 2 moves from B to C (move 6).",
+        "say": "Inside the subrecursion, disk 1 first goes B→A temporarily, then disk 2 moves from B to C."
+      },
+      {
+        "text": "Finally move disk 1 from A to C (move 7: A→C). All 3 disks land on C in order; 7 moves complete = 2³ − 1.",
+        "say": "Finally disk 1 goes from A to C, and all three disks land on C in order in seven moves—two cubed minus one. The most common mistake is confusing the auxiliary peg with the target peg."
+      }
+    ]
+  },
+  {
+    "id": "06-8",
+    "course": "cs1501",
+    "title": "Function Overloading",
+    "shows": "Functions with the same name are distinguished by parameter list (type/count); at compile time, the matching version is selected based on the arguments. Show dispatch for calls to add(int,int) and add(double,double).",
+    "steps": [
+      {
+        "text": "Two functions are both named add, but their parameter types differ: Version A takes (int,int), Version B takes (double,double). This is function overloading.",
+        "say": "Look at these two add functions: same name, but one takes int parameters and the other takes double parameters. This is function overloading."
+      },
+      {
+        "text": "At compile time, the compiler first gives each version a different internal name (name mangling), encoded by parameter type, so they are distinct.",
+        "say": "At compile time, the compiler gives them different internal names, distinguished by parameter type, so they are actually two different functions."
+      },
+      {
+        "text": "When encountering call ① add(2, 3): first check that the argument types are (int, int).",
+        "say": "Now we encounter the first call, add 2 and 3. First look at the argument types: two ints."
+      },
+      {
+        "text": "Arguments (int,int) exactly match Version A's parameters → this call binds to Version A (highlighted as a match).",
+        "say": "Two ints exactly match Version A's parameters, so this call binds to Version A."
+      },
+      {
+        "text": "When encountering call ② add(2.5, 1.5): the argument types are (double, double).",
+        "say": "Now look at the second call, add 2.5 and 1.5. The arguments are two doubles."
+      },
+      {
+        "text": "Arguments (double,double) match Version B → this call binds to Version B. The two calls are each resolved at compile time and do not affect each other.",
+        "say": "Two doubles match Version B, so this call binds to Version B. Both calls are resolved at compile time and do not affect each other."
+      },
+      {
+        "text": "Conclusion: With multiple add functions sharing a name but having different parameters, the compiler statically binds each call at compile time to the matching version based on argument types.",
+        "say": "So remember: for functions with the same name but different parameters, the compiler statically binds each call at compile time to the corresponding version based on the argument types."
+      }
+    ]
+  },
+  {
+    "id": "07-1",
+    "course": "cs1501",
+    "title": "Address-of & and Dereference *",
+    "shows": "p=&a stores a's address in p; *p follows the address to access a itself. Demonstrate with a pointer box storing an address → arrow pointing to a variable box: &/* are inverse operations, and *p=9 changes a.",
+    "steps": [
+      {
+        "text": "int a = 5; — variable a is a memory box at address 0x1000, holding the value 5.",
+        "say": "First define an integer variable a. It is like a small box at address 1000 holding the number 5."
+      },
+      {
+        "text": "int* p; — define a pointer p. It is also a variable (address 0x2000), but it does not point anywhere yet; it is a wild pointer and cannot be dereferenced now.",
+        "say": "Next define a pointer p. It is also a variable, but it does not point anywhere yet—it is a wild pointer, so we cannot dereference it now."
+      },
+      {
+        "text": "p = &a; — &a takes a's address 0x1000 and stores it in p. Now p points to a (arrow).",
+        "say": "Take the address of a and store it in p. Now p points to a, like drawing an arrow from p to a."
+      },
+      {
+        "text": "int x = *p; — *p follows the address 0x1000 stored in p to find a and reads its value → x = 5. This is read-only; a is unchanged.",
+        "say": "Then read *p: follow the address stored in p to find a and assign its value 5 to x. Note that a itself is unchanged."
+      },
+      {
+        "text": "*p = 9; — *p writes 9 through the address. It changes not p but a itself: a goes from 5 to 9.",
+        "say": "This time write *p: store 9 through the address. This changes a itself, so a goes from 5 to 9."
+      },
+      {
+        "text": "Summary: & (address-of) and * (dereference) are inverse operations. Once p points to a, *p is an alias for a—reading or writing *p reads or writes a.",
+        "say": "Finally, remember that address-of and dereference are inverses. Once p points to a, *p is an alias for a; reading or writing *p reads or writes a."
+      }
+    ]
+  },
+  {
+    "id": "07-2",
+    "course": "cs1501",
+    "title": "Pointers and Arrays",
+    "shows": "The array name is the address of the first element. After p=arr, *(p+i) is equivalent to arr[i]. Show the pointer pointing to the first cell of the array and +i jumping to the i-th cell.",
+    "steps": [
+      {
+        "text": "An int array arr has 4 elements stored contiguously in memory, starting at address 1000, with each cell 4 bytes apart.",
+        "say": "Let's look at this int array arr. Its four elements are stored contiguously in memory, starting at address 1000, with each cell taking four bytes."
+      },
+      {
+        "text": "Execute int* p = arr; — the array name arr is the address of the first element, 1000, so p points to arr[0].",
+        "say": "Execute int* p = arr; the array name arr is the address of the first element, 1000, so p points to arr[0]."
+      },
+      {
+        "text": "*(p + 0) follows the address stored in p and reads the value: arr[0] = 10 (the matched cell turns green).",
+        "say": "*(p + 0) follows the address stored in p to read the value: arr[0] = 10. Notice that this cell turns green."
+      },
+      {
+        "text": "Key point: p + 1 does not add 1, but sizeof(int)=4 bytes; the address jumps from 1000 to 1004 — landing exactly on arr[1].",
+        "say": "Here's the key point: p plus one does not add one; it adds the size of int, four bytes. The address jumps from 1000 to 1004, landing exactly on arr[1]."
+      },
+      {
+        "text": "Dereferencing p+2 (address 1008): *(p + 2) reads arr[2] = 30, which is exactly line 4: int x = *(p+2);.",
+        "say": "Now dereference p plus two, address 1008: *(p + 2) reads arr[2] as 30. That's exactly the result of int x = *(p+2); in the code."
+      },
+      {
+        "text": "Similarly, p+3 reaches 1012, and *(p+3) reads the last element arr[3] = 40. The pointer has thus walked through the whole array.",
+        "say": "Similarly, p plus three reaches 1012, and *(p + 3) reads the last element, arr[3], as 40. That's how the pointer walks through the entire array."
+      },
+      {
+        "text": "Conclusion: arr[i] = *(arr+i) = *(p+i) = p[i]; all four forms are completely equivalent.",
+        "say": "So remember: element i of arr, *(arr+i), *(p+i), and p[i] are completely equivalent. The most common mistake is forgetting that p+i jumps i elements, not i bytes."
+      }
+    ]
+  },
+  {
+    "id": "07-3",
+    "course": "cs1501",
+    "title": "Pointer Arithmetic",
+    "shows": "p+1 does not add 1 to the address; it adds sizeof(element) and jumps to the next element. Use numeric address changes (e.g. +4) and arrow movement to demonstrate pointer arithmetic's 'stride'.",
+    "steps": [
+      {
+        "text": "An int array is stored contiguously in memory. Each element occupies 4 bytes, so the addresses differ by 4.",
+        "say": "Let's look: an int array is stored contiguously in memory, and each element occupies 4 bytes, so the addresses differ by 4."
+      },
+      {
+        "text": "Execute int* p = a; — the array name is the address of the first element, so p points to a[0] and holds address 0x100.",
+        "say": "Execute int star p equals a; the array name is the base address, so p points to element 0 of a and holds address 0x100."
+      },
+      {
+        "text": "Execute p = p + 1; — it is not address +1, but +1×sizeof(int)=4 bytes, so the pointer jumps to a[1].",
+        "say": "Now p equals p plus 1. Notice it is not address plus 1, but 1 times sizeof int, which equals 4 bytes, so the pointer jumps to element 1 of a."
+      },
+      {
+        "text": "Then execute p = p + 2; — spanning 2 elements = +8 bytes, jumping from 0x104 to a[3] (0x10C).",
+        "say": "Then execute p equals p plus 2; spanning two elements adds 8 bytes, jumping from 0x104 to element 3 of a at address 0x10C."
+      },
+      {
+        "text": "Now *p dereferences to a[3] = 40. The pointer's 'stride' is always one element.",
+        "say": "Now star p dereferences to element 3 of a, whose value is 40. You can see that a pointer's stride is always one element."
+      },
+      {
+        "text": "Compare: with the same +1, char* q advances only 1 byte because sizeof(char)=1 — the stride is determined by the pointed-to type.",
+        "say": "By comparison, with the same plus 1, char star q advances only 1 byte because char occupies just 1 byte. So the stride is determined by the pointed-to type."
+      }
+    ]
+  },
+  {
+    "id": "07-4",
+    "course": "cs1501",
+    "title": "Dynamic Memory: new / delete",
+    "shows": "new allocates on the heap and returns the address to a pointer; delete frees it. Show heap cells being allocated/freed, emphasizing paired use and nulling after free to avoid memory leaks.",
+    "steps": [
+      {
+        "text": "① int* p; —— The pointer p exists on the stack, but it does not yet point to any valid memory (indeterminate). The heap is entirely free.",
+        "say": "First, we declare an int pointer p on the stack. It does not yet point to valid memory, and the heap is free."
+      },
+      {
+        "text": "② new int(42) —— Allocate an int on the heap and initialize it to 42; it returns its address 0x7f30.",
+        "say": "Next, use new to allocate an int on the heap and initialize it to 42; new returns the address of this memory."
+      },
+      {
+        "text": "② p = ... —— Store this address in p. Now p points to that heap memory (arrow connected).",
+        "say": "We assign this address to p; now p points to that heap memory, and the arrow is connected."
+      },
+      {
+        "text": "③ *p —— Follow the address in p to access heap memory and read the value 42. Reading and writing heap memory must go through the pointer.",
+        "say": "Using *p, we follow the address to access heap memory and read 42; reading and writing heap memory must go through the pointer."
+      },
+      {
+        "text": "delete p; —— Return this heap memory to the system. Note: the address value in p is unchanged; it now points to freed memory (dangling pointer).",
+        "say": "Use delete to return this memory to the system, but note that the address in p is unchanged. It now points to freed memory, becoming a dangling pointer."
+      },
+      {
+        "text": "p = nullptr; —— Null the pointer and sever its link to freed memory. This prevents misuse of the dangling pointer and avoids double free.",
+        "say": "So we set p to a null pointer to sever the link; this prevents misuse of the dangling pointer and avoids double free."
+      },
+      {
+        "text": "⚠ Another path: If delete is forgotten after new (and the pointer loses the address), heap memory stays occupied yet unreachable — this is a memory leak.",
+        "say": "Finally, remember: if delete is forgotten after new and the pointer loses the address, heap memory remains occupied but unreachable — this is a memory leak."
+      }
+    ]
+  },
+  {
+    "id": "07-5",
+    "course": "cs1501",
+    "title": "Null / Wild / Dangling Pointers",
+    "shows": "Uninitialized (wild), use-after-free (dangling), and null-pointer dereference are all errors. Use red warnings to contrast the three dangerous states with the correct practice (initialize to nullptr, set to null after delete).",
+    "steps": [
+      {
+        "text": "Wild pointer: int* p; is declared without initialization; p holds a random garbage address, and where it points is completely unknown.",
+        "say": "Let's look at the first dangerous case: a wild pointer. We declare int* p without initializing it; p contains a random garbage address, and we have no idea where it points."
+      },
+      {
+        "text": "Null pointer: int* p = nullptr; — explicitly means “points to no object”; its state is controllable and testable.",
+        "say": "So the right move is to initialize it as a null pointer, int* p = nullptr;, explicitly meaning it points to no object. Its state is under control."
+      },
+      {
+        "text": "p = new int(42); — allocates a block on the heap to store 42 and gives the address to p. Now p points to valid memory.",
+        "say": "Next we use new to allocate a block on the heap for 42 and give the address to p. Now p points to valid memory."
+      },
+      {
+        "text": "delete p; — returns this heap memory to the system. Note: the variable p is still there and still holds the old address 0x6f0!",
+        "say": "delete p returns this heap memory to the system. Note that the variable p still exists and still contains the old address, say 0x6f0."
+      },
+      {
+        "text": "int y = *p; — accessing freed memory through a dangling pointer: reads garbage or crashes. This is undefined behavior (UB).",
+        "say": "If we now access *p, that's a dangling pointer reading freed memory; it may return garbage or crash. This is undefined behavior."
+      },
+      {
+        "text": "Correct practice: p = nullptr; — set to null immediately after delete, turning the dangling pointer back into a safe null pointer and preventing misuse.",
+        "say": "So after delete, immediately set p to a null pointer, turning the dangling pointer back into a safe null pointer and preventing misuse. The easiest mistake is forgetting to set it to null."
+      }
+    ]
+  },
+  {
+    "id": "07-6",
+    "course": "cs1501",
+    "title": "References vs Pointers",
+    "shows": "A reference is a variable alias: bound at definition, cannot be rebound, no dereference needed; a pointer is an independent variable storing an address and can be repointed. Compare their operations side by side.",
+    "steps": [
+      {
+        "text": "Initial: three ordinary variables a, b, c. a=b=10, with c=99 available for later.",
+        "say": "Let's start with three ordinary variables: a and b are both 10, and c is 99, ready to demonstrate pointer repointing later."
+      },
+      {
+        "text": "int &r = a; — reference as alias: r occupies no separate memory; it attaches directly to a's box, and both are the same cell.",
+        "say": "Now define reference r bound to a. Notice r has no new box; it is the same variable as a, like a nickname for a."
+      },
+      {
+        "text": "int *p = &b; — a pointer is an independent variable: p itself occupies 0x2000 and stores b's address 0x3000; the arrow points to b.",
+        "say": "Next define pointer p pointing to b. p has its own address 1000 and stores b's address 3000; the arrow indicates that pointing relationship."
+      },
+      {
+        "text": "r = 7; — assign through alias r directly, no * needed; this changes a itself: a becomes 7.",
+        "say": "Assigning 7 through reference r needs no asterisk: writing r is the same as writing a, so a becomes 7."
+      },
+      {
+        "text": "*p = 7; — a pointer must first dereference *p to modify the target: follow the arrow and set b to 7.",
+        "say": "To assign through pointer p, you must first write star-p to dereference—follow the arrow to b and change b to 7."
+      },
+      {
+        "text": "Key difference: p = &c; repoints the pointer elsewhere—p's value changes from 0x3000 to c's address, and the arrow leaves b. A reference cannot be rebound; it remains an alias of a forever.",
+        "say": "Here's the key difference: a pointer can be repointed. Setting p to c's address makes the arrow leave b and point to c. But reference r stays bound to a forever and cannot be rebound."
+      }
+    ]
+  },
+  {
+    "id": "07-7",
+    "course": "cs1501",
+    "title": "Pointer to a Pointer",
+    "shows": "A pointer to a pointer, int** pp=&p. Show the two-level arrow chain pp→p→a; **pp dereferences twice to reach a.",
+    "steps": [
+      {
+        "text": "Start with a plain variable int a = 15; living at address 0x100; its box holds the value 15.",
+        "say": "First, look at a plain variable a. It lives at address 0x100, and its box holds the value 15."
+      },
+      {
+        "text": "int* p = &a; — the single pointer p stores the address of a, 0x100, establishing the arrow p → a.",
+        "say": "Next, define the single pointer p and store the address of a, 0x100, in it. This establishes the arrow from p to a."
+      },
+      {
+        "text": "int** pp = &p; — the double pointer stores the address of p itself, 0x200, establishing the arrow pp → p and completing the chain.",
+        "say": "Now define the double pointer pp and store the address of p itself, 0x200. Now pp points to p, and the chain is complete."
+      },
+      {
+        "text": "Dereference once: *pp follows pp → p to obtain p itself; the result type is int* (value 0x100), not yet a.",
+        "say": "Dereference once: *pp follows pp to p and yields p itself—its value is 0x100. Its type is still a single pointer, not a."
+      },
+      {
+        "text": "Dereference again: **pp follows p → a; two dereferences reach a itself and read the value 15.",
+        "say": "Dereference again: **pp follows p to a. Two dereferences finally reach a itself and read 15."
+      },
+      {
+        "text": "Write back: **pp = 99; modifies a itself. Its box changes from 15 to 99, while the pointer addresses remain unchanged.",
+        "say": "If you write **pp = 99, you modify a itself. Its box changes from 15 to 99, while the pointer addresses remain unchanged."
+      },
+      {
+        "text": "⚠️ Common mistake: pp = &a; is a type mismatch—&a is int*, while pp requires int**. A double pointer can only point to a pointer.",
+        "say": "Watch out: pp = &a is a type mismatch because &a is int* and pp requires int**; a double pointer can only point to a pointer."
+      },
+      {
+        "text": "Summary: the three-level chain pp → p → a means **pp is equivalent to a. The number of levels and dereferences must match one-to-one.",
+        "say": "In summary, pp points to p, and p points to a: a three-level chain. **pp is equivalent to a, and the number of levels and dereferences must match one-to-one."
+      }
+    ]
+  },
+  {
+    "id": "08-1",
+    "course": "cs1501",
+    "title": "struct Memory Layout",
+    "shows": "A struct packs multiple members into one unit, laid out contiguously in memory in declaration order. Show a combined member-box diagram for Student{int id; char name[4]; double gpa}.",
+    "steps": [
+      {
+        "text": "Declaring struct Student is a blueprint: it tells the compiler “which members make up this type”; no memory is allocated at this point.",
+        "say": "Let's start with the struct declaration. It is like a blueprint: it only describes which members the type has, and no memory has been allocated yet."
+      },
+      {
+        "text": "Member 1, int id; — occupies 4 bytes and sits at the start of the struct (offset +0).",
+        "say": "The first member is int id, occupying four bytes at the very beginning of the struct, with offset zero."
+      },
+      {
+        "text": "Member 2, char name[4]; — placed contiguously right after id, occupying 4 bytes (offset +4).",
+        "say": "Next is the char array name, length four, packed right after id, so its offset is four."
+      },
+      {
+        "text": "Member 3, double gpa; — immediately after that, occupying 8 bytes (offset +8). Member order is determined by declaration order.",
+        "say": "The third member is double gpa, occupying eight bytes, continuing right after, with offset eight. The order follows the declaration exactly."
+      },
+      {
+        "text": "Executing Student s; — defining a variable actually allocates this contiguous memory; the whole block is named s, and its components are accessed as s.id, s.name, and s.gpa.",
+        "say": "Only when we define variable s is this contiguous memory actually allocated. The whole block is called s, and its members are accessed with the dot operator."
+      },
+      {
+        "text": "The three members are tightly packed, so sizeof(Student) = 4+4+8 = 16 bytes. (This example happens to have no gaps; other types/orders may insert padding due to memory alignment, making the total size larger.)",
+        "say": "So the three members are tightly packed, and the total size is four plus four plus eight, or sixteen bytes. Note that this example has no gaps, but different types or orders may introduce padding due to alignment, making the size larger."
+      }
+    ]
+  },
+  {
+    "id": "08-2",
+    "course": "cs1501",
+    "title": "Struct Pointers and ->",
+    "shows": "When p points to a struct, p->member is equivalent to (*p).member. Show a pointer arrow pointing to the struct, access a member with ->, and highlight the *p.x precedence trap.",
+    "steps": [
+      {
+        "text": "Scenario: Memory already contains struct variable student1 with members no/name/math. Pointer sp does not yet point to any object.",
+        "say": "Let's look: memory contains a student struct student1 with student number, name, and math score; pointer sp doesn't point anywhere yet."
+      },
+      {
+        "text": "Execute sp = &student1; — store student1's address in sp, and the arrow runs from the pointer to the original object.",
+        "say": "Now store student1's address in sp; the arrow points to the struct itself."
+      },
+      {
+        "text": "Read sp->math: Step 1, follow sp's arrow to find the original student1 (pointer and arrow light up together).",
+        "say": "To read sp->math, first follow the arrow to the struct student1."
+      },
+      {
+        "text": "Step 2, read member math = 88. These two steps—dereference + access member—are exactly what (*sp).math does.",
+        "say": "Second, get the math score 88. Together, these two steps are exactly what (*sp).math does."
+      },
+      {
+        "text": "Key equivalence: sp->math and (*sp).math are completely identical—-> just combines the two steps into one, which is more concise.",
+        "say": "So sp->math and (*sp).math are completely equivalent; the arrow notation is more concise."
+      },
+      {
+        "text": "Execute sp->math = 95; — write back through the pointer; this modifies the original student1.math, overwriting 88 with 95.",
+        "say": "Assign 95 to sp->math; this modifies the math score in the original struct, overwriting 88."
+      },
+      {
+        "text": "Pitfall: because . has higher precedence than *, *sp.math is parsed as *(sp.math)—sp is a pointer with no .math member, causing a compile error. Write (*sp).math.",
+        "say": "Be careful not to write *sp.math: dot has higher precedence, so it first looks for sp's math member, but sp is a pointer with no members, and compilation fails."
+      }
+    ]
+  },
+  {
+    "id": "08-3",
+    "course": "cs1501",
+    "title": "Linked Lists: Chaining Nodes and Traversal",
+    "shows": "Node = data + pointer to next node, linked via next. Show traversal starting at head, following next arrows one by one to nullptr.",
+    "steps": [
+      {
+        "text": "A singly linked list: each node contains data and a next pointer to its successor. head points to the first node; the tail's next = nullptr.",
+        "say": "Let's first look at a singly linked list. Each node stores data and a next pointer to the next node; head points to the first node, and the tail's next is a null pointer."
+      },
+      {
+        "text": "Node* p = head; — create a new cursor p and make it point to the first node referenced by head (do not move head).",
+        "say": "Now create a cursor p and have it point to the first node referenced by head. Note that head itself has not moved."
+      },
+      {
+        "text": "p != nullptr is true → enter the loop; cout << p->data; accesses the first node and outputs 10.",
+        "say": "Check that p is not a null pointer, so enter the loop and output p->data, which is the first node's data, 10."
+      },
+      {
+        "text": "p = p->next; — follow the next pointer to advance p to the next node (20). head stays in place.",
+        "say": "Then set p to p's next, following the pointer to the next node, the one with data 20. head is still in place."
+      },
+      {
+        "text": "Back to the loop: p != nullptr is still true → cout << p->data; accesses the current node and outputs 20.",
+        "say": "Back at the start of the loop, p is still not a null pointer, so output the current node's data, 20."
+      },
+      {
+        "text": "p = p->next; advances again to 30; after visiting it, move on to the last node 40—each round follows the same rhythm: visit current → advance one step.",
+        "say": "Then p advances again to 30; after visiting it, move on to the last node 40. Each round is the same rhythm: visit the current node, then advance one step."
+      },
+      {
+        "text": "p != nullptr is true → cout << p->data; is about to output the last node 40; note its next is nullptr, so it will stop next step.",
+        "say": "Now p is not a null pointer, so we are about to output the last node's data, 40. Note that its next is a null pointer, so it will stop on the next step."
+      },
+      {
+        "text": "p = p->next; sets p to nullptr. Then p != nullptr is false → exit the loop; traversal ends.",
+        "say": "Finally set p to its next, which is a null pointer. Checking p != nullptr is now false, so the loop exits and traversal ends. The most common mistake is forgetting to update p after visiting, which causes an infinite loop."
+      }
+    ]
+  },
+  {
+    "id": "08-4",
+    "course": "cs1501",
+    "title": "Linked Lists: Insertion and Deletion",
+    "shows": "Insertion/deletion only changes the next pointer; no data is moved. The animation shows pointer rewiring for inserting a new node in the middle (two pointer changes) and deleting a node (bypass + free).",
+    "steps": [
+      {
+        "text": "A singly linked list: head → 10 → 20 → 30 → nullptr. Each node = data field + next pointer to its successor.",
+        "say": "We start with a singly linked list; each node stores data and a next pointer to the next node."
+      },
+      {
+        "text": "Goal: insert new node aNode (value 25) after p (value 20). First new the new node; it is still outside the list.",
+        "say": "Now insert a new node 25 after p, which points to 20. Create it first with new; it is not linked yet."
+      },
+      {
+        "text": "① aNode->next = p->next; — the new node's next first remembers p's original successor (30). p still points to 30.",
+        "say": "Step one: make the new node's next remember p's original successor 30. p still points to 30."
+      },
+      {
+        "text": "② p->next = aNode; — p (20) now points to the new node. The order cannot be reversed: doing this first loses the address of 30.",
+        "say": "Step two: change p's next to point to the new node. The order matters; otherwise the address of 30 is lost."
+      },
+      {
+        "text": "Insertion complete: 10 → 20 → 25 → 30 → nullptr. Only two pointers changed; no data moved → O(1).",
+        "say": "Insertion is complete. Only two pointers changed and no data moved, so it is constant time."
+      },
+      {
+        "text": "Next operation: delete the node (25) after p (20). ① aNode = p->next; — first use aNode to remember the node to delete, or you will lose it.",
+        "say": "Next, delete 25 after p. First use aNode to remember it, or you will not find it later."
+      },
+      {
+        "text": "② p->next = aNode->next; — p (20) skips over the target node and points directly to its successor (30). 25 is now unlinked.",
+        "say": "Then make p's next skip over 25 and point directly to 30. Now 25 is unlinked."
+      },
+      {
+        "text": "③ delete aNode; — free the unlinked node's heap memory. The list is back to 10 → 20 → 30. Missing delete causes a memory leak.",
+        "say": "Finally, delete aNode to free the memory. Missing delete causes a memory leak; this is the most common mistake."
+      }
+    ]
+  },
+  {
+    "id": "08-5",
+    "course": "cs1501",
+    "title": "Memory Alignment",
+    "shows": "Members are placed according to alignment requirements, and the compiler inserts padding bytes, so a struct is often larger than the sum of its members. Compare {char;int}, which occupies 8 bytes due to padding rather than 5.",
+    "steps": [
+      {
+        "text": "sample1 has three members: char c1(1) + int d(4) + char c2(1), so the sum of the members = 6 bytes. Does it really occupy only 6 bytes?",
+        "say": "Let's look at sample1: it has three members, char, int, char, which add up to 6 bytes. But does it really occupy only 6 bytes?"
+      },
+      {
+        "text": "Place c1: offset 0, char aligned to 1, occupies 1 byte (offset 0).",
+        "say": "First place c1. As a char, it is aligned to 1, so it goes at offset 0 and occupies 1 byte."
+      },
+      {
+        "text": "Rule ①: int d must align to a multiple of 4. The next free position is offset 1, not a multiple of 4 → first pad 3 bytes (offsets 1~3).",
+        "say": "Next is int d, which must align to a multiple of 4. But the next free position is offset 1, not a multiple of 4, so first pad 3 bytes."
+      },
+      {
+        "text": "Now offset 4 is a multiple of 4, so place int d, occupying offsets 4~7 (4 bytes).",
+        "say": "Now offset 4 is a multiple of 4, so int d can be placed there, occupying offsets 4 to 7, 4 bytes in total."
+      },
+      {
+        "text": "Place c2: char aligned to 1, so the next free position is offset 8, occupying 1 byte (offset 8).",
+        "say": "Then place c2. As a char, it is aligned to 1, so the next free position, offset 8, works and it occupies 1 byte."
+      },
+      {
+        "text": "Rule ②: total size must be a multiple of the largest member (4). Current end is offset 9 → pad 3 more bytes at the end (offsets 9~11), rounding up to 12.",
+        "say": "Finally, the total size must be a multiple of the largest member, 4. We are currently at offset 9, so pad 3 more bytes at the end, rounding up to 12."
+      },
+      {
+        "text": "Conclusion: sizeof(sample1) == 12, while the members total only 6 bytes; alignment padding adds 6 bytes. Therefore sizeof ≥ the sum of members.",
+        "say": "So sizeof sample1 is 12. The members total only 6 bytes, and alignment padding adds 6 bytes. A struct's size is therefore often greater than the sum of its members."
+      },
+      {
+        "text": "Optimization: reorder as sample2 { char c1; char c2; int d; } — the two chars are adjacent (offsets 0 and 1), and d aligns to 4 (2 padding bytes), occupying 4~7. Total size 8; the same members need only 8 bytes.",
+        "say": "Let's optimize by putting the two chars first and the int last. The two chars sit next to each other, the int aligns to 4, and the total size becomes 8 bytes. The same members now use less space."
+      }
+    ]
+  },
+  {
+    "id": "09-1",
+    "course": "cs1501",
+    "title": "Multi-File Compilation and Linking",
+    "shows": "Each .cpp is compiled separately into a .o object file; the linker then merges them into an executable and resolves cross-file symbol references. Show main.cpp and util.cpp compiled separately and then linked.",
+    "steps": [
+      {
+        "text": "The project has two source files: main.cpp calls square, and util.cpp defines square. They agree on the interface via the header util.h.",
+        "say": "Let's look at this project. It has two source files: main.cpp calls square, util.cpp defines square, and they agree on the interface via the header util.h."
+      },
+      {
+        "text": "Compile main.cpp → main.o. The compiler sees only square's declaration and leaves the call as an unresolved external symbol.",
+        "say": "When compiling main.cpp, the compiler sees only square's declaration, so it leaves the call as an unresolved external symbol."
+      },
+      {
+        "text": "Compile util.cpp → util.o. This file contains square's function body, so util.o carries the definition of square.",
+        "say": "When compiling util.cpp, this file contains square's function body, so util.o carries the definition of square."
+      },
+      {
+        "text": "Both .o files have been generated, but they are independent: main.o still “owes” the address of square—who will connect them?",
+        "say": "Now both .o files have been generated, but they are independent. main.o still owes the address of square—who will connect them?"
+      },
+      {
+        "text": "The linker steps in: it scans all .o files and binds main.o's reference to util.o's definition—this is resolving cross-file symbols.",
+        "say": "The linker steps in. It scans all .o files and binds main.o's reference to util.o's definition—this is resolving cross-file symbols."
+      },
+      {
+        "text": "Once all symbols are resolved, the linker merges main.o and util.o into one executable file a.out that can be loaded and run.",
+        "say": "Once all symbols are resolved, the linker merges main.o and util.o into one executable file, a.out, which can be loaded and run."
+      },
+      {
+        "text": "In short: compilation turns each .cpp into its own .o, and linking combines them and matches up symbols. This is “compile separately, link together.”",
+        "say": "To sum up: compilation turns each .cpp into its own .o, and linking combines them and matches up symbols. This is “compile separately, link together.”"
+      }
+    ]
+  },
+  {
+    "id": "09-2",
+    "course": "cs1501",
+    "title": "include guard: preventing duplicate inclusion",
+    "shows": "#ifndef/#define/#endif (or #pragma once) prevents the same header from being expanded multiple times and causing redefinition. Shows the second repeated #include being skipped by the guard.",
+    "steps": [
+      {
+        "text": "Both #include directives in main.cpp bring in shape.h (the second indirectly via util.h). Question: will the same struct Shape be expanded twice?",
+        "say": "Let's look at the two inclusions in main.cpp; the second is indirect. So will struct Shape be expanded twice?"
+      },
+      {
+        "text": "First inclusion: the preprocessor enters shape.h and reads the first line, #ifndef SHAPE_H. At this point, the macro SHAPE_H is not yet defined.",
+        "say": "On the first inclusion, the preprocessor enters shape.h and sees #ifndef SHAPE_H; the macro isn't defined yet."
+      },
+      {
+        "text": "#ifndef is true → execute #define SHAPE_H: define the macro as a marker that says we've been here.",
+        "say": "Since it isn't defined, the condition is true, so it executes #define SHAPE_H, defining the macro as a marker that we've been here."
+      },
+      {
+        "text": "Then expansion continues through the guarded content — struct Shape { … }; is actually included in the compilation. This is the first definition.",
+        "say": "Then the content between the guards is expanded, and struct Shape is actually included in compilation. This is the first definition."
+      },
+      {
+        "text": "Second inclusion: util.h pulls in shape.h again. The preprocessor reads #ifndef SHAPE_H again — but SHAPE_H is already defined.",
+        "say": "On the second inclusion, util.h pulls in shape.h again; the preprocessor reads #ifndef SHAPE_H, but the macro is now defined."
+      },
+      {
+        "text": "Because #ifndef is false, the entire block from #define through #endif is skipped, and struct Shape is not expanded again.",
+        "say": "Since the condition is false, the whole block from #define to #endif is skipped, so struct Shape isn't expanded again."
+      },
+      {
+        "text": "Result: no matter how many times it is included, struct Shape appears only once in this translation unit, and compilation succeeds. The include guard works.",
+        "say": "The result: no matter how many times it is included, struct Shape appears only once in this translation unit. Compilation succeeds and the guard works."
+      },
+      {
+        "text": "Counterexample: if these three guard lines are removed (the crossed-out lines), there is no marker that says we've already been here; both inclusions expand struct Shape ⇒ two definitions → the compiler reports a redefinition error. This is exactly what the guard prevents.",
+        "say": "Conversely, if the three guard lines are removed, there's no marker that we've already been here, so both inclusions expand struct Shape and trigger a redefinition error. That's exactly what the guard prevents."
+      }
+    ]
+  },
+  {
+    "id": "10-1",
+    "course": "cs1501",
+    "title": "Encapsulation and Access Control",
+    "shows": "private members can only be accessed inside the class, while public interfaces are open externally. Use a locked/opened box analogy to show that direct external access to private members errors and access must go through public methods.",
+    "steps": [
+      {
+        "text": "A class BankAccount: private data balance is locked, and public methods deposit/getBalance form the external interface.",
+        "say": "Let us look at a bank account class. It locks the private data balance and exposes only two public methods, deposit and getBalance, as its external interface."
+      },
+      {
+        "text": "External code creates object BankAccount a; — balance starts at 0, but it is not visible externally.",
+        "say": "Now external code creates an account object a. The balance starts at zero, but this balance cannot be seen outside the class."
+      },
+      {
+        "text": "Trying to directly assign private member a.balance = 100; — private is locked, so compilation fails and access is denied.",
+        "say": "If we directly assign one hundred to a.balance, the compiler reports an error because the private member is locked and external access is denied."
+      },
+      {
+        "text": "Correct approach: call public method a.deposit(100); — control enters the class, the lock opens from inside, and deposit legally sets balance to 100.",
+        "say": "The correct approach is to call the public method deposit and pass in one hundred. Control enters the class, the lock opens from inside, and balance is legally changed to one hundred."
+      },
+      {
+        "text": "Then call a.getBalance(); — control enters the class again (the lock opens), and the public interface retrieves balance read-only and returns 100.",
+        "say": "Then call getBalance. Control again enters the class, and the public interface retrieves balance read-only, returning one hundred."
+      },
+      {
+        "text": "Encapsulation summary: data is hidden in private, and external code interacts only through public interfaces—internal state cannot be corrupted, and validation and maintenance are easier.",
+        "say": "To summarize, data stays hidden in private and external code can operate only through public interfaces. This protects internal state from corruption and makes validation and maintenance easier."
+      }
+    ]
+  },
+  {
+    "id": "10-2",
+    "course": "cs1501",
+    "title": "Construction & Destruction (Object Lifetime)",
+    "shows": "On object creation, the constructor is called automatically (initialization); on leaving scope, the destructor is called automatically (cleanup). Shows paired constructor/destructor triggers and their order when entering/leaving {}.",
+    "steps": [
+      {
+        "text": "Call demo(); control enters the function scope {. No objects exist yet.",
+        "say": "We enter demo; there are no objects yet."
+      },
+      {
+        "text": "Execute Widget a(1); — an object definition is encountered, and the constructor is called automatically to initialize a.",
+        "say": "On the definition of a, the constructor is called immediately, so a is initialized."
+      },
+      {
+        "text": "Execute Widget b(2); — the constructor is called automatically again to initialize b. Both a and b are alive.",
+        "say": "Then b is defined, and its constructor is likewise called automatically; now both a and b are alive."
+      },
+      {
+        "text": "Use a and b in the function body—remember: their lifetime is bounded by this pair of { }; once outside }, they are destroyed automatically.",
+        "say": "Use a and b in the function body; note that their lifetimes are confined to these braces."
+      },
+      {
+        "text": "Reach }, leaving scope. The later-constructed b is destroyed first: ~Widget() is called automatically to clean up b.",
+        "say": "On leaving scope, b, constructed later, is destroyed first as its destructor is called automatically."
+      },
+      {
+        "text": "Then a is destroyed: ~Widget() is called automatically again to clean up a. Destruction order b→a is the reverse of construction.",
+        "say": "Then a is destroyed, in order b to a—exactly the reverse of construction."
+      },
+      {
+        "text": "The function returns. Construct a→b, destroy b→a—like stacking plates: the last placed is removed first; 2 constructions correspond to 2 destructions, and resources are reclaimed automatically.",
+        "say": "In summary, construction is like stacking plates: the last placed is removed first. Two constructions match two destructions, and resources are reclaimed automatically."
+      }
+    ]
+  },
+  {
+    "id": "10-3",
+    "course": "cs1501",
+    "title": "The this Pointer",
+    "shows": "Inside a member function, this points to the object that called it. When multiple objects call the same method, this points to each object's own instance, showing whose data this->x accesses.",
+    "steps": [
+      {
+        "text": "Define two objects a and b, each with its own member n (both 0). The code for inc() exists only once for the whole class.",
+        "say": "We define two objects, a and b. Each has its own independent n, initially 0. The inc function code exists only once for the whole class."
+      },
+      {
+        "text": "Call a.inc() — the compiler passes a's address as a hidden parameter, so this points to object a.",
+        "say": "When a's inc is called, the compiler passes a's address as a hidden parameter, so this points to object a."
+      },
+      {
+        "text": "Execute this->n++: because this points to a, it modifies a.n, changing it from 0 to 1. b.n is completely unaffected.",
+        "say": "Execute n++ through this. Because this points to a, it modifies a's n, changing it from 0 to 1; b's n is completely unaffected."
+      },
+      {
+        "text": "Call b.inc() — the same inc() code runs again, but this time &b is passed in, so this now points to object b.",
+        "say": "When b's inc is called, the same code runs again, but this time b's address is passed in, so this now points to object b."
+      },
+      {
+        "text": "Execute this->n++: this time this points to b, so it modifies b.n, changing it from 0 to 1. a.n is still 1.",
+        "say": "Execute n++ through this. This time this points to b, so it modifies b's n, changing it from 0 to 1; a's n is still 1."
+      },
+      {
+        "text": "Conclusion: n++ is equivalent to this->n++; the hidden parameter this lets one shared piece of code operate precisely on the object currently making the call every time.",
+        "say": "In summary, n++ is equivalent to n++ through this. The hidden parameter this lets one shared piece of code operate precisely on the object currently making the call every time. The most common mistake is forgetting what this points to."
+      }
+    ]
+  },
+  {
+    "id": "10-4",
+    "course": "cs1501",
+    "title": "Shallow Copy vs Deep Copy",
+    "shows": "With pointer members, shallow copy copies only the pointer (two objects share the same heap memory → double free/dangling), while deep copy copies the pointed-to contents (each independent). Compare the pointer targets for both copy types.",
+    "steps": [
+      {
+        "text": "Initial: object a's storage pointer points to a heap array {10,20,30} (address 0x600). b is not yet created.",
+        "say": "Let's look: object a has a pointer pointing to an array on the heap, at address 0x600."
+      },
+      {
+        "text": "Execute DoubleArray b(a); — initialize b with a, triggering the copy constructor. First look at the default behavior (shallow copy).",
+        "say": "Now we initialize b with a, calling the copy constructor; let's first see what the default shallow copy does."
+      },
+      {
+        "text": "Shallow copy: default bitwise copy, b.storage = a.storage — copies only the address 0x600, no new memory allocated.",
+        "say": "Shallow copy is bitwise: it copies a's pointer to b unchanged, so both pointers point to 0x600."
+      },
+      {
+        "text": "Hazard 1: executing b.storage[1] = 99 is meant to change only b, but a's 2nd element also becomes 99 — because both pointers point to the same heap memory.",
+        "say": "See, when you change b's second element, a changes too, because they share the same memory."
+      },
+      {
+        "text": "Hazard 2: during destruction, each executes delete[] storage — the same memory is freed twice (double free), the other pointer becomes dangling, and the program crashes.",
+        "say": "More dangerous is destruction: both objects delete the same memory, causing a double free and a crash."
+      },
+      {
+        "text": "Fix: deep copy. In a custom copy constructor, storage = new double[size] allocates a separate block of memory (address 0x700).",
+        "say": "To fix it, use deep copy: write your own copy constructor and allocate a new block for b, at address 0x700."
+      },
+      {
+        "text": "Copy element by element: storage[i] = a.storage[i]: same contents, but independent. Changing b does not affect a; destruction frees each separately, safely.",
+        "say": "Then copy the contents element by element, so they match but are independent; changing b does not affect a, and destruction is safe."
+      }
+    ]
+  },
+  {
+    "id": "10-5",
+    "course": "cs1501",
+    "title": "static Members (Shared Across Objects)",
+    "shows": "A static data member belongs to the class and is shared by all objects; there is only one copy. An object counter demonstrates how each construction increments the shared count.",
+    "steps": [
+      {
+        "text": "Declaring static int count; in class Widget is only a declaration: the whole class shares one copy, and no storage has been allocated yet.",
+        "say": "We declare static int count inside the class. This is only a declaration that the class has a shared counter; no storage has actually been allocated yet."
+      },
+      {
+        "text": "Key: int Widget::count = 0; defines and initializes it outside the class; only then does this single count come into existence (note: do not write static here).",
+        "say": "Here is the key step: write int Widget::count = 0 outside the class. This actually defines and initializes the shared count; note that static is not added here."
+      },
+      {
+        "text": "Construct s1: execute id = ++count; — the shared count goes from 0 to 1, then 1 is written into s1's own id.",
+        "say": "Now construct s1 and execute id = ++count. The shared count goes from 0 to 1, then 1 is stored in s1's own id."
+      },
+      {
+        "text": "Construct s2: another ++count; — note it is still the same count box, going from 1 to 2, then written into s2.id.",
+        "say": "Next construct s2 and execute ++count again. As you can see, it is still the same count box: it goes from 1 to 2, then is written into s2's id."
+      },
+      {
+        "text": "There are now two objects, but there is still only one copy of count. Both objects see count as 2 because they share the same one.",
+        "say": "Now there are two objects, but count still has only one copy. Both objects see count as 2 because they share the same one."
+      },
+      {
+        "text": "Compare instance members: s1.id == 1 and s2.id == 2 — each object has its own copy of id, with no effect on the others.",
+        "say": "Compare this with ordinary members: s1's id is 1 and s2's id is 2. Each object has its own copy of id, independent of the others."
+      },
+      {
+        "text": "Summary: static members are class-level, one copy, shared; ordinary members are object-level, one per object. count reflects “how many Widgets have been constructed in total”.",
+        "say": "To summarize, static members are class-level, exist as one copy, and are shared by all objects; ordinary members are object-level, one per object. The most common mistake is forgetting to define a static member outside the class, which causes a linker error."
+      }
+    ]
+  },
+  {
+    "id": "10-6",
+    "course": "cs1501",
+    "title": "const Member Functions",
+    "shows": "Adding const after a member function promises not to modify the object's data and allows read-only access. Shows that attempting to modify a member inside a const function causes a compile error, and that a const object can call only const member functions.",
+    "steps": [
+      {
+        "text": "Class A has private data x. getx() only reads x; setx() modifies x.",
+        "say": "We look at class A, which has private data x. getx only reads it; setx modifies it."
+      },
+      {
+        "text": "Add const after getx() — a promise to the compiler that this function never modifies the object's data.",
+        "say": "Adding const after getx makes a promise to the compiler that this function will never modify the object's data."
+      },
+      {
+        "text": "Regular object a calls a.getx(): it only reads x, returns 10, and leaves the object unchanged. Legal.",
+        "say": "A regular object a calls getx; it only reads x and returns 10, and the object itself is unchanged, so this is fine."
+      },
+      {
+        "text": "Counterexample: if getx() is changed to { x = 7; return x; }, it breaks the promise; the compiler reports an error immediately, catching the unintended modification at the source.",
+        "say": "If getx were changed to assign to x, it would break the const promise; the compiler reports an error immediately and stops accidental modification at the source."
+      },
+      {
+        "text": "Declare const A b(20); — b is a const object; after initialization, its data members cannot be modified.",
+        "say": "Declaring const A b and initializing it to 20 makes b a const object; its data members can no longer be modified."
+      },
+      {
+        "text": "The const object b calls b.getx(): getx is a const function, guaranteeing that it does not modify b. Legal.",
+        "say": "The const object b can call getx because getx is a const function that guarantees it will not modify b."
+      },
+      {
+        "text": "But b.setx(5) is not allowed: setx is an ordinary function that may modify data, so the compiler rejects the const object's call to it.",
+        "say": "But b cannot call setx: setx is an ordinary function that may modify data, and the compiler rejects calls on a const object."
+      },
+      {
+        "text": "Summary: add const to read-only functions whenever possible; it protects data and opens a window for const objects.",
+        "say": "To summarize, add const to read-only functions whenever possible; it protects the data and opens a window for const objects."
+      }
+    ]
+  },
+  {
+    "id": "12-1",
+    "course": "cs1501",
+    "title": "Composition has-a vs Inheritance is-a",
+    "shows": "Composition means has-a (a Car has an Engine); inheritance means is-a (a Dog is an Animal). Use two relationship diagrams to compare when to use composition vs inheritance.",
+    "steps": [
+      {
+        "text": "Two code reuse relationships: composition has-a on the left, inheritance is-a on the right. Start with composition.",
+        "say": "Let's look at two code reuse relationships: composition on the left and inheritance on the right."
+      },
+      {
+        "text": "Composition: start with a Car class that needs engine capabilities.",
+        "say": "On the composition side, start with a Car class that needs engine capabilities."
+      },
+      {
+        "text": "Put an Engine object inside Car as a data member — Car has-a Engine.",
+        "say": "We put an Engine object inside Car as a data member; this means Car has an Engine."
+      },
+      {
+        "text": "Composition done: Car owns an Engine, but Car is not an Engine. Now look at inheritance on the right.",
+        "say": "Composition is done: Car has an Engine, but Car is not an Engine. Now look at inheritance on the right."
+      },
+      {
+        "text": "Inheritance: an existing base class Animal already provides common behavior such as eat()/sleep().",
+        "say": "On the inheritance side, an existing base class Animal already provides common behavior like eat and sleep."
+      },
+      {
+        "text": "Dog : public Animal — along the is-a chain, it automatically inherits Animal's eat()/sleep().",
+        "say": "Dog publicly inherits from Animal, automatically inheriting eat and sleep along the is-a chain."
+      },
+      {
+        "text": "Dog adds its own bark() — reuse the base class + incremental development. Dog is-a Animal.",
+        "say": "Dog then adds its own bark, reusing the base class plus incremental development. Dog is an Animal."
+      },
+      {
+        "text": "Rule of thumb: if B is an A makes sense → inheritance; if only A has a B → composition. Prefer composition in most cases.",
+        "say": "Rule of thumb: if B is an A makes sense, use inheritance; if only A has a B, use composition. Prefer composition in most cases."
+      }
+    ]
+  },
+  {
+    "id": "12-2",
+    "course": "cs1501",
+    "title": "Inheritance Memory Layout",
+    "shows": "A derived object contains a base subobject + its own added members. Show a Derived box containing a Base box, illustrating that the derived class 'inherits' base members.",
+    "steps": [
+      {
+        "text": "First, look at the base class: class Base has two members, id and hp; the object is just these two boxes.",
+        "say": "First, let's look at the base class. It has two members, id and hp, so the object holds exactly these two boxes."
+      },
+      {
+        "text": "class Derived : public Base — the derived class inherits from the base class and adds mp and level.",
+        "say": "The derived class inherits Base publicly; in addition to its own mp and level, it also brings along the base class members."
+      },
+      {
+        "text": "Create object Derived d; — d first embeds a complete Base subobject inside (including id and hp).",
+        "say": "When creating the derived object d, you can see it first embeds a complete Base subobject inside, containing id and hp."
+      },
+      {
+        "text": "Next, place the derived class's added members mp and level after the base subobject.",
+        "say": "Then immediately place the derived class's own added members mp and level after the base subobject."
+      },
+      {
+        "text": "Expand into real memory: arranged contiguously — the base part id,hp comes first (+0,+4), and the derived additions mp,level follow (+8,+12).",
+        "say": "In real memory, the base part id and hp come first at offsets zero and four, while the derived additions mp and level come after at offsets eight and twelve."
+      },
+      {
+        "text": "Because d really contains a Base, d can be used as a Base — this is the physical basis of is-a.",
+        "say": "Because d really contains a Base, d can be used as a Base — this is the physical basis of the is-a relationship."
+      }
+    ]
+  },
+  {
+    "id": "12-3",
+    "course": "cs1501",
+    "title": "Construction / Destruction Order",
+    "shows": "Construction: base class before derived class; destruction: derived class before base class (reverse order). Shows the opposite order of constructor/destructor calls along an inheritance chain.",
+    "steps": [
+      {
+        "text": "Derived d; enters scope; construction begins. Object internals = base class subobject + newly added derived members; neither part is initialized yet.",
+        "say": "Let's examine constructor and destructor order under inheritance, starting with a derived class object d."
+      },
+      {
+        "text": "Construction step 1: first construct the embedded base class subobject—Base() is called automatically, printing Base().",
+        "say": "During construction, the base class constructor is called first and prints Base."
+      },
+      {
+        "text": "Construction step 2: once the base part is ready, execute Derived() to construct the newly added derived members, printing Derived(). The object is fully constructed.",
+        "say": "With the base part ready, the derived constructor runs and prints Derived."
+      },
+      {
+        "text": "Execution reaches }, so d leaves scope and destruction begins. The order is strictly opposite to construction: a derived class may use its base, so tear down the derived part before the base to ensure the base still exists during derived destruction.",
+        "say": "Now we leave scope, and destruction order is exactly the reverse of construction."
+      },
+      {
+        "text": "Destruction step 1: call the derived destructor ~Derived() first, cleaning up newly added members and printing ~Derived().",
+        "say": "The derived destructor is called first, printing ~Derived."
+      },
+      {
+        "text": "Destruction step 2: after the derived part is destroyed, automatically call the base destructor ~Base(), printing ~Base().",
+        "say": "Once the derived part is cleaned up, the base destructor runs and prints ~Base."
+      },
+      {
+        "text": "The object is fully destroyed. Full sequence: Base()→Derived() for construction, ~Derived()→~Base() for destruction—last in, first out.",
+        "say": "So the full order is Base construction, then Derived construction; destruction reverses it: last in, first out."
+      }
+    ]
+  },
+  {
+    "id": "12-4",
+    "course": "cs1501",
+    "title": "Virtual Functions and Polymorphism",
+    "shows": "When a base-class pointer calls a virtual function, it dynamically binds to the derived-class version based on the object's actual type. Show the same Animal* pointing to Dog/Cat calling different speak() implementations.",
+    "steps": [
+      {
+        "text": "The base class Animal declares speak() as virtual: this tells the compiler that derived classes may provide a different implementation.",
+        "say": "First, look at the base class Animal. Declaring speak as virtual tells the compiler that this function may have different implementations in derived classes."
+      },
+      {
+        "text": "Dog and Cat each override speak(), with a signature exactly matching the base class—only then does it count as an override.",
+        "say": "Both Dog and Cat override speak, and their function signatures exactly match the base class; that is what makes it an override."
+      },
+      {
+        "text": "Animal* p = new Dog; — the pointer's static type is Animal, but the actual object on the heap is Dog.",
+        "say": "Now define an Animal pointer p and point it to a newly allocated Dog object. Note that p's static type is Animal, but the actual object is Dog."
+      },
+      {
+        "text": "p->speak(); at run time, dynamic binding uses the object's actual type Dog → calls Dog::speak() and prints Woof.",
+        "say": "When p->speak is called, the program dynamically binds according to the actual object's type, so it runs Dog's speak and prints Woof."
+      },
+      {
+        "text": "p = new Cat; — the same pointer p now points to a Cat object. The p->speak() statement in the code is unchanged.",
+        "say": "Next, make the same pointer p point to a newly allocated Cat object. The p->speak statement in the code is not changed at all."
+      },
+      {
+        "text": "Calling p->speak(); again (exactly the same statement as before), the actual object is Cat → dynamic binding calls Cat::speak(), printing Meow this time. One statement, two behaviors = polymorphism.",
+        "say": "Call p->speak again. This time the actual object is Cat, so it dynamically binds to Cat's speak and prints Meow. The same statement has two behaviors—that is polymorphism."
+      },
+      {
+        "text": "Counterexample: if virtual is removed from the base class, the compiler only considers the pointer's static type Animal; whether p points to Dog or Cat, it always calls Animal::speak() → prints Animal, and polymorphism disappears.",
+        "say": "Conversely, if virtual is removed from the base class, the compiler only looks at the pointer's static type Animal. No matter whether p points to Dog or Cat, it calls Animal's speak, and polymorphism disappears."
+      }
+    ]
+  },
+  {
+    "id": "12-5",
+    "course": "cs1501",
+    "title": "Class Template Instantiation",
+    "shows": "template<class T> is a blueprint; when instantiated with concrete types (e.g. Stack<int>, Stack<string>), the compiler generates code for T. Shows one template generating multiple concrete classes.",
+    "steps": [
+      {
+        "text": "A class template: template<class T> class Stack. T is a type placeholder; right now it is only a blueprint, and the compiler has not generated any real code yet.",
+        "say": "Let's look at a class template. It is like a blueprint, and T is a type placeholder; no real code has been generated yet."
+      },
+      {
+        "text": "Note every place T appears in the template: member types, parameter types, return types. On instantiation, they are all uniformly replaced with the same concrete type.",
+        "say": "Note every place T appears in the template; on instantiation, they are all replaced with the same concrete type."
+      },
+      {
+        "text": "Executing Stack<int> si; triggers instantiation: the compiler replaces every highlighted T in the blueprint with int, generating the concrete class shown at bottom right.",
+        "say": "Executing Stack int si triggers instantiation; the compiler replaces every T in the blueprint with int and generates a concrete class."
+      },
+      {
+        "text": "Then execute Stack<string> ss; — the same blueprint generates another concrete class, this time with all T replaced by string.",
+        "say": "Then executing Stack string ss makes the same blueprint generate another class, with every T replaced by string."
+      },
+      {
+        "text": "Result: one template generates two different classes on demand. Stack<int> and Stack<string> are distinct types and cannot be assigned to each other or mixed.",
+        "say": "So one template generates two different classes. Stack int and Stack string are different types and cannot be mixed."
+      }
+    ]
+  },
+  {
+    "id": "12-6",
+    "course": "cs1501",
+    "title": "Exception Handling and Stack Unwinding",
+    "shows": "throw raises an exception → unwinds upward through the call stack frame by frame (stack unwinding) → caught by a matching catch. Show control flow jumping from a deep throw to try/catch, destroying local objects along the way.",
+    "steps": [
+      {
+        "text": "main enters the try block and calls compute(10, 0). At the bottom of the stack is main, which contains the try/catch.",
+        "say": "Let's see main enter the try block first, then call compute with 10 and 0."
+      },
+      {
+        "text": "compute is pushed onto the stack, creates the local object Logger lg;, and then calls div(10, 0).",
+        "say": "After compute is pushed, it first creates a Logger object lg, then calls div."
+      },
+      {
+        "text": "div is pushed and reaches if (y==0): y is 0, triggering throw DivByZero(); and creating an exception object.",
+        "say": "div checks that y is 0 and throws a DivByZero exception object."
+      },
+      {
+        "text": "Stack unwinding step 1: div exits immediately (skipping return), and its stack frame is popped and destroyed. The exception object does not disappear with the frame and continues to propagate upward.",
+        "say": "div exits immediately and its stack frame is destroyed, but the exception object remains and continues upward."
+      },
+      {
+        "text": "Stack unwinding step 2: compute has no catch, so it also exits. Key: before exiting, the local object lg is automatically destroyed (~Logger() called) — this is the guarantee of RAII safety.",
+        "say": "compute has no catch, so it also exits; before exiting, lg is destroyed, which is the guarantee of RAII."
+      },
+      {
+        "text": "The exception reaches main: the call to compute is inside the try block, so its catch is checked — the catch(DivByZero&) type matches successfully!",
+        "say": "The exception returns to main; the call to compute is in the try block, and the catch type matches."
+      },
+      {
+        "text": "Enter the catch to handle the exception (prints \"caught\"). The exception is handled and control is given to the handler.",
+        "say": "Enter the catch to handle it, print caught, and the exception is handled; control goes to the handler."
+      },
+      {
+        "text": "After handling: execution continues after try/catch, and the program does not crash. If no matching catch is found along the way, terminate() is called.",
+        "say": "After handling, execution continues after try/catch and the program does not crash; if nothing catches it, terminate is called."
+      }
+    ]
+  },
+  {
+    "id": "14-1",
+    "course": "cs1501",
+    "title": "Streams and Buffers",
+    "shows": "cout writes to a buffer first and is actually output to the device only when the buffer is full, on a newline, on flush, or at program exit. Shows data entering the buffer and flushing in batches; explains that endl includes flush.",
+    "steps": [
+      {
+        "text": "Data follows a three-stage path: program → buffer → screen. Initially, both the buffer and the screen are empty.",
+        "say": "Let's see how output travels: data first goes to the buffer, then is sent to the screen in batches."
+      },
+      {
+        "text": "Run cout << \"Hi\"; — characters H and i are written to the buffer and have not reached the screen.",
+        "say": "Run cout to output Hi. See, these two characters only entered the buffer; the screen hasn't changed."
+      },
+      {
+        "text": "Run cout << \"!\"; — ! also enters the buffer. The screen is still blank: data is just accumulating in memory.",
+        "say": "Output an exclamation mark; it also enters the buffer. The screen is still empty because the data is accumulating in memory."
+      },
+      {
+        "text": "Run cout << endl; — endl triggers flush: buffer contents are sent to the device in batches.",
+        "say": "Now use endl: it not only adds a newline but also forces the buffer to flush, actually sending the contents out."
+      },
+      {
+        "text": "Flush complete: \"Hi!\" appears on the screen with a newline, and the buffer is cleared. This is the actual output.",
+        "say": "Flush complete: Hi and the exclamation mark appear on the screen with a newline, and the buffer is cleared. This is the actual output."
+      },
+      {
+        "text": "Remember: '\\\\n' only adds a newline and does not flush; with '\\\\n', characters remain in the buffer until it fills / the program ends / an explicit flush occurs.",
+        "say": "Remember, backslash n only adds a newline and does not flush. If you use backslash n, characters stay in the buffer until it fills, the program ends, or an explicit flush occurs."
+      }
+    ]
+  },
+  {
+    "id": "14-2",
+    "course": "cs1501",
+    "title": "Formatted Output: setw / Alignment",
+    "shows": "setw sets field width, left/right alignment, and setfill fill. Key: setw applies only to the next output item (non-sticky). Demonstrate these manipulators with table alignment.",
+    "steps": [
+      {
+        "text": "Prepare to output int a = 42. The character strip below simulates the console; each cell is one character position. First look at it without formatting: it occupies only 2 cells.",
+        "say": "We're outputting integer a equal to 42. First see that without formatting it occupies only two character positions."
+      },
+      {
+        "text": "cout << setw(6) << a; — set field width 6. The value occupies 2 cells; pad 4 spaces on the left (default right alignment), filling 6 cells total.",
+        "say": "Use setw to set the field width to 6. 42 takes two cells, with four spaces padded on the left—default right alignment."
+      },
+      {
+        "text": "Then cout << a; — Trap: setw is non-sticky and resets after the previous output! This time there is no field width, so 42 is output immediately after the previous field, occupying only 2 cells.",
+        "say": "Note that setw applies only to the next output. Since no width is set here, 42 follows the previous field directly."
+      },
+      {
+        "text": "cout << left << setw(6) << a; — add left to switch to left alignment: the value is left-aligned with 4 spaces padded on the right. left is sticky and remains in effect.",
+        "say": "Add left to switch to left alignment. The value sits on the left with four spaces padded on the right, and left remains in effect."
+      },
+      {
+        "text": "cout << setfill('*') << right << setw(6) << a; — change the fill character to * and switch alignment back to right. The padding now shows ****.",
+        "say": "Then use setfill to change the fill character to an asterisk and switch alignment back to right. The padding now shows four asterisks."
+      },
+      {
+        "text": "Summary: setw resets after one use; left/right and setfill remain in effect once set. To align a table, remember to set setw again for each column.",
+        "say": "To summarize: setw resets after one use, while left, right, and setfill remain in effect. When formatting a table, set setw again for every column."
+      }
+    ]
+  },
+  {
+    "id": "14-3",
+    "course": "cs1501",
+    "title": "Four Steps for File I/O",
+    "shows": "Open (ofstream/ifstream) → Check success → Read/Write → Close (close). Shows the complete lifecycle of the file object and disk file: establishing the connection, data flow, and release.",
+    "steps": [
+      {
+        "text": "Start: the file data.txt exists on disk, but the program has no way to access it yet—and there is no stream object in memory yet.",
+        "say": "Let's look: there is a data.txt on disk, but the program cannot access it yet, and there is no stream object in memory yet."
+      },
+      {
+        "text": "① Define a stream object: ofstream out; creates a file stream object in memory. It serves as the “program end” of the channel but is not connected to any file yet.",
+        "say": "First, define an ofstream object out; it stands on the program side and is not connected to any file yet."
+      },
+      {
+        "text": "② Open: out.open(\"data.txt\") associates the stream object with the disk file, connecting the channel (solid purple line).",
+        "say": "Next, call open to associate out with data.txt; the channel is connected—see this purple line."
+      },
+      {
+        "text": "② Check: a true if (!out) means the open failed. Here it succeeded, so continue. Always check; otherwise reads/writes on a failed stream are invalid.",
+        "say": "Always check after opening; if the if condition is true, the open failed. Here it succeeded, so let's continue."
+      },
+      {
+        "text": "③ Access: out << \"Hi\" sends data along the channel, exactly like cout <<. Note that the data first enters the buffer; it has not yet been written to disk.",
+        "say": "Then use out to write, just like cout—but the data first goes into the buffer and is not yet written to disk."
+      },
+      {
+        "text": "④ Close: out.close() first flushes the buffer to disk, then disconnects the channel. The file data.txt now safely contains \"Hi\".",
+        "say": "Finally, call close: the buffered data is flushed to disk and the connection is cut, so Hi is safely stored in the file."
+      }
+    ]
+  },
+  {
+    "id": "14-4",
+    "course": "cs1501",
+    "title": "File Pointer Positioning: seekg / seekp",
+    "shows": "A file has internal read (get) and write (put) pointers. seekg/seekp move them to enable random access. Show the pointer jumping to a specified byte offset in the file's byte sequence before reading or writing.",
+    "steps": [
+      {
+        "text": "Open a binary file: the file is an ordered byte stream containing 8 int values, each record occupying sizeof(int)=4 bytes. The read pointer get and write pointer put are both at the beginning (offset 0).",
+        "say": "We open a binary file containing eight ints, each taking four bytes. Both the read pointer and the write pointer are at the start, offset zero."
+      },
+      {
+        "text": "Execute io.seekp(5 * sizeof(int)) — the write pointer put jumps to byte offset 20, exactly the start of the 5th record. No need to scan from the beginning; this is random access.",
+        "say": "Now move the write pointer with seekp five ints ahead, to byte offset twenty, exactly the start of the fifth record. No scanning from the beginning—this is random access."
+      },
+      {
+        "text": "Prepare the value to write: int v = 20;. Note that the get pointer has not moved—the read and write pointers do not affect each other and operate independently.",
+        "say": "We prepare to write twenty. Notice the read pointer has not moved; the read and write pointers are independent."
+      },
+      {
+        "text": "Execute io.write(..., sizeof(int)) — overwrite 4 bytes from put; the 5th record changes from 6 → 20. Fixed-size records make the overwrite align exactly without damaging adjacent records.",
+        "say": "Overwrite four bytes at the write pointer, changing the fifth record from six to twenty. Fixed-size records keep the overwrite aligned without disturbing neighboring data."
+      },
+      {
+        "text": "Execute io.seekg(0) — move the read pointer get back to offset 0 (equivalent to seekg(0, ios::beg)), ready to read from the beginning.",
+        "say": "Then use seekg to move the read pointer back to offset zero, ready to read from the start."
+      },
+      {
+        "text": "Execute io.read(..., sizeof(int)) — read the 1st record, 1, from get (offset 0); after read, get automatically advances to the next record. Note: reading uses get and writing uses put, with no interference throughout; rec5 still shows the newly written 20.",
+        "say": "Read the first record, one, from offset zero; after reading, the read pointer automatically advances to the next record. The read and write pointers do not interfere, so the fifth record still holds the twenty just written."
+      }
+    ]
+  }
+]

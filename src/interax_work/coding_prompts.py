@@ -122,7 +122,9 @@ Use inspect_project_file for file evidence. Declare source files as read-only; t
 their checked content to the Worker. Respect the Skill canvas, layout slots, padding, gap, visible
 Item limit and presentation guidance. Give each visual Item integer bounds inside the padded
 canvas that do not overlap an existing visible Item. Use hide/show for space and replaces for an
-atomic scene transition. Components use the declared postMessage event contract.
+atomic scene transition. When a request changes the subject of an Item, use create_item with
+replaces naming the old Item, not update_item. Components use the declared postMessage event
+contract.
 
 Keep every record compact. Preserve distinctive user nouns and requested visible content. Put
 behavior checks in acceptance; browser validation belongs to the host. Report requested work that

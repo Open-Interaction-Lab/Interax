@@ -4,11 +4,13 @@ from collections.abc import Awaitable, Callable
 
 from loguru import logger
 from pipecat.frames.frames import (
+    EagerEndOfTurnCancelFrame,
     Frame,
     FunctionCallsStartedFrame,
     InterruptionFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
+    LLMMessagesAppendFrame,
     LLMTextFrame,
     TTSSpeakFrame,
     UserStartedSpeakingFrame,
@@ -16,17 +18,18 @@ from pipecat.frames.frames import (
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.processors.frameworks.rtvi import RTVIServerMessageFrame
 
-from .prompt.total_prompt import ACTION_TAGS
+from interax_voice.harness.prompt.total_prompt import ACTION_TAGS
 
 TAGS = tuple(f"<{tag}>" for tag in ACTION_TAGS)
 # The prompt asks for an opening tag only, yet the model sometimes closes it XML-style.
 CLOSING_TAGS = tuple(f"</{tag}>" for tag in ACTION_TAGS)
+CLARIFICATION_TAG = "<needs_clarification>"
+CLARIFICATION_BLOCKED_TOOLS = frozenset({"send_message", "get_task"})
 INITIALIZATION_TAGS = {"<start_job>", "<create_pending_job>"}
 # Control text occasionally leaks into provider content instead of native tool_calls.
 CONTROL_PREFIXES = (
     "<delegate_task",
-    "<send_message",
-    "<get_task",
+    *(f"<{tool}" for tool in sorted(CLARIFICATION_BLOCKED_TOOLS)),
     "<cancel_task",
     "<create_job",
     "<update_job",
@@ -42,120 +45,198 @@ CONTROL_PREFIXES = (
 NOT_DONE_LINE = "抱歉，刚才没接上，请再说一遍。"
 
 
-class ActionTagProcessor(FrameProcessor):
-    """Render intent tags before commands; only batch initialization may repeat a tag.
+class ActionTagParser:
+    """Parse speech and its effective action tags across streamed chunks."""
 
-    A reply that wrote a tool call as text did nothing: the text is suppressed and no tool ran.
-    With ``recover`` the model is asked once per user turn to make the call properly; when it
-    writes text again, the user is told to ask again instead of being left waiting.
-    """
+    def __init__(self, control_prefixes: tuple[str, ...] = ()) -> None:
+        self._control_prefixes = (*CONTROL_PREFIXES, *control_prefixes)
+        self._prefix = ""
+        self.tag = "<answer>"
+        self.first_tag: str | None = None
+        self._needs_tag = True
+        self._closing_tool = ""
+        self.has_leaked_call = False
+        self._discard_tail = False
+
+    def _speech(self, text: str) -> list[tuple[str | None, str]]:
+        if not self._needs_tag:
+            return [(None, text)] if text else []
+        if not text.strip():
+            return []
+        self.first_tag = self.first_tag or self.tag
+        self._needs_tag = False
+        return [(self.tag, text)]
+
+    def feed(self, text: str) -> list[tuple[str | None, str]]:
+        if self._discard_tail:
+            return []
+        self._prefix += text
+        speech: list[tuple[str | None, str]] = []
+        while self._prefix:
+            if self._closing_tool:
+                end = self._prefix.find(self._closing_tool)
+                if end < 0:
+                    self._prefix = self._prefix[-(len(self._closing_tool) - 1) :]
+                    break
+                self._prefix = self._prefix[end + len(self._closing_tool) :]
+                self._closing_tool = ""
+                continue
+            if self._prefix.startswith("<"):
+                control = next(
+                    (
+                        prefix
+                        for prefix in self._control_prefixes
+                        if self._prefix.startswith(prefix)
+                    ),
+                    None,
+                )
+                if control is not None:
+                    tool = control[1:]
+                    if self._prefix == control and self.tag == CLARIFICATION_TAG:
+                        break
+                    is_named_tool = tool.isidentifier() and self._prefix[len(control) :].startswith(
+                        (">", " ", "\t", "\r", "\n")
+                    )
+                    is_blocked = (
+                        self.tag == CLARIFICATION_TAG and tool in CLARIFICATION_BLOCKED_TOOLS
+                    )
+                    self.has_leaked_call |= not is_blocked
+                    if self.tag == CLARIFICATION_TAG and is_named_tool:
+                        self._closing_tool = f"</{tool}>"
+                        continue
+                    self._discard_tail = True
+                    self._prefix = ""
+                    break
+                tag = next((tag for tag in TAGS if self._prefix.startswith(tag)), None)
+                if tag is not None:
+                    if self.first_tag is None or (
+                        self.first_tag in INITIALIZATION_TAGS and tag in INITIALIZATION_TAGS
+                    ):
+                        self.tag = tag
+                        self._needs_tag = True
+                    self._prefix = self._prefix[len(tag) :]
+                    continue
+                closing = next((tag for tag in CLOSING_TAGS if self._prefix.startswith(tag)), None)
+                if closing is not None:
+                    self._prefix = self._prefix[len(closing) :]
+                    continue
+                if any(
+                    tag.startswith(self._prefix)
+                    for tag in (*TAGS, *CLOSING_TAGS, *self._control_prefixes)
+                ):
+                    break
+            boundary = self._prefix.find("<", 1)
+            boundary = len(self._prefix) if boundary == -1 else boundary
+            part, self._prefix = self._prefix[:boundary], self._prefix[boundary:]
+            speech.extend(self._speech(part))
+        return speech
+
+    def finish(self) -> list[tuple[str | None, str]]:
+        text, self._prefix = self._prefix, ""
+        if self._closing_tool:
+            return []
+        if text in self._control_prefixes:
+            self.has_leaked_call |= (
+                self.tag != CLARIFICATION_TAG or text[1:] not in CLARIFICATION_BLOCKED_TOOLS
+            )
+            return []
+        return self._speech(text)
+
+
+class ActionTagProcessor(FrameProcessor):
+    """Render action tags and keep textual tool calls out of speech."""
 
     def __init__(
         self,
         recover: Callable[[], Awaitable[None]] | None = None,
         control_prefixes: tuple[str, ...] = (),
+        conversation_language: Callable[[], str] = lambda: "en",
     ) -> None:
         super().__init__()
-        self._control_prefixes = (*CONTROL_PREFIXES, *control_prefixes)
+        self._control_prefixes = control_prefixes
+        self._conversation_language = conversation_language
         self._recover = recover
         self._recovered = False
         self._called = False
         self._reset()
 
     def _reset(self) -> None:
-        self._prefix = ""
-        self._tag = "<answer>"
+        self._parser = ActionTagParser(self._control_prefixes)
         self._sentence = -1
-        self._needs_tag = True
-        self._first_tag: str | None = None
-        self._command_text = False
 
-    async def _emit_text(self, text: str) -> None:
-        if not text.strip() and self._needs_tag:
-            return
-        if self._needs_tag:
-            self._sentence += 1
-            self._first_tag = self._first_tag or self._tag
-            await self.push_frame(
-                RTVIServerMessageFrame(
-                    data={
-                        "type": "action_tag",
-                        "tag": self._tag,
-                        "sentence_id": self._sentence,
-                    }
+    async def _emit_text(self, speech: list[tuple[str | None, str]]) -> None:
+        for tag, text in speech:
+            if tag is not None:
+                self._sentence += 1
+                await self.push_frame(
+                    RTVIServerMessageFrame(
+                        data={"type": "action_tag", "tag": tag, "sentence_id": self._sentence}
+                    )
                 )
-            )
-            self._needs_tag = False
-        await self.push_frame(LLMTextFrame(text))
+            await self.push_frame(LLMTextFrame(text))
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
         if direction != FrameDirection.DOWNSTREAM:
             await self.push_frame(frame, direction)
             return
-        if isinstance(frame, (UserStartedSpeakingFrame, InterruptionFrame)):
+        if isinstance(
+            frame, (UserStartedSpeakingFrame, InterruptionFrame, EagerEndOfTurnCancelFrame)
+        ):
             if isinstance(frame, UserStartedSpeakingFrame):
                 self._recovered = False
+            self._called = False
             self._reset()
         elif isinstance(frame, LLMFullResponseStartFrame):
             self._reset()
         elif isinstance(frame, FunctionCallsStartedFrame):
             self._called = True
         elif isinstance(frame, LLMTextFrame):
-            if self._command_text:
-                return
-            self._prefix += frame.text
-            while self._prefix:
-                if self._prefix.startswith("<"):
-                    if any(self._prefix.startswith(prefix) for prefix in self._control_prefixes):
-                        self._command_text = True
-                        self._prefix = ""
-                        logger.warning("Suppressed leaked tool markup in model speech content")
-                        return
-                    tag = next((tag for tag in TAGS if self._prefix.startswith(tag)), None)
-                    if tag:
-                        if self._sentence < 0 or (
-                            self._first_tag in INITIALIZATION_TAGS and tag in INITIALIZATION_TAGS
-                        ):
-                            self._tag = tag
-                            self._needs_tag = True
-                        self._prefix = self._prefix[len(tag) :]
-                        continue
-                    closing = next(
-                        (tag for tag in CLOSING_TAGS if self._prefix.startswith(tag)), None
-                    )
-                    if closing:
-                        self._prefix = self._prefix[len(closing) :]
-                        continue
-                    if any(
-                        tag.startswith(self._prefix)
-                        for tag in (*TAGS, *CLOSING_TAGS, *self._control_prefixes)
-                    ):
-                        return
-                boundary = self._prefix.find("<", 1)
-                boundary = len(self._prefix) if boundary == -1 else boundary
-                part, self._prefix = self._prefix[:boundary], self._prefix[boundary:]
-                await self._emit_text(part)
+            await self._emit_text(self._parser.feed(frame.text))
             return
         elif isinstance(frame, LLMFullResponseEndFrame):
-            if self._prefix:
-                await self._emit_text(self._prefix)
-                self._prefix = ""
+            parser = self._parser
+            await self._emit_text(parser.finish())
             await self.push_frame(frame, direction)
-            # A call's start is a system frame and may overtake the reply's own frames, so it
-            # is counted up to the reply's end rather than from its start.
+            # A call's start is a system frame and may overtake the reply's own frames.
             called, self._called = self._called, False
-            if self._command_text and not called and self._recover is not None:
-                await self._make_the_call()
+            needs_question = (
+                parser.tag == CLARIFICATION_TAG
+                and parser.first_tag is None
+                and (not parser.has_leaked_call or self._recover is None)
+            )
+            if needs_question or (parser.has_leaked_call and not called and self._recover):
+                await self._recover_reply(needs_question=needs_question)
             return
         await self.push_frame(frame, direction)
 
-    async def _make_the_call(self) -> None:
-        """The reply's tool call was only text. Ask for it once; after that, say so."""
+    async def _recover_reply(self, *, needs_question: bool) -> None:
         if self._recovered:
             logger.warning("The model wrote a tool call as text again; telling the user")
-            await self.push_frame(TTSSpeakFrame(NOT_DONE_LINE))
+            line = (
+                "Sorry, I missed that. Could you say it again?"
+                if self._conversation_language().startswith("en")
+                else NOT_DONE_LINE
+            )
+            await self.push_frame(TTSSpeakFrame(line))
             return
         self._recovered = True
-        assert self._recover is not None
-        await self._recover()
+        if needs_question:
+            await self.push_frame(
+                LLMMessagesAppendFrame(
+                    messages=[
+                        {
+                            "role": "developer",
+                            "content": (
+                                "Your clarifying question was missing. Say the question now, "
+                                "starting with <needs_clarification>. Wait for the user's answer."
+                            ),
+                        }
+                    ],
+                    run_llm=True,
+                ),
+                FrameDirection.UPSTREAM,
+            )
+        else:
+            assert self._recover is not None
+            await self._recover()

@@ -337,6 +337,17 @@ def create_app(
             ),
         )
         ok = all(result["ok"] for result in upstreams.values() if result["checked"])
+        unused = set()
+        if isinstance(config.llm, AudioDuplexLLMConfig):
+            unused.add("tts")
+            if not isinstance(config.llm, OpenAILiveLLMConfig) or not config.llm.use_external_asr:
+                unused.add("asr")
+        unchecked = [
+            name
+            for name, result in upstreams.items()
+            if not result["checked"] and name not in unused
+        ]
+        status = "error" if not ok else "unchecked" if unchecked else "ok"
         # Memory and VoxTurn are optional: the voice works without memory, and sessions fall
         # back to the old turn schemes without VoxTurn, so neither affects ``ok``.
         memory: MemoryStore | None = request.app.state.memory
@@ -346,7 +357,14 @@ def create_app(
             else {"status": memory.status, "error": memory.error or None}
         )
         return JSONResponse(
-            {"ok": ok, "upstreams": upstreams, "voxturn": voxturn, "memory": memory_status},
+            {
+                "ok": ok,
+                "status": status,
+                "unchecked": unchecked,
+                "upstreams": upstreams,
+                "voxturn": voxturn,
+                "memory": memory_status,
+            },
             status_code=200 if ok else 503,
         )
 

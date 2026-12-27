@@ -6,7 +6,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_root_skill_directory_contains_only_framework_skills() -> None:
     names = sorted(path.name for path in (ROOT / "skills").iterdir() if path.is_dir())
 
-    assert names == ["animation", "live-slides", "mini-game"]
+    assert names == ["live-slides"]
 
 
 def test_executable_scripts_are_grouped_under_scripts() -> None:

@@ -20,7 +20,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install project and development tools
-        run: python -m pip install -e '.[dev,a2a]'
+        run: |
+          python -m pip install -e '.[dev,a2a]'
+          python -m playwright install --with-deps chromium
       - name: Run lint and formatting checks
         run: |
           python -m ruff check .
@@ -51,6 +53,9 @@ jobs:
         run: |
           uv run --frozen ruff check src/interax_voice src/voice_mem src/omni_serving tests/voice tests/voice_mem tests/omni_serving examples/live-lecture
           uv run --frozen pyright -p config/pyright-voice.json
+          uv run --frozen python -m playwright install --with-deps chromium
+          # Build Live Lecture first while framework node_modules is absent, verifying isolated cross-directory resolution.
+          (cd examples/live-lecture/src/interax_live_lecture/web && npm ci && npm run typecheck && npm test && npm run build)
+          (cd src/interax_voice/web && npm ci && npm run typecheck && npm test && npm run build)
           uv run --frozen pytest -q -m 'not integration and not voice_live' tests/voice tests/voice_mem tests/omni_serving examples/live-lecture/tests
-          cd src/interax_voice/web && npm ci && npm run typecheck && npm test && npm run build
-          cd ../../../examples/live-lecture/src/interax_live_lecture/web && npm ci && npm run typecheck && npm test && npm run build
+          ! grep -rnE "live-lecture|lecture_board|lecture_cue|lecture_duck|narration" src/interax_voice/web/src src/interax_voice/web/index.html src/interax_voice/web/style.css

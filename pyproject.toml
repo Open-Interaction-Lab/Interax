@@ -105,6 +105,7 @@ include = [
   "/.agents/skills",
   "/interax.example.toml",
   "/config/pyright-voice.json",
+  "/config/presets",
   "/.gitignore",
   "/src/interax_sdk",
   "/skills",
@@ -170,7 +171,7 @@ typeCheckingMode = "strict"
 # The memory embedder (E5) runs on CPU; the CPU wheel avoids a second CUDA stack.
 # The source applies to torch across the whole root project, not only the voice-mem extra.
 [tool.uv]
-required-version = "==0.11.7"
+required-version = ">=0.11.7,<0.15.0"
 
 [[tool.uv.index]]
 name = "pytorch-cpu"

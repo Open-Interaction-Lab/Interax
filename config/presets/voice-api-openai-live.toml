@@ -1,0 +1,48 @@
+# Pure cloud API voice preset: OpenAI GPT-Live (audio-duplex) + Interax Work A2A backend.
+# Uses GPT-Live native speech input/output with no local GPU, VoxTurn, or VoiceMem checkpoints.
+# Usage:
+#   ./scripts/install.sh --profile voice-api
+#   cp config/presets/voice-api-openai-live.toml interax.toml
+#   export OPENAI_API_KEY="your-openai-key"
+#   export DEEPSEEK_API_KEY="your-deepseek-key"
+#   ./scripts/start-interax.sh
+
+default_provider = "deepseek"
+
+[providers.deepseek]
+api_key = ""
+api_key_env = "DEEPSEEK_API_KEY"
+base_url = "https://api.deepseek.com"
+api = "chat_completions"
+thinking = "deepseek"
+model = "deepseek-flash"
+timeout_seconds = 60
+max_retries = 0
+
+[agents.coding]
+model_settings = { reasoning = { effort = "none" } }
+
+[server]
+host = "127.0.0.1"
+port = 8081
+
+[llm]
+provider = "openai_live"
+base_url = "https://api.openai.com/v1"
+model = "gpt-live-1.1"
+voice = "marin"
+backend_agent = "interax"
+delegation_model = "gpt-6-luna"
+use_external_asr = false
+api_key = ""
+api_key_env = "OPENAI_API_KEY"
+
+[turn]
+eot = "smartturn"
+barge_in = "lexicon"
+
+[memory]
+enabled = false
+
+[a2a.agents.interax]
+url = "http://127.0.0.1:8766"

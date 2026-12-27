@@ -16,7 +16,7 @@ This package implements Interax Work agents, durable planning and execution, STA
 - `edits.py` implements exact-text patches for files and Item revisions.
 - `components.py` and `component_runtime.js` implement isolated component frames and event forwarding, including `pageId` and replay of the latest host event after reload.
 - `harness/` provides HTTP sessions, queues, history, discovery, and quick requests.
-- `tools_extra.py` and `web_tools.py` adapt research, weather, Remotion, and DeepSeek Search / Fetch tools.
+- `tools_extra.py` and `web_tools.py` adapt research, weather and DeepSeek Search / Fetch tools.
 - `mcp/`, `memory/`, `sandbox/`, `tracing/`, `util/`, and `run_internal/` support the runtime.
 
 The package's public API is exported from `__init__.py`. The Work developer guide explains application assembly and scheduling.

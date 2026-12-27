@@ -1,0 +1,68 @@
+# Pure cloud API voice preset: DeepSeek LLM + Alibaba Cloud Bailian streaming ASR/TTS.
+# Runs on macOS or Linux without local GPUs, VoxTurn, or VoiceMem checkpoints.
+# Usage:
+#   ./scripts/install.sh --profile voice-api
+#   # Export DEEPSEEK_API_KEY and DASHSCOPE_API_KEY in the server environment.
+#   ./scripts/start-interax.sh
+
+default_provider = "deepseek"
+
+[providers.deepseek]
+api_key = ""
+api_key_env = "DEEPSEEK_API_KEY"
+base_url = "https://api.deepseek.com"
+api = "chat_completions"
+thinking = "deepseek"
+model = "deepseek-flash"
+timeout_seconds = 60
+max_retries = 0
+
+[agents.coding]
+model_settings = { reasoning = { effort = "none" } }
+
+[server]
+host = "127.0.0.1"
+port = 8081
+
+[asr]
+provider = "bailian"
+protocol = "inference"
+url = "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
+api_key_env = "DASHSCOPE_API_KEY"
+model = "paraformer-realtime-v2"
+language = "zh"
+sample_rate = 16000
+timeout = 120
+
+[tts]
+provider = "bailian"
+protocol = "inference"
+url = "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
+api_key_env = "DASHSCOPE_API_KEY"
+model = "cosyvoice-v3-flash"
+voice = "longanyang"
+language = "Chinese"
+sample_rate = 24000
+timeout = 60
+
+[llm]
+provider = "deepseek"
+base_url = "https://api.deepseek.com"
+model = "deepseek-flash"
+api_key = ""
+api_key_env = "DEEPSEEK_API_KEY"
+
+[turn]
+vad_start_secs = 0.2
+vad_stop_secs = 0.2
+interrupt_min_chars = 2
+incomplete_timeout_s = 1.2
+speculative_reply = true
+eot = "smartturn"
+barge_in = "lexicon"
+
+[memory]
+enabled = false
+
+[a2a.agents.interax]
+url = "http://127.0.0.1:8766"

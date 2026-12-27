@@ -19,6 +19,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from fastapi import FastAPI, WebSocket
 from loguru import logger
+from pydantic import SecretStr
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
@@ -134,6 +135,7 @@ async def test_health_reports_each_upstream():
             body = await response.json()
 
     assert body["ok"] is False
+    assert body["status"] == "error"
     assert body["upstreams"]["asr"]["ok"] is True
     assert body["upstreams"]["a2a:interax"]["ok"] is True
     assert body["upstreams"]["tts"]["ok"] is False
@@ -159,6 +161,8 @@ async def test_health_ok_when_all_upstreams_up():
                 body = await response.json()
 
     assert body["ok"] is True
+    assert body["status"] == "unchecked"
+    assert body["unchecked"] == ["llm"]
     assert {name: result["ok"] for name, result in body["upstreams"].items()} == {
         "asr": True,
         "tts": True,
@@ -1290,3 +1294,19 @@ async def test_ws_client_initial_language_reaches_its_session(
         async with connect(f"ws://{address}/ws-client{query}") as websocket:
             assert await asyncio.wait_for(websocket.recv(), timeout=5) == expected
             await websocket.send("done")
+
+
+async def test_health_identifies_unverified_live_access() -> None:
+    config = VoiceConfig(
+        llm=OpenAILiveLLMConfig(api_key=SecretStr("test-key"), use_external_asr=False),
+        a2a=A2AConfig(agents={}),
+        turn=TurnConfig(voxturn_url=closed_port_url()),
+    )
+    async with serving(server.create_app(config)) as address, aiohttp.ClientSession() as http:
+        async with http.get(f"http://{address}/health") as response:
+            assert response.status == 200
+            body = await response.json()
+
+    assert body["status"] == "unchecked"
+    assert body["unchecked"] == ["llm"]
+    assert body["upstreams"]["llm"]["checked"] is False

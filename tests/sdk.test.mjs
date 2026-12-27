@@ -26,7 +26,7 @@ test("SDK commands leave STATUS reads and Page selection to the host", async () 
     if (url.endsWith("/restore")) return Response.json({ activeRevision: 3 });
     return Response.json({ delegationId: "request-1" });
   } });
-  const session = await client.createSession({ skill: "mini-game" });
+  const session = await client.createSession({ skill: "live-slides" });
   assert.equal(session.statusUrl, "http://host/interax/v1/sessions/session-1/STATUS.md");
   assert.equal(session.fileUrl("renderboard/pages/page-0.html"), "http://host/interax/v1/sessions/session-1/files/renderboard/pages/page-0.html");
   assert.deepEqual(await session.delegate("Draw a chart"), { delegationId: "request-1" });
@@ -66,7 +66,7 @@ test("quickSession reports truncated streams and HTTP failure", async () => {
   const truncated = new InteraxClient({ fetch: async () => new Response('{"type":"text_delta","data":{}}\n') });
   await assert.rejects(truncated.quickSession("test"), /before completion/);
   const failed = new InteraxClient({ fetch: async () => new Response("", { status: 401 }) });
-  await assert.rejects(failed.createSession({ skill: "mini-game" }), /401/);
+  await assert.rejects(failed.createSession({ skill: "live-slides" }), /401/);
 });
 
 test("quickSession forwards an application composition", async () => {
@@ -81,7 +81,7 @@ test("quickSession forwards an application composition", async () => {
 
 test("session history discovery and opening retain proxy paths and raw STATUS reads", async () => {
   const calls = [];
-  const descriptor = { sessionId: "saved-session", skill: "mini-game", agentType: "streaming" };
+  const descriptor = { sessionId: "saved-session", skill: "live-slides", agentType: "streaming" };
   const client = new InteraxClient({ baseUrl: "http://host/vscode_proxy/8080/interax", fetch: async (url, options) => {
     calls.push({ url, options });
     return Response.json(options.method === "GET" ? { sessions: [descriptor] } : descriptor);

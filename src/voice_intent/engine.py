@@ -4,6 +4,7 @@ import asyncio
 import copy
 import hashlib
 import json
+import math
 import time
 import uuid
 from collections import deque
@@ -37,6 +38,129 @@ from voice_intent.prompt import PREPARATION_REPORT_PREFIX, PREPARATION_REPORT_PR
 SESSION_CONTEXT_ENTRY_CHARS = 4000
 MAX_UNCONFIRMED_SUBMISSIONS = 64
 
+_MONOTONIC_INT_KEYS = frozenset(
+    {"version", "revision", "seq", "sequence", "count", "steps", "total", "length", "size"}
+)
+_MONOTONIC_INT_SUFFIXES = (
+    "Version",
+    "_version",
+    "Count",
+    "_count",
+    "Revision",
+    "_revision",
+)
+_MONOTONIC_BOOL_KEYS = frozenset(
+    {"complete", "completed", "done", "finished", "isComplete", "is_complete"}
+)
+
+
+def _value_has_usable_content(value: Any) -> bool:
+    """Return True when an artifact reference carries non-empty usable content."""
+    if value is None or isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        return bool(stripped) and stripped.lower() != "invalid"
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, list):
+        return any(_value_has_usable_content(item) for item in value)
+    if isinstance(value, dict):
+        if not value:
+            return False
+        status_val = value.get("status")
+        sole_val = next(iter(value.values())) if len(value) == 1 else None
+        if (
+            value.get("valid") is False
+            or value.get("invalid") is True
+            or (isinstance(status_val, str) and status_val.strip().lower() == "invalid")
+            or (isinstance(sole_val, str) and sole_val.strip().lower() == "invalid")
+        ):
+            return False
+        list_values = [item for item in value.values() if isinstance(item, list)]
+        if list_values:
+            return any(_value_has_usable_content(item) for item in list_values)
+        return any(_value_has_usable_content(item) for item in value.values())
+    return False
+
+
+def _usable_artifact_ids(artifacts: Mapping[str, Any]) -> set[str]:
+    return {
+        artifact_id for artifact_id, value in artifacts.items() if _value_has_usable_content(value)
+    }
+
+
+def _is_monotonic_int_key(key: str) -> bool:
+    return key in _MONOTONIC_INT_KEYS or key.endswith(_MONOTONIC_INT_SUFFIXES)
+
+
+def _as_monotonic_int(value: Any) -> int | None:
+    """Return an exact int for finite integer-valued int/float, excluding bool."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return int(value)
+    return None
+
+
+def _is_monotonic_append(old: Any, new: Any) -> bool:
+    """Return True when new preserves old as an unchanged prefix and only appends."""
+    if type(old) is not type(new):
+        return False
+    if old == new:
+        return True
+    if isinstance(old, list):
+        if len(new) < len(old):
+            return False
+        return all(_is_monotonic_append(prev, curr) for prev, curr in zip(old, new, strict=False))
+    if isinstance(old, dict):
+        for key, prev in old.items():
+            if key not in new:
+                return False
+            curr = new[key]
+            if _is_monotonic_int_key(key) and (
+                isinstance(prev, (int, float)) or isinstance(curr, (int, float))
+            ):
+                prev_int = _as_monotonic_int(prev)
+                curr_int = _as_monotonic_int(curr)
+                if prev_int is not None and curr_int is not None and curr_int >= prev_int:
+                    continue
+                return False
+            if type(prev) is not type(curr):
+                return False
+            if prev == curr:
+                continue
+            if isinstance(prev, bool):
+                if key in _MONOTONIC_BOOL_KEYS and not prev and curr:
+                    continue
+                return False
+            if isinstance(prev, (list, dict)):
+                if _is_monotonic_append(prev, curr):
+                    continue
+                return False
+            return False
+        return True
+    return False
+
+
+def _is_local_validation_error(error: Exception) -> bool:
+    """Return True when a backend error failed local argument validation before any request."""
+    if not isinstance(error, (ValueError, TypeError)):
+        return False
+    message = str(error)
+    return message.startswith(
+        (
+            "Unknown agent:",
+            "Unknown A2A method:",
+            "Context ID must",
+            "Conflicting ",
+            "Outgoing Message ",
+            "Agent requires unsupported extensions",
+        )
+    ) or message.endswith("credential is not configured")
+
 
 class VoiceIntent:
     """Own an A2A client and publish selected results into the main conversation.
@@ -67,9 +191,11 @@ class VoiceIntent:
         self.turns: deque[dict[str, str]] = deque(maxlen=config.history_turns)
         self._dialogue_revision = 0
         self._submission_revision = 0
+        self._user_turn_revision = 0
         self._session_context: dict[str, str] = {}
         self.work: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._views: dict[tuple[str, str, str], TaskView] = {}
+        self._woken_artifacts: dict[tuple[str, str, str], set[str]] = {}
         self._handed_tasks: set[tuple[str, str]] = set()
         self._application_busy: set[tuple[str, str]] = set()
         self._protocol_yielded: set[tuple[str, str]] = set()
@@ -77,6 +203,8 @@ class VoiceIntent:
         self._pending_main: dict[str, tuple[str, str]] = {}
         self._pending_preparation: dict[tuple[str, str], int] = {}
         self._unconfirmed_submissions: dict[bytes, str] = {}
+        self._partial_decision_submissions: set[bytes] = set()
+        self._partial_decision_revision: int = -1
         self._uncertain_contexts: set[tuple[str, str]] = set()
         self._main_tasks: dict[tuple[str, str], tuple[str, str]] = {}
         # Recent commands explain what the main model is doing without copying its artifacts.
@@ -84,6 +212,7 @@ class VoiceIntent:
         self.memo = ""
         self._memo_work: tuple[str, str, str, str, str, int | None] | None = None
         self._operation_errors: list[dict[str, str]] = []
+        self._fast_correction_state: Any = None
         self._changed = asyncio.Event()
         self._report_due = asyncio.Event()
         self._last_started = float("-inf")
@@ -286,6 +415,9 @@ class VoiceIntent:
             self._dialogue_revision += 1
             if role == "user":
                 self._submission_revision += 1
+                self._user_turn_revision += 1
+                self._partial_decision_submissions.clear()
+                self._partial_decision_revision = -1
             self.turns.append(
                 {"role": role, "content": content[: self.config.max_input_chars // 4]}
             )
@@ -379,6 +511,12 @@ class VoiceIntent:
         )
         if entry["state"] == "completed" and previous_state != "completed":
             self._report_due.set()
+        elif entry["state"] == "working" and entry["last_report"] is None:
+            usable = _usable_artifact_ids(entry["reference"].get("artifacts", {}))
+            woken = self._woken_artifacts.setdefault(key, set())
+            if usable - woken:
+                woken.update(usable)
+                self._report_due.set()
         # Current state is sufficient for intent; speech obligations belong to the main client.
         view.pending.clear()
         self.work.pop(key)
@@ -473,6 +611,65 @@ class VoiceIntent:
             data["omitted_work"] = data.get("omitted_work", 0) + 1
         return data
 
+    def _external_state_version(self) -> tuple[Any, ...]:
+        """Fingerprint external dialogue, task, and yield state for bounded fast-correction."""
+        work_versions = tuple(
+            sorted((key, self._work_version(entry)) for key, entry in self.work.items())
+        )
+        yielded = tuple(sorted(self._application_busy | self._protocol_yielded))
+        return (self._dialogue_revision, self._submission_revision, work_versions, yielded)
+
+    def _validate_agent_key(self, agent: str) -> None:
+        known_agents = [
+            item["agent"]
+            for item in self._agents
+            if isinstance(item.get("agent"), str) and item["agent"]
+        ]
+        if known_agents and agent not in known_agents:
+            valid = ", ".join(sorted(known_agents))
+            matched = next(
+                (
+                    item["agent"]
+                    for item in self._agents
+                    if item.get("name") == agent
+                    and isinstance(item.get("agent"), str)
+                    and item["agent"]
+                ),
+                None,
+            )
+            if matched is not None:
+                raise ValueError(
+                    f"Unknown agent '{agent}' (display name for agent key '{matched}'). "
+                    f"Valid agent keys: {valid}"
+                )
+            raise ValueError(f"Unknown agent '{agent}'. Valid agent keys: {valid}")
+
+    def _record_operation_error(
+        self,
+        *,
+        agent: str,
+        context_id: str,
+        task_id: str,
+        method: str,
+        error: Exception,
+        external_state: tuple[Any, ...],
+    ) -> None:
+        entry_error = {
+            "agent": agent,
+            "context_id": context_id,
+            "task_id": task_id,
+            "method": method,
+            "error": str(error)[:500],
+        }
+        self._operation_errors.append(entry_error)
+        self._changed.set()
+        if (
+            entry_error["error"].startswith("Unknown agent")
+            and self._fast_correction_state != external_state
+        ):
+            self._fast_correction_state = external_state
+            self._report_due.set()
+
     async def _run(self) -> None:
         async def describe_agents() -> None:
             self._agents = await self.backend.describe()
@@ -497,8 +694,10 @@ class VoiceIntent:
                 self._last_started = time.monotonic()
                 started = time.time()
                 snapshot = self.snapshot()
+                external_state = self._external_state_version()
                 memo_work = self._work_version(next(reversed(self.work.values()), None))
                 submission_revision = self._submission_revision
+                user_turn_revision = self._user_turn_revision
                 # Compaction, a decision and one schema repair each have a request timeout.
                 decision = await asyncio.wait_for(
                     self.decide(snapshot), timeout=deadline - time.monotonic()
@@ -517,13 +716,28 @@ class VoiceIntent:
                 # Commit the memo only after all proposed reports were delivered.
                 reports_delivered = True
                 for report in decision.reports:
-                    if not await self._report(report, snapshot):
+                    try:
+                        if not await self._report(report, snapshot):
+                            reports_delivered = False
+                    except ValueError as error:
+                        if not str(error).startswith("Unknown agent"):
+                            raise
                         reports_delivered = False
-                if reports_delivered:
-                    self.memo = decision.memo
-                    self._memo_work = memo_work
+                        self._record_operation_error(
+                            agent=report.agent,
+                            context_id=report.context_id,
+                            task_id=report.task_id,
+                            method="report",
+                            error=error,
+                            external_state=external_state,
+                        )
+                # Execute operations before committing memo so a stale-skipped, handed-off,
+                # uncertain, or rejected operation never persists a misleading memo.
+                operations_completed = True
+                decision_submitted: set[bytes] = set()
                 for operation in decision.operations:
                     if self._closing:
+                        operations_completed = False
                         break
                     try:
                         if operation.method == "send_message":
@@ -533,19 +747,33 @@ class VoiceIntent:
                                     operation.params.message, operation.params.context_id, task_id
                                 )
                             if not task_id and submission_revision != self._submission_revision:
+                                operations_completed = False
+                                self._changed.set()
                                 continue
-                        await self._operate(operation)
+                        outcome, submitted_fp = await self._operate(operation)
+                        if submitted_fp:
+                            decision_submitted.add(submitted_fp)
+                        if outcome != "executed":
+                            operations_completed = False
                     except (ValueError, TypeError) as error:
-                        self._operation_errors.append(
-                            {
-                                "agent": operation.agent,
-                                "context_id": operation.params.context_id,
-                                "task_id": operation.params.task_id,
-                                "method": operation.method,
-                                "error": str(error)[:500],
-                            }
+                        operations_completed = False
+                        self._record_operation_error(
+                            agent=operation.agent,
+                            context_id=operation.params.context_id,
+                            task_id=operation.params.task_id,
+                            method=operation.method,
+                            error=error,
+                            external_state=external_state,
                         )
-                        self._changed.set()
+                if reports_delivered and operations_completed:
+                    self.memo = decision.memo
+                    self._memo_work = memo_work
+                    if self._user_turn_revision == user_turn_revision:
+                        self._partial_decision_submissions.clear()
+                        self._partial_decision_revision = -1
+                elif decision_submitted and self._user_turn_revision == user_turn_revision:
+                    self._partial_decision_submissions.update(decision_submitted)
+                    self._partial_decision_revision = user_turn_revision
                 await self._publish()
             except asyncio.CancelledError:
                 raise
@@ -561,7 +789,35 @@ class VoiceIntent:
                 )
                 logger.warning("Intent decision failed ({})", type(error).__name__)
 
+    @staticmethod
+    def _is_monotonic_working_update(
+        entry: dict[str, Any], observed: dict[str, Any], report: Report
+    ) -> bool:
+        """Allow a working-state prefix report when referenced artifacts only appended."""
+        if entry.get("state") != "working" or observed.get("state") != "working":
+            return False
+        observed_ref = observed.get("reference")
+        latest_ref = entry.get("reference")
+        if not isinstance(observed_ref, dict) or not isinstance(latest_ref, dict):
+            return False
+        observed_artifacts = observed_ref.get("artifacts")
+        latest_artifacts = latest_ref.get("artifacts")
+        if not isinstance(observed_artifacts, dict) or not isinstance(latest_artifacts, dict):
+            return False
+        checked_ids = report.artifact_ids or list(observed_artifacts)
+        if not checked_ids:
+            return False
+        for artifact_id in checked_ids:
+            if artifact_id not in observed_artifacts or artifact_id not in latest_artifacts:
+                return False
+            if not _is_monotonic_append(
+                observed_artifacts[artifact_id], latest_artifacts[artifact_id]
+            ):
+                return False
+        return True
+
     async def _report(self, report: Report, snapshot: dict[str, Any]) -> bool:
+        self._validate_agent_key(report.agent)
         key = (report.agent, report.context_id, report.task_id)
         entry = self.work.get(key)
         observed = next(
@@ -572,11 +828,12 @@ class VoiceIntent:
             return False
         # A report may not describe a superseded artifact or state as current.
         if entry.get("revision") != observed.get("revision"):
-            if "revision" in observed:
-                entry["report_pending"] = True
-                self._report_due.set()
-                self._changed.set()
-            return False
+            if not self._is_monotonic_working_update(entry, observed, report):
+                if "revision" in observed:
+                    entry["report_pending"] = True
+                    self._report_due.set()
+                    self._changed.set()
+                return False
         known = entry.get("reference", {}).get("artifacts", {})
         if any(artifact_id not in known for artifact_id in report.artifact_ids):
             raise ValueError("Report references an unknown artifact")
@@ -607,7 +864,9 @@ class VoiceIntent:
         self.trace.record("intent", "report", content={"id": identity, **payload})
         return True
 
-    async def _operate(self, operation: Operation) -> None:
+    async def _operate(
+        self, operation: Operation
+    ) -> tuple[Literal["executed", "skipped", "uncertain"], bytes]:
         params = operation.params.model_dump(exclude_none=True, exclude={"summary"})
         if operation.method == "send_message":
             params["metadata"] = {
@@ -623,6 +882,8 @@ class VoiceIntent:
                 params["task_id"],
             )
         agent, context_id, task_id = operation.agent, params["context_id"], params["task_id"]
+        if operation.method != "archive_task":
+            self._validate_agent_key(agent)
         matches = (
             [entry for key, entry in self.work.items() if key[0] == agent and key[2] == task_id]
             if task_id
@@ -656,11 +917,11 @@ class VoiceIntent:
             ):
                 raise ValueError("Context is currently in use. Create a new context to prepare.")
         if (agent, task_id) in self._handed_tasks or self._context_yielded((agent, context_id)):
-            return
+            return "skipped", b""
         if matches:
             entry = matches[0]
             if entry["owner"] == "main":
-                return
+                return "skipped", b""
             if context_id and context_id != entry["context_id"]:
                 raise ValueError("Operation context does not match owned Task")
             context_id = params["context_id"] = entry["context_id"]
@@ -675,7 +936,7 @@ class VoiceIntent:
                 raise ValueError("Resolve the undelivered report before archiving this Task")
             summary = operation.params.summary.strip()
             if entry.get("archived") and entry["summary"] == summary:
-                return
+                return "executed", b""
             # Retain report identity privately to avoid duplicate reports after a reload.
             retained = {
                 k: entry[k]
@@ -693,6 +954,7 @@ class VoiceIntent:
             entry.clear()
             entry.update(retained, archived=True, summary=summary)
             self._views.pop(key, None)
+            self._woken_artifacts.pop(key, None)
             self._changed.set()
             self.trace.record(
                 "intent",
@@ -704,10 +966,10 @@ class VoiceIntent:
                     "summary": summary,
                 },
             )
-            return
+            return "executed", b""
         if context_id:
             if self._context_yielded((agent, context_id)):
-                return
+                return "skipped", b""
             self.backend.track_context(agent, context_id)
         method = {
             "send_message": self.backend.send_message,
@@ -726,12 +988,19 @@ class VoiceIntent:
             request = json.dumps((agent, content), sort_keys=True, ensure_ascii=False)
             fingerprint = hashlib.sha256(request.encode()).digest()
             if fingerprint in self._unconfirmed_submissions:
-                return
+                return "uncertain", b""
+            if (
+                fingerprint in self._partial_decision_submissions
+                and self._partial_decision_revision == self._user_turn_revision
+            ):
+                return "executed", fingerprint
         self._pending_preparation[context] = self._pending_preparation.get(context, 0) + 1
         try:
             try:
                 result = await method(agent, **params)
             except Exception as error:
+                if _is_local_validation_error(error):
+                    raise
                 if isinstance(error, SendMessageTimeoutError):
                     self._unconfirmed_submissions[fingerprint] = error.message_id
                     if len(self._unconfirmed_submissions) > MAX_UNCONFIRMED_SUBMISSIONS:
@@ -740,7 +1009,7 @@ class VoiceIntent:
                 if entry["owner"] == "main":
                     if operation.method == "send_message" and context in self._protocol_yielded:
                         self._uncertain_contexts.add(context)
-                    return
+                    return "uncertain", b""
                 if entry.get("archived"):
                     raise ValueError(
                         "Archived Task reload failed; its summary is unchanged"
@@ -758,7 +1027,7 @@ class VoiceIntent:
                 if entry["uncertain"] and context in self._protocol_yielded:
                     self._uncertain_contexts.add(context)
                 self._changed.set()
-                return
+                return "uncertain", b""
             data = result[result["kind"]]
             if result["kind"] == "task" and not self.backend.tracks_context(
                 agent, data["contextId"]
@@ -776,7 +1045,7 @@ class VoiceIntent:
             if entry["owner"] == "main":
                 if result["kind"] == "task":
                     entry["state"] = state_name(data)
-                return
+                return "skipped", b""
             if operation.method == "get_task" and entry.get("archived"):
                 entry.pop("archived")
                 entry.pop("summary")
@@ -786,7 +1055,7 @@ class VoiceIntent:
                         await self._on_task(update)
                         break
             if entry["owner"] == "main":
-                return
+                return "skipped", b""
             # Full message results remain available; task content uses the common model projection.
             if operation.method == "send_message" and operation.params.skill:
                 entry["requested_skill"] = operation.params.skill
@@ -814,6 +1083,7 @@ class VoiceIntent:
                     "result": result,
                 },
             )
+            return "executed", fingerprint
         finally:
             self._pending_preparation[context] -= 1
             if not self._pending_preparation[context]:
@@ -919,6 +1189,7 @@ class VoiceIntent:
                 self._handed_tasks.add((agent, entry["task_id"]))
             key = (entry["agent"], entry["context_id"], entry["task_id"])
             self._views.pop(key, None)
+            self._woken_artifacts.pop(key, None)
             retained = {
                 k: entry[k]
                 for k in ("agent", "context_id", "task_id", "owner", "state")

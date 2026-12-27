@@ -7,9 +7,11 @@ import hashlib
 import logging
 from collections.abc import AsyncGenerator, Coroutine
 from contextlib import ExitStack, aclosing, asynccontextmanager
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, TypeVar, cast
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from a2a.server.events import Event
 from a2a.types import (
@@ -61,7 +63,7 @@ from .extensions import (
 from .inputs import QueryInput, parse_input
 from .notifications import MEDIA_TYPE, append_notification, timeline
 from .source import read_snapshot
-from .store import AdapterStore
+from .store import AdapterStore, ArtifactWrite, TaskWrite
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -99,6 +101,9 @@ class ActiveRun:
     )
     observed_plan: dict[str, str] = field(default_factory=dict[str, str])
     announced_first_page: bool = False
+    unconfirmed: bool = False
+    pending_followup: PublicationContext | None = None
+    initializing: asyncio.Condition | None = None
     extensions: frozenset[str] = frozenset()
     publication_state: dict[str, object] = field(default_factory=dict[str, object])
     subscribers: set[asyncio.Queue[Event | None]] = field(
@@ -148,7 +153,8 @@ class AdapterRuntime:
         self.allow_quick_answer = allow_quick_answer
         self.submission_locks: dict[str, SubmissionLock] = {}
         self.poll_interval = poll_interval
-        # Serialize short state transitions, not model execution or SSE consumption.
+        # Only live holders and waiters retain a Context lock. All indexes are loop-owned.
+        self.context_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self.lock = asyncio.Lock()
         self.runs: dict[str, ActiveRun] = {}
         self.active_contexts: dict[str, str] = {}
@@ -187,6 +193,9 @@ class AdapterRuntime:
         return await asyncio.shield(task)
 
     async def get(self, task_id: str) -> Task:
+        run = self.runs.get(task_id)
+        if run is not None and run.unconfirmed:
+            raise InternalError("Task status is unconfirmed because persistence failed")
         task = await self.store.tasks.get(task_id, self.store.context)
         if task is None:
             raise TaskNotFoundError("Task does not exist")
@@ -230,7 +239,10 @@ class AdapterRuntime:
         query, modes = self._validate(params)
         message = params.message
         digest = hashlib.sha256(message.SerializeToString(deterministic=True)).hexdigest()
-        async with self._submission_lock(message.message_id):
+        active = self.runs.get(message.task_id)
+        context_id = active.task.context_id if active else message.context_id or uuid4().hex
+        # Preserve arrival order before asynchronous receipt lookups can reorder follow-ups.
+        async with self._submission_lock(message.message_id), self._context_lock(context_id):
             if self.closing:
                 raise UnsupportedOperationError("Server is shutting down")
             receipt = await self.store.receipt(message.message_id)
@@ -264,7 +276,32 @@ class AdapterRuntime:
                     return await job
                 finally:
                     self.quick_jobs.discard(job)
-            return await self._submit(params, extensions)
+            active = self.runs.get(self.active_contexts.get(context_id, ""))
+            if active is not None and active.initializing is not None:
+                await active.initializing.wait_for(lambda: active.initializing is None)
+            task = await self._submit(params, extensions, context_id)
+            run = self.runs.get(task.id)
+            if run is None or run.pending_followup is None:
+                return task
+            request_id = run.latest
+            followup = run.pending_followup
+        try:
+            snapshot = await read_snapshot(self.service, run.session_id)
+            await self.publish_application_artifacts(
+                run, snapshot, request_id=request_id, complete=False, followup=followup
+            )
+        except Exception:
+            async with self._context_lock(context_id):
+                if self._is_current(run, request_id):
+                    logger.exception("Could not refresh follow-up artifacts")
+                    await self._fail(
+                        run, "Could not sync task status." if run.english else "后台状态同步失败。"
+                    )
+        finally:
+            async with self._context_lock(context_id):
+                if self._is_current(run, request_id):
+                    run.pending_followup = None
+        return await self.get(task.id)
 
     @asynccontextmanager
     async def _submission_lock(self, message_id: str) -> AsyncGenerator[None]:
@@ -311,8 +348,11 @@ class AdapterRuntime:
             await self.store.finish_quick(message_id, None)
             raise InternalError("QuickAgent execution failed; the request was not retried") from exc
 
+    def _context_lock(self, context_id: str) -> asyncio.Lock:
+        return self.context_locks.setdefault(context_id, asyncio.Lock())
+
     async def _submit(
-        self, params: SendMessageRequest, extensions: frozenset[str] = frozenset()
+        self, params: SendMessageRequest, extensions: frozenset[str], context_id: str
     ) -> Task:
         query, modes = self._validate(params)
         language = (query.conversation_language or "").partition("-")[0].lower() or None
@@ -321,177 +361,189 @@ class AdapterRuntime:
         metadata = MessageToDict(message.metadata)
         is_preparation = metadata.get("preparation") is True
         digest = hashlib.sha256(message.SerializeToString(deterministic=True)).hexdigest()
-        async with self.lock:
-            if self.closing:
-                raise UnsupportedOperationError("Server is shutting down")
-            receipt = await self.store.receipt(message.message_id)
-            if receipt:
-                if receipt[0] != digest:
-                    raise InvalidParamsError("messageId was already used for a different message")
-                return await self.get(receipt[1])
-            context_id = message.context_id
-            explicit: Task | None = None
-            if message.task_id:
-                explicit = await self.get(message.task_id)
-                if context_id and context_id != explicit.context_id:
-                    raise InvalidParamsError("contextId does not match taskId")
-                if explicit.status.state in TERMINAL_TASK_STATES:
-                    raise UnsupportedOperationError("A terminal Task cannot accept new messages")
-                context_id = explicit.context_id
-            for reference in message.reference_task_ids:
-                await self.get(reference)
-            session_id = await self.store.session(context_id) if context_id else None
-            if context_id and session_id is None:
+        explicit = await self.get(message.task_id) if message.task_id else None
+        if explicit is not None:
+            if message.context_id and message.context_id != explicit.context_id:
+                raise InvalidParamsError("contextId does not match taskId")
+            if explicit.status.state in TERMINAL_TASK_STATES:
+                raise UnsupportedOperationError("A terminal Task cannot accept new messages")
+        new_context = not (message.context_id or message.task_id)
+        if self.closing:
+            raise UnsupportedOperationError("Server is shutting down")
+        for reference in message.reference_task_ids:
+            await self.get(reference)
+        if not new_context:
+            session_id = await self.store.session(context_id)
+            if session_id is None:
                 raise InvalidParamsError("Unknown contextId; omit it to create a context")
-            if context_id:
-                assert session_id is not None
-                application = await self.store.application(context_id)
-                if application is None:
-                    snapshot = await read_snapshot(self.service, session_id)
-                    application = snapshot.session.application or "default"
-                if query.skill_hint is not None and query.skill_hint != application:
-                    raise InvalidParamsError(
-                        f"Context uses {application}; start a new Context to change skill_hint"
-                    )
-            else:
-                application = self.application or query.skill_hint or "default"
-                if self.application and query.skill_hint not in {None, self.application}:
-                    raise InvalidParamsError("skill_hint conflicts with the deployed Application")
-                if application not in self.service.applications.names():
-                    raise InvalidParamsError(f"Unknown skill_hint: {application}")
-            if not context_id:
-                context_id = uuid4().hex
-                descriptor = await self.service.create_session(application=application)
-                session_id = descriptor.session_id
-                await self.store.add_context(context_id, session_id, application)
-            assert session_id is not None
-            active_id = self.active_contexts.get(context_id)
-            if explicit is not None and explicit.id != active_id:
-                raise UnsupportedOperationError("Task is not active")
-            publication = PublicationContext(
-                metadata=metadata,
-                had_non_preparation=await self.store.had_non_preparation(context_id),
-            )
-            if active_id:
-                run = self.runs[active_id]
-                english = run.english
-                if params.configuration.accepted_output_modes and modes != run.modes:
-                    raise InvalidParamsError("Output modes cannot change during a Task")
-            else:
+            if await self.store.needs_cleanup(session_id):
+                await self.service.close_session(session_id, cancel_pending=True)
+                await self.store.set_cleanup_pending(session_id, False)
+            application = await self.store.application(context_id)
+            if application is None:
                 snapshot = await read_snapshot(self.service, session_id)
-                task = Task(id=uuid4().hex, context_id=context_id)
-                self._set_status(
-                    task,
-                    TaskState.TASK_STATE_SUBMITTED,
-                    "Request received." if english else "请求已接收。",
+                application = snapshot.session.application or "default"
+            if query.skill_hint is not None and query.skill_hint != application:
+                raise InvalidParamsError(
+                    f"Context uses {application}; start a new Context to change skill_hint"
                 )
-                baseline = content_projection(
-                    snapshot, self._files_url(context_id), english=english
-                )
-                publishers = [p for p in self.artifact_publishers if p.uri in extensions]
-                existing_content = {
-                    identity
-                    for publisher in publishers
-                    if isinstance(publisher, ExistingContentPublisher)
-                    for identity in publisher.existing_content(publication)
-                }
-                include_existing = {
-                    page.artifact_id
-                    for page in baseline.pages.values()
-                    if page.ready_content is not None and page.artifact_id in existing_content
-                }
-                run = ActiveRun(
-                    task,
-                    session_id,
-                    {
-                        identity: fingerprint(artifact)
-                        for identity, artifact in baseline.artifacts.items()
-                        if identity not in include_existing
-                    },
-                    modes,
-                    conversation_language=language,
-                    observed_pages=dict(baseline.pages),
-                    initial_pages=dict(baseline.pages),
-                    extensions=frozenset(extensions or ()),
-                    publication_state={
-                        publisher.uri: initialize_publication(publisher, snapshot, publication)
-                        for publisher in publishers
-                    },
-                )
-                await self.store.tasks.save(task, self.store.context)
-                self.runs[task.id] = run
-                self.active_contexts[context_id] = task.id
-            incoming = Message()
-            incoming.CopyFrom(message)
-            incoming.context_id = context_id
-            incoming.task_id = run.task.id
-            run.task.history.append(incoming)
-            await self.store.tasks.save(run.task, self.store.context)
+        else:
+            application = self.application or query.skill_hint or "default"
+            if self.application and query.skill_hint not in {None, self.application}:
+                raise InvalidParamsError("skill_hint conflicts with the deployed Application")
+            if application not in self.service.applications.names():
+                raise InvalidParamsError(f"Unknown skill_hint: {application}")
+            descriptor = await self.service.create_session(application=application)
+            session_id = descriptor.session_id
+            await self.store.add_context(context_id, session_id, application)
+        active_id = self.active_contexts.get(context_id)
+        if explicit is not None and explicit.id != active_id:
+            raise UnsupportedOperationError("Task is not active")
+        publication = PublicationContext(
+            metadata=metadata,
+            had_non_preparation=await self.store.had_non_preparation(context_id),
+        )
+        if active_id:
+            run = self.runs[active_id]
+            if run.unconfirmed:
+                raise InternalError("Task status is unconfirmed because persistence failed")
+            english = run.english
+            if params.configuration.accepted_output_modes and modes != run.modes:
+                raise InvalidParamsError("Output modes cannot change during a Task")
+        else:
+            task = Task(id=uuid4().hex, context_id=context_id)
+            self._set_status(
+                task,
+                TaskState.TASK_STATE_SUBMITTED,
+                "Request received." if english else "请求已接收。",
+            )
+            run = ActiveRun(
+                task,
+                session_id,
+                {},
+                modes,
+                conversation_language=language,
+                extensions=extensions,
+            )
+        incoming = Message()
+        incoming.CopyFrom(message)
+        incoming.context_id = context_id
+        incoming.task_id = run.task.id
+        updated = Task()
+        updated.CopyFrom(run.task)
+        updated.history.append(incoming)
+        updated.status.timestamp.GetCurrentTime()
+        try:
+            await self._save_transition(run, updated)
             await self.store.remember(message.message_id, digest, run.task.id)
-            try:
-                request_id = await self.service.delegate(
-                    session_id,
-                    query.query,
-                    conversation_language=run.conversation_language
-                    if active_id
-                    else query.conversation_language,
-                )
-                await self.store.link(
-                    run.task.id, request_id, context_id, is_preparation=is_preparation
-                )
-                run.requests.add(request_id)
-                run.order.append(request_id)
-                run.latest = request_id
-                if active_id:
-                    followup_publishers = [
-                        publisher
-                        for publisher in self.artifact_publishers
-                        if publisher.uri in run.extensions
+        except Exception as error:
+            logger.exception("Could not persist receipt for task %s", run.task.id)
+            await self._fail(
+                run, "Could not save the request." if english else "后台未能保存请求。"
+            )
+            raise InternalError("Submission is unconfirmed because persistence failed") from error
+        try:
+            if not active_id:
+                self.runs[run.task.id] = run
+                self.active_contexts[context_id] = run.task.id
+                # Let cancellation through while keeping later submissions in order.
+                ready = asyncio.Condition(self._context_lock(context_id))
+                run.initializing = ready
+                setup = asyncio.create_task(self._initialize_run(run, publication, ready))
+                try:
+                    await ready.wait_for(setup.done)
+                    if not self._is_current(run, ""):
+                        await asyncio.gather(setup, return_exceptions=True)
+                        return await self.get(run.task.id)
+                    await setup
+                finally:
+                    run.initializing = None
+                    ready.notify_all()
+            request_id = await self.service.delegate(
+                session_id,
+                query.query,
+                conversation_language=run.conversation_language
+                if active_id
+                else query.conversation_language,
+            )
+            await self.store.link(
+                run.task.id, request_id, context_id, is_preparation=is_preparation
+            )
+            run.requests.add(request_id)
+            run.order.append(request_id)
+            run.latest = request_id
+            if active_id:
+                if (
+                    not is_preparation
+                    and not publication.had_non_preparation
+                    and any(
+                        publisher.uri in run.extensions
                         and isinstance(publisher, FollowupArtifactPublisher)
-                    ]
-                    if (
-                        followup_publishers
-                        and not is_preparation
-                        and not publication.had_non_preparation
-                    ):
-                        snapshot = await read_snapshot(self.service, session_id)
-                        for publisher in followup_publishers:
-                            baseline = publisher.followup_baseline(snapshot, publication)
-                            if baseline is not None:
-                                run.publication_state[publisher.uri] = baseline
-                                await self._project_artifacts(
-                                    run,
-                                    publisher,
-                                    snapshot,
-                                    complete=False,
-                                )
-                    update = (
-                        "Follow-up received. Adjusting the plan."
-                        if english
-                        else "已接收补充要求，正在调整执行。"
+                        for publisher in self.artifact_publishers
                     )
-                    await self._status(run, run.task.status.state, update)
-                    await self._notify(run, "info", update)
-                else:
-                    await self._notify(
-                        run,
-                        "info",
-                        "Request received. Starting work."
-                        if english
-                        else "请求已接收，后台开始执行。",
-                    )
-                    monitor = asyncio.create_task(self._monitor(run))
-                    self.background.add(monitor)
-                    monitor.add_done_callback(self.background.discard)
-            except Exception:
-                logger.exception("Interax submission failed")
-                await self.service.close_session(session_id)
-                await self._status(
-                    run,
-                    TaskState.TASK_STATE_FAILED,
-                    "Request could not be accepted." if english else "后台未能接纳请求。",
+                ):
+                    # Refresh the baseline before the monitor projects the new request.
+                    run.pending_followup = publication
+                update = (
+                    "Follow-up received. Adjusting the plan."
+                    if english
+                    else "已接收补充要求，正在调整执行。"
                 )
-            return await self.get(run.task.id)
+                await self._status(run, run.task.status.state, update)
+                await self._notify(run, "info", update)
+            else:
+                await self._notify(
+                    run,
+                    "info",
+                    "Request received. Starting work." if english else "请求已接收，后台开始执行。",
+                )
+                monitor = asyncio.create_task(self._monitor(run))
+                self.background.add(monitor)
+                monitor.add_done_callback(self.background.discard)
+        except Exception:
+            logger.exception("Interax submission failed")
+            await self._fail(
+                run, "Request could not be accepted." if english else "后台未能接纳请求。"
+            )
+        return await self.get(run.task.id)
+
+    async def _initialize_run(
+        self, run: ActiveRun, publication: PublicationContext, ready: asyncio.Condition
+    ) -> None:
+        try:
+            # Baseline reads and publisher setup can fail before Work receives the request.
+            snapshot = await read_snapshot(self.service, run.session_id)
+            baseline = content_projection(
+                snapshot, self._files_url(run.task.context_id), english=run.english
+            )
+            publishers = [p for p in self.artifact_publishers if p.uri in run.extensions]
+            existing_content = {
+                identity
+                for publisher in publishers
+                if isinstance(publisher, ExistingContentPublisher)
+                for identity in await asyncio.to_thread(publisher.existing_content, publication)
+            }
+            include_existing = {
+                page.artifact_id
+                for page in baseline.pages.values()
+                if page.ready_content is not None and page.artifact_id in existing_content
+            }
+            run.baseline = {
+                identity: fingerprint(artifact)
+                for identity, artifact in baseline.artifacts.items()
+                if identity not in include_existing
+            }
+            run.observed_pages = dict(baseline.pages)
+            run.initial_pages = dict(baseline.pages)
+            run.publication_state = {
+                publisher.uri: await asyncio.to_thread(
+                    initialize_publication, publisher, snapshot, publication
+                )
+                for publisher in publishers
+            }
+        finally:
+            async with ready:
+                ready.notify_all()
 
     def _files_url(self, context_id: str) -> str:
         return f"{self.public_url}/files/{context_id}"
@@ -510,15 +562,65 @@ class AdapterRuntime:
         task.status.message.CopyFrom(message)
         task.history.append(message)
 
+    async def _fail(self, run: ActiveRun, text: str) -> None:
+        try:
+            try:
+                await self.service.close_session(run.session_id, cancel_pending=True)
+            except Exception:
+                logger.exception("Could not isolate unfinished work for task %s", run.task.id)
+                # Retry isolation before reusing this workspace, even after a restart.
+                await self.store.set_cleanup_pending(run.session_id, True)
+            await self._status(run, TaskState.TASK_STATE_FAILED, text)
+        except Exception:
+            logger.exception("Could not persist failure of task %s", run.task.id)
+            run.unconfirmed = True
+            self._broadcast(run, None)
+
+    async def _merge_committed_artifacts(self, run: ActiveRun, updated: Task) -> None:
+        # Only artifact saves can commit outside the Context lock. Their publisher
+        # cannot acknowledge the commit until this transition releases the lock.
+        committed = await self.get(run.task.id)
+        if committed.status.state in TERMINAL_TASK_STATES:
+            raise RuntimeError("Cannot update a terminal task")
+        previous = {a.artifact_id: a for a in run.task.artifacts}
+        for artifact in committed.artifacts:
+            if previous.get(artifact.artifact_id) == artifact:
+                continue
+            existing = next(
+                (a for a in updated.artifacts if a.artifact_id == artifact.artifact_id), None
+            )
+            if existing is None:
+                updated.artifacts.append(artifact)
+            else:
+                existing.CopyFrom(artifact)
+            self._announce_artifact(run, artifact, final=False)
+        updated.status.timestamp.CopyFrom(committed.status.timestamp)
+
+    async def _save_transition(self, run: ActiveRun, updated: Task) -> None:
+        """Save under the Context lock without dropping a just-committed artifact."""
+        if not run.latest:
+            await self.store.tasks.save(updated, self.store.context)
+        else:
+            write = TaskWrite(timestamp=run.task.status.timestamp.ToJsonString())
+            await self.store.tasks.save(updated, write)
+            if not write.saved:
+                await self._merge_committed_artifacts(run, updated)
+                retry = TaskWrite(timestamp=updated.status.timestamp.ToJsonString())
+                updated.status.timestamp.GetCurrentTime()
+                await self.store.tasks.save(updated, retry)
+                if not retry.saved:
+                    raise RuntimeError("Task changed during a serialized transition")
+        run.task = updated
+
     async def _status(self, run: ActiveRun, state: TaskState, text: str) -> None:
+        updated = Task()
+        updated.CopyFrom(run.task)
+        self._set_status(updated, state, text)
+        await self._save_transition(run, updated)
         if state in TERMINAL_TASK_STATES:
             artifact = timeline(run.task)
             if artifact is not None:
-                copy = Artifact()
-                copy.CopyFrom(artifact)
-                await self._artifact(run, copy, final=True)
-        self._set_status(run.task, state, text)
-        await self.store.tasks.save(run.task, self.store.context)
+                self._announce_artifact(run, artifact, final=True)
         self._broadcast(
             run,
             TaskStatusUpdateEvent(
@@ -530,7 +632,7 @@ class AdapterRuntime:
             self.runs.pop(run.task.id, None)
 
     @staticmethod
-    def _broadcast(run: ActiveRun, event: Event) -> None:
+    def _broadcast(run: ActiveRun, event: Event | None) -> None:
         for queue in tuple(run.subscribers):
             if queue.full():
                 # Close a slow stream instead of dropping arbitrary deltas or growing forever.
@@ -541,8 +643,8 @@ class AdapterRuntime:
             else:
                 queue.put_nowait(event)
 
-    async def _artifact(self, run: ActiveRun, artifact: Artifact, *, final: bool = False) -> None:
-        if artifact.parts[0].media_type not in run.modes:
+    async def _artifact(self, run: ActiveRun, artifact: Artifact, request_id: str) -> None:
+        if not self._is_current(run, request_id) or artifact.parts[0].media_type not in run.modes:
             return
         if HTML_EXTENSION in artifact.extensions and artifact.parts[0].HasField("data"):
             data = MessageToDict(artifact.parts[0].data)
@@ -560,18 +662,47 @@ class AdapterRuntime:
                 )
                 ParseDict({**data, "htmlVersion": version}, copy.parts[0].data)
                 artifact = copy
-        existing = next(
-            (value for value in run.task.artifacts if value.artifact_id == artifact.artifact_id),
-            None,
-        )
-        if existing is not None and fingerprint(existing) == fingerprint(artifact) and not final:
-            return
-        if existing is None:
-            run.task.artifacts.append(artifact)
-        else:
-            existing.CopyFrom(artifact)
-        run.task.status.timestamp.GetCurrentTime()
-        await self.store.tasks.save(run.task, self.store.context)
+        lock = self._context_lock(run.task.context_id)
+        while True:
+            async with lock:
+                if not self._is_current(run, request_id):
+                    return
+                index = next(
+                    (
+                        i
+                        for i, value in enumerate(run.task.artifacts)
+                        if value.artifact_id == artifact.artifact_id
+                    ),
+                    None,
+                )
+                if index is not None and fingerprint(run.task.artifacts[index]) == fingerprint(
+                    artifact
+                ):
+                    return
+                updated = Task()
+                updated.CopyFrom(run.task)
+                if index is None:
+                    updated.artifacts.append(artifact)
+                else:
+                    updated.artifacts[index].CopyFrom(artifact)
+                write = ArtifactWrite(
+                    timestamp=updated.status.timestamp.ToJsonString(), request_id=request_id
+                )
+                updated.status.timestamp.GetCurrentTime()
+            await self.store.tasks.save(updated, write)
+            async with lock:
+                if not self._is_current(run, request_id):
+                    return
+                if run.task.status.timestamp.ToJsonString() != write.timestamp:
+                    # A same-request notification won the race. Rebase on its snapshot.
+                    continue
+                if not write.saved:
+                    raise RuntimeError("Artifact snapshot no longer matches stored task")
+                run.task = updated
+                self._announce_artifact(run, artifact, final=False)
+                return
+
+    def _announce_artifact(self, run: ActiveRun, artifact: Artifact, *, final: bool) -> None:
         self._broadcast(
             run,
             TaskArtifactUpdateEvent(
@@ -587,10 +718,15 @@ class AdapterRuntime:
         self, task_id: str, level: str, text: str, references: tuple[str, ...] = ()
     ) -> None:
         """Application entry point; persistence precedes delivery to every subscriber."""
-        async with self.lock:
-            if task_id not in self.runs:
+        run = self.runs.get(task_id)
+        if run is None:
+            raise UnsupportedOperationError("Only active Tasks accept notifications")
+        async with self._context_lock(run.task.context_id):
+            if self.runs.get(task_id) is not run or run.unconfirmed:
                 raise UnsupportedOperationError("Only active Tasks accept notifications")
-            await self._notify(self.runs[task_id], level, text, references)
+            if references and not set(references) <= {a.artifact_id for a in run.task.artifacts}:
+                await self._merge_committed_artifacts(run, run.task)
+            await self._notify(run, level, text, references)
 
     async def _notify(
         self, run: ActiveRun, level: str, text: str, references: tuple[str, ...] = ()
@@ -600,13 +736,15 @@ class AdapterRuntime:
         full, delta, append = append_notification(
             run.task, level, text, references, english=run.english
         )
-        existing = timeline(run.task)
+        updated = Task()
+        updated.CopyFrom(run.task)
+        existing = timeline(updated)
         if existing is None:
-            run.task.artifacts.append(full)
+            updated.artifacts.append(full)
         else:
             existing.CopyFrom(full)
-        run.task.status.timestamp.GetCurrentTime()
-        await self.store.tasks.save(run.task, self.store.context)
+        updated.status.timestamp.GetCurrentTime()
+        await self._save_transition(run, updated)
         self._broadcast(
             run,
             TaskArtifactUpdateEvent(
@@ -618,7 +756,9 @@ class AdapterRuntime:
             ),
         )
 
-    async def _publish_content(self, run: ActiveRun, projection: ContentProjection) -> None:
+    async def _publish_content(
+        self, run: ActiveRun, projection: ContentProjection, request_id: str
+    ) -> None:
         """Persist complete collections before any notification may reference them."""
         # A file may disappear entirely from the source snapshot. Keep a versioned
         # empty collection, including when it only existed in the Task's baseline.
@@ -644,34 +784,57 @@ class AdapterRuntime:
                 or identity in changed_pages
                 or fingerprint(artifact) != run.baseline.get(identity)
             ):
-                await self._artifact(run, artifact)
+                await self._artifact(run, artifact, request_id)
+
+    def _is_current(self, run: ActiveRun, request_id: str) -> bool:
+        return (
+            self.runs.get(run.task.id) is run and not run.unconfirmed and run.latest == request_id
+        )
 
     async def publish_application_artifacts(
-        self, run: ActiveRun, snapshot: StatusSnapshot, *, complete: bool
+        self,
+        run: ActiveRun,
+        snapshot: StatusSnapshot,
+        *,
+        request_id: str,
+        complete: bool,
+        followup: PublicationContext | None = None,
     ) -> None:
+        lock = self._context_lock(run.task.context_id)
         for publisher in self.artifact_publishers:
             if publisher.uri not in run.extensions:
                 continue
-            await self._project_artifacts(run, publisher, snapshot, complete=complete)
-
-    async def _project_artifacts(
-        self,
-        run: ActiveRun,
-        publisher: ArtifactPublisher,
-        snapshot: StatusSnapshot,
-        *,
-        complete: bool,
-    ) -> None:
-        artifacts = publisher.project(
-            snapshot,
-            run.publication_state[publisher.uri],
-            session_id=run.session_id,
-            requests=run.order,
-            complete=complete,
-            published=frozenset(artifact.artifact_id for artifact in run.task.artifacts),
-        )
-        for artifact in artifacts:
-            await self._artifact(run, artifact)
+            async with lock:
+                if not self._is_current(run, request_id):
+                    return
+                baseline = run.publication_state[publisher.uri]
+                requests = tuple(run.order)
+                published = frozenset(a.artifact_id for a in run.task.artifacts)
+            if followup is not None:
+                if not isinstance(publisher, FollowupArtifactPublisher):
+                    continue
+                baseline = await asyncio.to_thread(publisher.followup_baseline, snapshot, followup)
+                if baseline is None:
+                    continue
+                if not self._is_current(run, request_id):
+                    return
+            # A stale projection must not mutate the next request's baseline.
+            baseline = deepcopy(baseline)
+            artifacts = await asyncio.to_thread(
+                publisher.project,
+                snapshot,
+                baseline,
+                session_id=run.session_id,
+                requests=requests,
+                complete=complete,
+                published=published,
+            )
+            for artifact in artifacts:
+                await self._artifact(run, artifact, request_id)
+            async with lock:
+                if not self._is_current(run, request_id):
+                    return
+                run.publication_state[publisher.uri] = baseline
 
     async def _publish_pages(self, run: ActiveRun, projection: ContentProjection) -> None:
         """First-result respond is independent of public-description deltas."""
@@ -709,13 +872,22 @@ class AdapterRuntime:
         run.observed_pages = dict(projection.pages)
 
     async def _monitor(self, run: ActiveRun) -> None:
-        try:
-            while not self.closing:
-                await asyncio.sleep(self.poll_interval)
-                async with self.lock:
-                    if run.task.id not in self.runs:
+        lock = self._context_lock(run.task.context_id)
+        while not self.closing:
+            await asyncio.sleep(self.poll_interval)
+            if self.runs.get(run.task.id) is not run or run.unconfirmed:
+                return
+            if run.pending_followup is not None:
+                continue
+            request_id = run.latest
+            try:
+                # Follow-ups and cancellation may supersede even a failed snapshot read.
+                snapshot = await read_snapshot(self.service, run.session_id)
+                async with lock:
+                    if self.runs.get(run.task.id) is not run or run.unconfirmed:
                         return
-                    snapshot = await read_snapshot(self.service, run.session_id)
+                    if request_id != run.latest:
+                        continue
                     latest = next(
                         (r for r in snapshot.requests if r.request_id == run.latest), None
                     )
@@ -733,9 +905,28 @@ class AdapterRuntime:
                     projection = content_projection(
                         snapshot, self._files_url(run.task.context_id), english=run.english
                     )
-                    await self._publish_content(run, projection)
+                    if (
+                        latest.state == "completed"
+                        and not (latest.answer or "").strip()
+                        and not any(
+                            item.request_id == run.latest and item.status == "done"
+                            for item in snapshot.plan_items
+                        )
+                        and not any(
+                            page.ready_content is not None and page != run.initial_pages.get(key)
+                            for key, page in projection.pages.items()
+                        )
+                    ):
+                        latest = latest.model_copy(update={"state": "failed"})
                     finished = latest.state in {"completed", "failed", "cancelled", "superseded"}
-                    await self.publish_application_artifacts(run, snapshot, complete=finished)
+                await self._publish_content(run, projection, request_id)
+                await self.publish_application_artifacts(
+                    run, snapshot, request_id=request_id, complete=finished
+                )
+                summary = None
+                async with lock:
+                    if not self._is_current(run, request_id):
+                        continue
                     plan = plan_projection(snapshot, run.requests)
                     changes = plan_changes(run.observed_plan, plan, english=run.english)
                     if changes:
@@ -761,26 +952,21 @@ class AdapterRuntime:
                             if delivered:
                                 unit = "page" if delivered == 1 else "pages"
                                 summary += f" Created or updated {delivered} {unit}."
-                        await self._artifact(
-                            run,
-                            Artifact(
-                                artifact_id="answer",
-                                name="Answer" if run.english else "回复",
-                                parts=[
-                                    Part(
-                                        text=latest.answer or summary,
-                                        media_type="text/plain",
-                                    )
-                                ],
-                            ),
-                        )
+                if summary is not None:
+                    answer = Artifact(
+                        artifact_id="answer",
+                        name="Answer" if run.english else "回复",
+                        parts=[Part(text=latest.answer or summary, media_type="text/plain")],
+                    )
+                    await self._artifact(run, answer, request_id)
+                async with lock:
+                    if not self._is_current(run, request_id):
+                        continue
                     # Final delivery markers precede the terminal task status.
                     for artifact in list(run.task.artifacts):
                         if MEDIA_TYPE == artifact.parts[0].media_type:
                             continue
-                        copy = Artifact()
-                        copy.CopyFrom(artifact)
-                        await self._artifact(run, copy, final=True)
+                        self._announce_artifact(run, artifact, final=True)
                     if latest.state == "completed":
                         await self._status(
                             run,
@@ -804,24 +990,25 @@ class AdapterRuntime:
                             latest.error or failure,
                         )
                     return
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("Interax observation failed")
-            async with self.lock:
-                if run.task.id in self.runs:
-                    await self.service.close_session(run.session_id)
-                    await self._status(
-                        run,
-                        TaskState.TASK_STATE_FAILED,
-                        "Could not sync task status." if run.english else "后台状态同步失败。",
+            except Exception:
+                async with lock:
+                    if self.runs.get(run.task.id) is not run or run.unconfirmed:
+                        return
+                    if request_id != run.latest:
+                        continue
+                    logger.exception("Interax observation failed")
+                    await self._fail(
+                        run, "Could not sync task status." if run.english else "后台状态同步失败。"
                     )
+                    return
 
     async def watch(
         self, task_id: str, *, require_active: bool = False
     ) -> AsyncGenerator[Event, None]:
         queue: asyncio.Queue[Event | None] = asyncio.Queue(maxsize=128)
-        async with self.lock:
+        active = self.runs.get(task_id)
+        context_id = active.task.context_id if active else (await self.get(task_id)).context_id
+        async with self._context_lock(context_id):
             task = await self.get(task_id)
             terminal = task.status.state in TERMINAL_TASK_STATES
             if require_active and terminal:
@@ -836,6 +1023,8 @@ class AdapterRuntime:
             while True:
                 event = await queue.get()
                 if event is None:
+                    if run is not None and run.unconfirmed:
+                        raise InternalError("Task status is unconfirmed because persistence failed")
                     return
                 yield event
                 if (
@@ -848,13 +1037,17 @@ class AdapterRuntime:
                 run.subscribers.discard(queue)
 
     async def cancel(self, task_id: str) -> Task:
-        async with self.lock:
+        active = self.runs.get(task_id)
+        context_id = active.task.context_id if active else (await self.get(task_id)).context_id
+        async with self._context_lock(context_id):
             task = await self.get(task_id)
             if task.status.state in TERMINAL_TASK_STATES:
                 raise TaskNotCancelableError("Task is already terminal")
             run = self.runs[task_id]
-            # SessionService closes workers and queued commands, but retains the workspace.
-            await self.service.close_session(run.session_id)
+            # Work can report cancellation before it persists the queued items' retry flags.
+            await self.store.set_cleanup_pending(run.session_id, True)
+            await self.service.close_session(run.session_id, cancel_pending=True)
+            await self.store.set_cleanup_pending(run.session_id, False)
             await self._status(
                 run,
                 TaskState.TASK_STATE_CANCELED,

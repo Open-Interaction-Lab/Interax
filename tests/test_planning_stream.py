@@ -6,8 +6,9 @@ import threading
 from collections.abc import AsyncIterator, Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
+import httpx2
 import pytest
 from openai.types.responses import ResponseTextDeltaEvent
 from openai.types.shared import Reasoning
@@ -497,7 +498,7 @@ async def test_invalid_visual_file_access_is_corrected_without_failing(
     invalid = json.loads(record("arena", files=()))
     invalid["plan_item"].update(
         {
-            "kind": "arena",
+            "kind": "diagram",
             "files": [{"path": "notes.txt", "access": "write"}],
             "generate_content": True,
             "renderboard_operation": {
@@ -512,7 +513,7 @@ async def test_invalid_visual_file_access_is_corrected_without_failing(
     corrected = json.loads(record("arena", files=()))
     corrected["plan_item"].update(
         {
-            "kind": "arena",
+            "kind": "diagram",
             "generate_content": True,
             "renderboard_operation": {
                 "action": "create_item",
@@ -534,7 +535,7 @@ async def test_invalid_visual_file_access_is_corrected_without_failing(
         model=model,
         workspace_parent=tmp_path,
         skill_root=Path(__file__).resolve().parents[1] / "skills",
-        skill_name="mini-game",
+        skill_name="live-slides",
     )
 
     async def execute(context: TaskContext, emit: EventEmitter) -> str:
@@ -557,7 +558,7 @@ async def test_invalid_visual_file_access_is_corrected_without_failing(
 async def test_page_deletion_plan_is_not_counted_as_a_component(tmp_path: Path) -> None:
     plan = record(
         "delete-vpn-page",
-        kind="stage",
+        kind="body",
         files=(),
         worker_tools=(),
         generate_content=False,
@@ -572,7 +573,7 @@ async def test_page_deletion_plan_is_not_counted_as_a_component(tmp_path: Path) 
         model=model,
         workspace_parent=tmp_path,
         skill_root=Path(__file__).resolve().parents[1] / "skills",
-        skill_name="animation",
+        skill_name="live-slides",
         max_planning_retries=0,
     )
     board = internal_renderboard(agent)
@@ -1096,10 +1097,10 @@ async def test_repeated_bounds_repairs_preserve_running_work(tmp_path: Path) -> 
             ),
         )
 
-    arena = component("arena", ComponentBounds(x=16, y=104, width=832, height=488), "arena")
-    invalid = component("rules", ComponentBounds(x=16, y=696, width=1400, height=88), "rules")
-    still_invalid = component("rules", ComponentBounds(x=16, y=688, width=1400, height=56), "rules")
-    valid = component("rules", ComponentBounds(x=16, y=608, width=1248, height=96), "rules")
+    arena = component("arena", ComponentBounds(x=16, y=104, width=832, height=488), "diagram")
+    invalid = component("rules", ComponentBounds(x=16, y=696, width=1400, height=88), "body")
+    still_invalid = component("rules", ComponentBounds(x=16, y=688, width=1400, height=56), "body")
+    valid = component("rules", ComponentBounds(x=16, y=608, width=1248, height=96), "body")
 
     async def retry(call: ModelCall) -> Any:
         await started.wait()
@@ -1124,7 +1125,7 @@ async def test_repeated_bounds_repairs_preserve_running_work(tmp_path: Path) -> 
         model=model,
         workspace_parent=tmp_path,
         skill_root=Path(__file__).resolve().parents[1] / "skills",
-        skill_name="mini-game",
+        skill_name="live-slides",
         renderboard_only=True,
     )
 
@@ -1158,7 +1159,7 @@ async def test_overlapping_item_reuses_a_free_skill_slot_without_retry(tmp_path:
     arena = json.loads(
         record(
             "arena",
-            kind="arena",
+            kind="diagram",
             files=(),
             resources=("renderboard",),
             generate_content=True,
@@ -1174,7 +1175,7 @@ async def test_overlapping_item_reuses_a_free_skill_slot_without_retry(tmp_path:
     wrong_rules = json.loads(
         record(
             "rules",
-            kind="rules",
+            kind="body",
             files=(),
             resources=("renderboard",),
             generate_content=True,
@@ -1195,7 +1196,7 @@ async def test_overlapping_item_reuses_a_free_skill_slot_without_retry(tmp_path:
         model=model,
         workspace_parent=tmp_path,
         skill_root=Path(__file__).resolve().parents[1] / "skills",
-        skill_name="mini-game",
+        skill_name="live-slides",
     )
 
     async def execute(context: TaskContext, emit: EventEmitter) -> str:
@@ -1805,7 +1806,7 @@ async def test_explicit_item_creation_cannot_claim_another_plans_unbuilt_page(
 async def test_page_creation_without_pageid_allocates_unused_pages(tmp_path: Path) -> None:
     first = record(
         "projectile-page",
-        kind="stage",
+        kind="body",
         files=(),
         resources=("renderboard",),
         generate_content=False,
@@ -1817,7 +1818,7 @@ async def test_page_creation_without_pageid_allocates_unused_pages(tmp_path: Pat
     )
     second = record(
         "newton-page",
-        kind="stage",
+        kind="body",
         files=(),
         resources=("renderboard",),
         generate_content=False,
@@ -1833,14 +1834,14 @@ async def test_page_creation_without_pageid_allocates_unused_pages(tmp_path: Pat
         model=model,
         workspace_parent=tmp_path,
         skill_root=Path(__file__).resolve().parents[1] / "skills",
-        skill_name="animation",
+        skill_name="live-slides",
     )
 
     result = await agent.run(request="Teach two separate subjects")
 
     assert result.completed, result.status.run_error
     assert {page.pageid: page.title for page in result.status.renderboard.pages} == {
-        0: "Animation",
+        0: "Presentation",
         1: "Projectile motion",
         2: "Newton's second law",
     }
@@ -1855,7 +1856,7 @@ async def test_page_creation_without_pageid_allocates_unused_pages(tmp_path: Pat
 async def test_page_creation_rejects_an_existing_page_identity(tmp_path: Path) -> None:
     duplicate = record(
         "duplicate-root",
-        kind="stage",
+        kind="body",
         files=(),
         resources=("renderboard",),
         generate_content=False,
@@ -1867,7 +1868,7 @@ async def test_page_creation_rejects_an_existing_page_identity(tmp_path: Path) -
         model=model,
         workspace_parent=tmp_path,
         skill_root=Path(__file__).resolve().parents[1] / "skills",
-        skill_name="animation",
+        skill_name="live-slides",
         max_planning_retries=0,
     )
 
@@ -2065,15 +2066,15 @@ async def test_text_worker_uses_its_own_delegation_language(tmp_path: Path) -> N
 
 async def test_skill_contract_guides_planning_worker_and_published_item(tmp_path: Path) -> None:
     planned = {
-        "id": "arena",
-        "kind": "arena",
-        "abstract": "Created the playable canvas arena",
-        "instruction": "Build a keyboard-controlled canvas game.",
-        "acceptance": ["Arrow keys move the player"],
+        "id": "diagram",
+        "kind": "diagram",
+        "abstract": "Shows an orbital path",
+        "instruction": "Draw an orbit.",
+        "acceptance": ["The path is visible"],
         "renderboard_operation": {
             "action": "create_item",
             "pageid": 0,
-            "item_id": "arena",
+            "item_id": "diagram",
             "content": "<canvas></canvas>",
             "bounds": {"x": 16, "y": 104, "width": 832, "height": 488},
         },
@@ -2082,18 +2083,9 @@ async def test_skill_contract_guides_planning_worker_and_published_item(tmp_path
 
     def generate(call: ModelCall) -> Any:
         assert '"assigned_item_kind"' in str(call.input)
-        assert '"kind": "arena"' in str(call.input)
-        assert "one playable scene" in str(call.input)
-        return [
-            assistant_message(
-                '<div data-control="left"><canvas width="800" height="400"></canvas>'
-                '<button data-control="right"></button>'
-                '<button data-control="jump"></button>'
-                '<button data-control="restart"></button>'
-                "<script>score:update; payload:{score:0}; "
-                "score:update',payload:{score:0}; game:control; game:command</script></div>"
-            )
-        ]
+        assert '"kind": "diagram"' in str(call.input)
+        assert "one chart or diagram" in str(call.input)
+        return [assistant_message('<svg aria-label="Orbit"><circle r="10" cx="20" cy="20"/></svg>')]
 
     model = ScriptedModel(
         [
@@ -2106,24 +2098,25 @@ async def test_skill_contract_guides_planning_worker_and_published_item(tmp_path
         model=model,
         workspace_parent=tmp_path,
         skill_root=Path(__file__).resolve().parents[1] / "skills",
-        skill_name="mini-game",
+        skill_name="live-slides",
     )
-    result = await agent.run(request="做一个可玩的小游戏")
+    result = await agent.run(request="画一个轨道图")
 
     assert result.completed, result.status.run_error
     system = model.calls[0].system_instructions or ""
     assert '"item_contract"' in system
-    assert '"revision": "One revision is one complete runnable game scene.' in str(system)
-    assert '"abstract": "State the playable mechanic visible now' in system
+    assert '"revision": "One revision is one complete rendered diagram' in str(system)
+    assert '"abstract": "State what the diagram depicts' in system
     snapshot = parse_status(agent.status_path.read_text())
-    item_status = next(entry for entry in snapshot.items if entry.id == "renderboard:0:arena")
-    assert item_status.contract_kind == "arena"
-    assert 'data-control="right"' in (item_status.revisions[-1].content or "")
+    item_status = next(entry for entry in snapshot.items if entry.id == "renderboard:0:diagram")
+    assert item_status.contract_kind == "diagram"
+    assert 'aria-label="Orbit"' in (item_status.revisions[-1].content or "")
     model.assert_complete()
 
 
 async def test_planner_inherits_explicit_agent_reasoning(tmp_path: Path) -> None:
-    model = ScriptedModel([[assistant_message('{"supersede":[]}\n')]])
+    answer = record("reply", kind="answer", files=(), abstract="The answer is four.")
+    model = ScriptedModel([[assistant_message('{"supersede":[]}\n' + answer)]])
     agent = StreamingAgent(
         name="reasoning",
         model=model,
@@ -2148,7 +2141,7 @@ async def test_skill_contract_rejects_unknown_kind_and_requires_explicit_abstrac
     }
     missing_abstract = {
         "id": "arena",
-        "kind": "arena",
+        "kind": "diagram",
         "title": "Arena",
         "instruction": "Build an arena",
     }
@@ -2162,7 +2155,7 @@ async def test_skill_contract_rejects_unknown_kind_and_requires_explicit_abstrac
             model=ScriptedModel([[response], [response]]),
             workspace_parent=tmp_path,
             skill_root=Path(__file__).resolve().parents[1] / "skills",
-            skill_name="mini-game",
+            skill_name="live-slides",
             max_planning_retries=0,
         )
         with pytest.raises(ValueError, match=message):
@@ -2307,3 +2300,210 @@ async def test_a_skill_whose_items_never_touch_files_takes_no_file_orders_from_t
     result = await free.run(request=request, executor=CallbackExecutor(execute))
     assert result.completed, result.status.run_error
     assert asked(model) == {"explicit_output_files": [], "source_evidence": False}
+
+
+async def test_renderboard_items_on_one_page_run_sequentially(tmp_path: Path) -> None:
+    agent = StreamingAgent(
+        name="same-page-order",
+        model=ScriptedModel([]),
+        workspace_parent=tmp_path,
+        max_concurrency=2,
+    )
+    add_plan(
+        internal_session(agent),
+        [
+            item(
+                "heading",
+                files=(),
+                resources=("renderboard",),
+                generate_content=True,
+                renderboard_operation=RenderboardOperation(
+                    action="create_item",
+                    pageid=0,
+                    item_id="heading",
+                    content="<div>placeholder</div>",
+                ),
+            ),
+            item(
+                "chart",
+                files=(),
+                resources=("renderboard",),
+                generate_content=True,
+                renderboard_operation=RenderboardOperation(
+                    action="create_item",
+                    pageid=0,
+                    item_id="chart",
+                    content="<div>placeholder</div>",
+                ),
+            ),
+        ],
+    )
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    second_started = asyncio.Event()
+
+    async def execute(context: TaskContext, emit: EventEmitter) -> str:
+        if context.item.id == "heading":
+            first_started.set()
+            await release_first.wait()
+            return "<h1>Profit</h1>"
+        second_started.set()
+        heading = next(
+            entry
+            for entry in context.session.snapshot().renderboard.items
+            if entry.item_id == "heading"
+        )
+        assert (context.session.root / heading.html_path).read_text() == "<h1>Profit</h1>"
+        return "<svg><title>Profit</title></svg>"
+
+    task = asyncio.create_task(agent.run(executor=CallbackExecutor(execute)))
+    try:
+        try:
+            await asyncio.wait_for(first_started.wait(), 5)
+        except TimeoutError:
+            result = await task
+            pytest.fail(
+                f"work did not start: {result.status.run_error}; {result.status.plan_items}"
+            )
+        await asyncio.sleep(0.05)
+        assert not second_started.is_set()
+    finally:
+        release_first.set()
+    result = await asyncio.wait_for(task, 5)
+
+    assert result.completed, result.status.run_error
+    assert second_started.is_set()
+
+
+async def test_planning_retries_only_for_max_output_tokens_and_fails_on_content_filter(
+    tmp_path: Path,
+) -> None:
+    from openai.types.responses import Response, ResponseIncompleteEvent
+    from openai.types.responses.response import IncompleteDetails
+
+    from interax_work.exceptions import ModelBehaviorError
+
+    class IncompletePlanner(ScriptedModel):
+        def __init__(self, reason: Literal["max_output_tokens", "content_filter"]) -> None:
+            super().__init__([[assistant_message('{"supersede":[]}\n' + record("step-2"))]])
+            self.reason: Literal["max_output_tokens", "content_filter"] = reason
+            self.stream_calls = 0
+
+        async def stream_response(
+            self, *args: Any, **kwargs: Any
+        ) -> AsyncIterator[TResponseStreamEvent]:
+            self.stream_calls += 1
+            if self.stream_calls == 1:
+                yield ResponseTextDeltaEvent(
+                    content_index=0,
+                    delta='{"supersede":[]}\n' + record("step-1"),
+                    item_id="msg-1",
+                    logprobs=[],
+                    output_index=0,
+                    sequence_number=0,
+                    type="response.output_text.delta",
+                )
+                response = Response(
+                    id="resp-plan-inc",
+                    created_at=0,
+                    model="test-model",
+                    object="response",
+                    output=[],
+                    parallel_tool_calls=False,
+                    tool_choice="none",
+                    tools=[],
+                    status="incomplete",
+                    incomplete_details=IncompleteDetails(reason=self.reason),
+                )
+                yield ResponseIncompleteEvent(
+                    type="response.incomplete",
+                    response=response,
+                    sequence_number=1,
+                )
+                return
+            async for event in super().stream_response(*args, **kwargs):
+                yield event
+
+    # max_output_tokens continues and admits remaining items.
+    token_model = IncompletePlanner("max_output_tokens")
+    token_agent = StreamingAgent(
+        name="plan-max-tokens",
+        model=token_model,
+        workspace_parent=tmp_path / "tokens",
+        max_planning_retries=2,
+    )
+    document = await token_agent.plan("Create two steps")
+    assert token_model.stream_calls == 2
+    assert [entry.id for entry in document.plan_items] == ["step-1", "step-2"]
+
+    # content_filter does not retry and surfaces the terminal ModelBehaviorError immediately.
+    filter_model = IncompletePlanner("content_filter")
+    filter_agent = StreamingAgent(
+        name="plan-content-filter",
+        model=filter_model,
+        workspace_parent=tmp_path / "filter",
+        max_planning_retries=2,
+    )
+    with pytest.raises(ModelBehaviorError, match="content_filter"):
+        await filter_agent.plan("Create two steps")
+    assert filter_model.stream_calls == 1
+
+
+async def test_planning_chatcmpl_content_filter_does_not_retry(tmp_path: Path) -> None:
+    from openai import AsyncOpenAI
+
+    from interax_work.exceptions import ModelBehaviorError
+    from interax_work.models.openai_chatcompletions import OpenAIChatCompletionsModel
+
+    seen_requests = 0
+
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        nonlocal seen_requests
+        seen_requests += 1
+        chunks: list[dict[str, Any]] = [
+            {
+                "id": "chat-plan-cf",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "gateway-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "content": '{"supersede":[]}\n' + record("step-1"),
+                        },
+                        "finish_reason": None,
+                    }
+                ],
+            },
+            {
+                "id": "chat-plan-cf",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "gateway-model",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "content_filter"}],
+            },
+        ]
+        payload = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=payload + "data: [DONE]\n\n",
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as transport:
+        client = AsyncOpenAI(
+            api_key="test", base_url="https://gateway.example", http_client=transport
+        )
+        model = OpenAIChatCompletionsModel(model="gateway-model", openai_client=client)
+        agent = StreamingAgent(
+            name="plan-chatcmpl-content-filter",
+            model=model,
+            workspace_parent=tmp_path,
+            max_planning_retries=2,
+        )
+        with pytest.raises(ModelBehaviorError, match="content_filter"):
+            await agent.plan("Create two steps")
+
+    assert seen_requests == 1

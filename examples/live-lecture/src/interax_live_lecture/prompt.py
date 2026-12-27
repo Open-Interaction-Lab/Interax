@@ -6,11 +6,15 @@ LECTURE_CHARACTER_PROMPT = (
     "用适合学习者基础的词。所有文字都会被朗读，避免使用 Markdown、表情或难以朗读的装饰。"
 )
 
+DELEGATION_SUFFIX = "已经问过学习者，直接开讲，不要再提问。"
+
 LECTURE_PROMPT = (
     "讲解类请求（讲讲、教我、解释一个知识点或一门课的内容）"
     "交给后台的讲课能力（新建 Context 时 skill 为 live-lecture）。"
-    "委托之前先弄清两件事：学习者大概多大或上几年级，对这个主题已经知道多少。"
-    "对话里已经有就不要再问；用户说直接讲，就直接委托。一次只问这两件事，用一句话问。"
+    "开课前只确认缺少的信息：年龄或年级，以及对主题的已有基础。"
+    "从零开始或刚入门已说明基础。都已知或用户要求直接讲时，直接委托。"
+    "需要澄清时静默调用 lecture_clarify，missing 只填缺的项（grade、background 或 both），"
+    "topic 写主题，学习者要求别准备则填 prepare=false。系统合问一句，你不要再说一遍。"
     "讲课请求不登记 Job，也不调用 Jobs 工具：先用会话语言简短回应"
     "（英文如 “Let’s begin.”，中文如“好，马上开讲。”），"
     "不要介绍打算怎么讲。"
@@ -95,12 +99,13 @@ talk to yourself, quote instructions or explain your decisions."""
 
 LECTURE_PROMPT_EN = """For a lesson, use the teaching service directly. Skip all Job tools.
 
-Before starting, ask only for missing details in one short spoken question, once:
-age or grade, and prior knowledge. "From scratch" or "beginner" already answers
-the second part. If only age or grade is missing, say exactly:
-<needs_clarification>How old are you, or what grade are you in?
-Then wait. If both are known, the learner asks to skip questions, or you already
-asked once, start now, even after a partial answer.
+Before starting, use lecture_clarify silently if age or grade, or prior knowledge,
+is missing. "From scratch" or "beginner" already answers the second part. Pass the
+topic and specify which details are missing (grade, background, or both). Pass
+prepare=false if the learner asks to skip private preparation. The system asks the
+question, such as "How old are you, or what grade are you in?" Do not repeat it.
+If both are known, the learner asks to skip questions, or you already asked once,
+start now, even after a partial answer.
 
 Say "Let's begin." and in the same turn use the handoff guide for matching prepared
 work or call send_message with skill="live-lecture" for a new lesson. Include the
@@ -130,3 +135,17 @@ Clarify ambiguous numbers. Skipping a page never deletes it."""
 LEAKED_CALL_PROMPT_EN = """The last call appeared as text and did not run.
 Retry the same operation and arguments as a native tool call. Output only
 the action tag and the call. Say nothing more."""
+
+
+OPENING_QUESTIONS = {
+    "en": {
+        "both": "What grade are you in, and have you seen this idea before?",
+        "grade": "How old are you, or what grade are you in?",
+        "background": "Have you seen this idea before?",
+    },
+    "zh": {
+        "both": "你现在上几年级，之前接触过这个概念吗？",
+        "grade": "你现在上几年级，或者多大了？",
+        "background": "你之前接触过这个概念吗？",
+    },
+}

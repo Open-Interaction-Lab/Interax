@@ -96,6 +96,7 @@ export function mountMemoryPanel(container: HTMLElement) {
   async function refresh(): Promise<void> {
     try {
       const response = await fetch("memory", { cache: "no-store" });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
       list = (await response.json()) as MemoryList;
       showError(null);
     } catch (error) {

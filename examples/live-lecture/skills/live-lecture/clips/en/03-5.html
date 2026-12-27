@@ -1,0 +1,675 @@
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Conditional operator ?: · CS1501</title>
+<style>/* CS1501 动画知识库 · 设计令牌 (Design Tokens)
+   风格方向：Swiss/编辑式技术风 —— 克制网格、强字阶对比、单一语义强调色 + 内存/代码语义色。
+   所有动画统一引用本文件，禁止在单个动画里硬编码调色板/字阶/间距。 */
+
+:root {
+  /* —— 表面与文字 —— */
+  --color-bg: oklch(98.5% 0.004 250);
+  --color-surface: oklch(100% 0 0);
+  --color-surface-2: oklch(96.5% 0.006 250);
+  --color-surface-sunken: oklch(94% 0.008 250);
+  --color-border: oklch(90% 0.01 250);
+  --color-border-strong: oklch(80% 0.02 250);
+  --color-text: oklch(22% 0.02 260);
+  --color-text-soft: oklch(45% 0.02 260);
+  --color-text-faint: oklch(62% 0.015 260);
+
+  /* —— 语义色 —— */
+  --color-accent: oklch(58% 0.19 260);          /* 主强调：当前焦点 / 激活 */
+  --color-accent-soft: oklch(93% 0.05 260);
+  --color-ok: oklch(62% 0.16 150);              /* 正确 / 命中 */
+  --color-ok-soft: oklch(93% 0.06 150);
+  --color-warn: oklch(72% 0.16 70);             /* 注意 / 改变中 */
+  --color-warn-soft: oklch(94% 0.07 70);
+  --color-err: oklch(60% 0.21 25);              /* 错误 / 越界 / 悬垂 */
+  --color-err-soft: oklch(94% 0.07 25);
+  --color-mem: oklch(55% 0.12 300);             /* 内存地址 / 指针 */
+  --color-mem-soft: oklch(94% 0.05 300);
+
+  /* —— 代码高亮 —— */
+  --code-bg: oklch(24% 0.02 260);
+  --code-text: oklch(92% 0.01 260);
+  --code-line-active: oklch(34% 0.06 260);
+  --code-comment: oklch(60% 0.03 150);
+  --code-kw: oklch(78% 0.12 300);
+  --code-num: oklch(80% 0.1 70);
+  --code-str: oklch(80% 0.1 140);
+
+  /* —— 字体 —— */
+  --font-sans: "Inter", system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", "SF Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
+
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-base: clamp(0.95rem, 0.9rem + 0.25vw, 1.0625rem);
+  --text-lg: clamp(1.1rem, 1rem + 0.5vw, 1.35rem);
+  --text-xl: clamp(1.4rem, 1.15rem + 1vw, 2rem);
+  --text-2xl: clamp(1.8rem, 1.3rem + 2vw, 2.75rem);
+  --text-mono: clamp(0.9rem, 0.82rem + 0.4vw, 1.05rem);
+
+  /* —— 间距 —— */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.5rem;
+  --space-6: 2rem;
+  --space-8: 3rem;
+
+  /* —— 圆角 / 阴影 —— */
+  --radius-sm: 6px;
+  --radius: 10px;
+  --radius-lg: 16px;
+  --shadow-sm: 0 1px 2px oklch(20% 0.02 260 / 0.06), 0 1px 1px oklch(20% 0.02 260 / 0.04);
+  --shadow: 0 4px 16px oklch(20% 0.02 260 / 0.08), 0 1px 3px oklch(20% 0.02 260 / 0.06);
+  --shadow-lg: 0 12px 40px oklch(20% 0.02 260 / 0.12);
+
+  /* —— 动效 —— */
+  --duration-fast: 180ms;
+  --duration-normal: 380ms;
+  --duration-slow: 620ms;
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+</style>
+<style>/* CS1501 动画知识库 · 共享组件样式
+   提供统一的页面骨架、舞台、内存格子、代码面板、控制条、徽章等可复用原语。
+   动画专属的元素样式写在各 .html 内联 <style> 里，但通用原语一律用这里的类。 */
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html { -webkit-text-size-adjust: 100%; }
+
+body.anim-page {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  line-height: 1.6;
+  color: var(--color-text);
+  background:
+    radial-gradient(120% 80% at 50% -10%, var(--color-surface-2), transparent 60%),
+    var(--color-bg);
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: clamp(var(--space-4), 4vw, var(--space-8)) var(--space-4);
+}
+
+/* —— 顶部信息条 —— */
+.anim-head {
+  width: min(100%, 920px);
+  margin-bottom: var(--space-5);
+}
+.anim-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-accent);
+  background: var(--color-accent-soft);
+  padding: var(--space-1) var(--space-3);
+  border-radius: 999px;
+}
+.anim-title {
+  font-size: var(--text-2xl);
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+  margin: var(--space-3) 0 var(--space-2);
+}
+.anim-subtitle {
+  font-size: var(--text-lg);
+  color: var(--color-text-soft);
+  margin: 0;
+  max-width: 60ch;
+}
+
+/* —— 主卡片 —— */
+.anim-card {
+  width: min(100%, 920px);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+
+/* 舞台：动画主体所在区域 */
+.stage {
+  position: relative;
+  padding: clamp(var(--space-4), 4vw, var(--space-6));
+  min-height: 280px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  background:
+    linear-gradient(var(--color-surface), var(--color-surface)) padding-box,
+    repeating-linear-gradient(0deg, var(--color-surface-sunken) 0 1px, transparent 1px 28px);
+}
+.stage-row { display: flex; flex-wrap: wrap; gap: var(--space-4); align-items: flex-start; }
+.stage-col { display: flex; flex-direction: column; gap: var(--space-3); }
+.stage-center { align-items: center; justify-content: center; }
+
+/* —— 内存格子（变量 / 数组 / 堆栈通用） —— */
+.mem-grid { display: flex; flex-wrap: wrap; gap: 0; }
+.mem-cell {
+  --cell-bg: var(--color-surface-2);
+  --cell-border: var(--color-border-strong);
+  position: relative;
+  min-width: 56px;
+  min-height: 56px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+  font-weight: 600;
+  background: var(--cell-bg);
+  border: 1.5px solid var(--cell-border);
+  margin: -0.75px;
+  transition: background var(--duration-normal) var(--ease-out-expo),
+              border-color var(--duration-normal) var(--ease-out-expo),
+              transform var(--duration-normal) var(--ease-spring),
+              color var(--duration-normal) var(--ease-out-expo);
+  will-change: transform;
+}
+.mem-cell .cell-name {
+  position: absolute; top: -1.4em; left: 0;
+  font-size: var(--text-xs); font-weight: 700; color: var(--color-text-soft);
+  font-family: var(--font-sans); letter-spacing: 0;
+}
+.mem-cell .cell-addr {
+  position: absolute; bottom: -1.4em; left: 0; right: 0;
+  font-size: 0.62rem; color: var(--color-mem);
+  font-family: var(--font-mono); text-align: center; white-space: nowrap;
+}
+.mem-cell.is-active { --cell-bg: var(--color-accent-soft); --cell-border: var(--color-accent); transform: translateY(-3px); z-index: 2; }
+.mem-cell.is-changed { --cell-bg: var(--color-warn-soft); --cell-border: var(--color-warn); }
+.mem-cell.is-ok { --cell-bg: var(--color-ok-soft); --cell-border: var(--color-ok); }
+.mem-cell.is-err { --cell-bg: var(--color-err-soft); --cell-border: var(--color-err); }
+.mem-cell.is-empty { color: var(--color-text-faint); font-weight: 400; }
+.mem-cell.is-pointer { --cell-bg: var(--color-mem-soft); --cell-border: var(--color-mem); color: var(--color-mem); }
+
+/* 索引标尺（数组下标） */
+.idx-label { font-size: var(--text-xs); color: var(--color-text-faint); text-align: center; font-family: var(--font-mono); margin-top: var(--space-1); }
+
+/* —— 指针箭头 —— */
+.arrow {
+  position: absolute;
+  stroke: var(--color-mem);
+  stroke-width: 2;
+  fill: none;
+  pointer-events: none;
+  transition: opacity var(--duration-normal) var(--ease-out-expo);
+}
+.arrow-head { fill: var(--color-mem); stroke: none; }
+
+/* —— 代码面板 —— */
+.code-panel {
+  background: var(--code-bg);
+  color: var(--code-text);
+  border-radius: var(--radius);
+  padding: var(--space-4);
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+  line-height: 1.7;
+  overflow-x: auto;
+  counter-reset: ln;
+  tab-size: 2;
+}
+.code-line {
+  display: block;
+  position: relative;
+  padding: 0 var(--space-3) 0 2.6em;
+  border-radius: var(--radius-sm);
+  white-space: pre;
+  transition: background var(--duration-fast) var(--ease-out-expo);
+}
+.code-line::before {
+  counter-increment: ln;
+  content: counter(ln);
+  position: absolute; left: 0; width: 2em; text-align: right;
+  color: oklch(60% 0.02 260); opacity: 0.6;
+}
+.code-line.is-active { background: var(--code-line-active); }
+.code-line.is-active::after {
+  content: "›"; position: absolute; left: 1.8em; color: var(--color-accent); font-weight: 700;
+}
+.tok-kw { color: var(--code-kw); }
+.tok-num { color: var(--code-num); }
+.tok-str { color: var(--code-str); }
+.tok-com { color: var(--code-comment); font-style: italic; }
+
+/* —— 徽章 / 标签 —— */
+.badge {
+  display: inline-flex; align-items: center; gap: 0.35em;
+  font-size: var(--text-xs); font-weight: 700;
+  padding: 0.2em 0.6em; border-radius: 999px;
+  font-family: var(--font-mono);
+}
+.badge-ok { color: var(--color-ok); background: var(--color-ok-soft); }
+.badge-warn { color: var(--color-warn); background: var(--color-warn-soft); }
+.badge-err { color: var(--color-err); background: var(--color-err-soft); }
+.badge-mem { color: var(--color-mem); background: var(--color-mem-soft); }
+.badge-accent { color: var(--color-accent); background: var(--color-accent-soft); }
+
+/* —— 控制条（由 anim.js 注入） —— */
+.anim-controls {
+  display: flex; align-items: center; gap: var(--space-3);
+  padding: var(--space-3) clamp(var(--space-4), 4vw, var(--space-6));
+  border-top: 1px solid var(--color-border);
+  background: var(--color-surface-2);
+  flex-wrap: wrap;
+}
+.anim-btn {
+  appearance: none; border: 1px solid var(--color-border-strong);
+  background: var(--color-surface); color: var(--color-text);
+  font-family: var(--font-sans); font-size: var(--text-sm); font-weight: 600;
+  padding: var(--space-2) var(--space-4); border-radius: var(--radius-sm);
+  cursor: pointer; display: inline-flex; align-items: center; gap: 0.4em;
+  transition: background var(--duration-fast), border-color var(--duration-fast), transform var(--duration-fast);
+}
+.anim-btn:hover { background: var(--color-surface-2); border-color: var(--color-accent); }
+.anim-btn:active { transform: scale(0.97); }
+.anim-btn:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.anim-btn[disabled] { opacity: 0.4; cursor: not-allowed; }
+.anim-btn-primary { background: var(--color-accent); color: oklch(100% 0 0); border-color: transparent; }
+.anim-btn-primary:hover { background: oklch(52% 0.19 260); }
+
+.anim-progress { flex: 1; min-width: 80px; height: 6px; border-radius: 999px; background: var(--color-surface-sunken); overflow: hidden; }
+.anim-progress-bar { height: 100%; width: 0; background: var(--color-accent); border-radius: 999px; transition: width var(--duration-normal) var(--ease-out-expo); }
+.anim-step-count { font-family: var(--font-mono); font-size: var(--text-sm); color: var(--color-text-soft); white-space: nowrap; }
+
+/* —— 解说字幕 —— */
+.anim-caption {
+  padding: var(--space-4) clamp(var(--space-4), 4vw, var(--space-6));
+  border-top: 1px solid var(--color-border);
+  font-size: var(--text-base);
+  color: var(--color-text);
+  min-height: 3.2em;
+  display: flex; align-items: center;
+}
+.anim-caption b, .anim-caption strong { color: var(--color-accent); }
+.anim-caption code { font-family: var(--font-mono); background: var(--color-surface-sunken); padding: 0.1em 0.4em; border-radius: 4px; font-size: 0.9em; }
+
+/* —— 底部要点 —— */
+.anim-takeaway {
+  width: min(100%, 920px);
+  margin-top: var(--space-5);
+  padding: var(--space-4) var(--space-5);
+  background: var(--color-accent-soft);
+  border: 1px solid var(--color-accent);
+  border-radius: var(--radius);
+  font-size: var(--text-base);
+}
+.anim-takeaway h3 { margin: 0 0 var(--space-2); font-size: var(--text-sm); text-transform: uppercase; letter-spacing: 0.06em; color: var(--color-accent); }
+.anim-takeaway ul { margin: 0; padding-left: 1.2em; }
+.anim-takeaway li { margin: var(--space-1) 0; }
+
+.anim-backlink { width: min(100%, 920px); margin-bottom: var(--space-4); }
+.anim-backlink a { color: var(--color-text-soft); text-decoration: none; font-size: var(--text-sm); }
+.anim-backlink a:hover { color: var(--color-accent); }
+
+/* —— 减少动效 —— */
+@media (prefers-reduced-motion: reduce) {
+  * { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; }
+}
+
+@media (max-width: 560px) {
+  .mem-cell { min-width: 46px; min-height: 46px; font-size: var(--text-sm); }
+  .anim-controls { gap: var(--space-2); }
+}
+</style>
+<style>
+  /* 仅本动画专属样式；通用原语一律用 anim.css */
+  .ternary-vars { gap: var(--space-6); margin: var(--space-4) 0 var(--space-5); }
+
+  /* 三元表达式拆解：条件 ? 真分支 : 假分支 */
+  .ternary-expr {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: var(--space-3);
+    font-family: var(--font-mono, monospace);
+    font-size: var(--text-lg, 1.15rem);
+    margin: var(--space-4) 0;
+  }
+  .t-part {
+    padding: var(--space-2) var(--space-4);
+    border-radius: var(--radius, 10px);
+    border: 1.5px solid var(--color-border);
+    background: var(--color-surface-2);
+    color: var(--color-text);
+    transition: transform .3s var(--ease-out-expo),
+                background .3s var(--ease-out-expo),
+                border-color .3s var(--ease-out-expo),
+                opacity .3s var(--ease-out-expo);
+  }
+  .t-op { color: var(--color-text-soft); font-weight: 700; }
+
+  /* 条件正在求值 / 真假结果 */
+  .t-cond.is-active { border-color: var(--color-accent); background: color-mix(in oklab, var(--color-accent) 16%, transparent); transform: translateY(-3px); }
+  .t-cond.is-true  { border-color: var(--color-ok);  background: color-mix(in oklab, var(--color-ok) 18%, transparent); color: var(--color-ok); }
+  .t-cond.is-false { border-color: var(--color-err); background: color-mix(in oklab, var(--color-err) 16%, transparent); color: var(--color-err); }
+
+  /* 被选中的分支高亮，被跳过的分支淡出 */
+  .t-branch.is-picked { border-color: var(--color-ok); background: color-mix(in oklab, var(--color-ok) 18%, transparent); color: var(--color-ok); transform: translateY(-4px) scale(1.06); font-weight: 700; }
+  .t-branch.is-skipped { opacity: .3; transform: scale(.94); }
+
+  .result-row { margin-top: var(--space-3); }
+  .equiv-note { margin-top: var(--space-2); }
+</style>
+<style>
+.anim-backlink, .anim-head, .anim-takeaway { display: none !important; }
+body.anim-page { min-height: 0; padding: 0; background: transparent; }
+.anim-card { width: min(100%, 920px); margin: 0 auto; box-shadow: none; flex: none; }
+.is-narrated .anim-controls { display: none; }
+</style></head>
+<body class="anim-page">
+
+  <nav class="anim-backlink"><a href="../index.html">← Back to animation overview</a></nav>
+
+  <header class="anim-head">
+    <span class="anim-eyebrow">Chapter 3 · Branching Program Design</span>
+    <h1 class="anim-title">Conditional operator ?:</h1>
+    <p class="anim-subtitle">The only ternary operator in C++:<code>condition ? expression1 : expression2</code>. It is if-else's<b>expression</b>form—the whole expression evaluates to a value.</p>
+  </header>
+
+  <main class="anim-card">
+    <div class="stage" id="stage">
+
+      <!-- 变量盒子 -->
+      <div class="stage-row ternary-vars stage-center">
+        <div class="mem-cell" id="cell-a"><span class="cell-name">int a</span><span class="val">3</span></div>
+        <div class="mem-cell" id="cell-b"><span class="cell-name">int b</span><span class="val">7</span></div>
+        <div class="mem-cell" id="cell-max"><span class="cell-name">int max</span><span class="val">?</span></div>
+      </div>
+
+      <!-- 三元表达式拆解 -->
+      <div class="ternary-expr" aria-label="Ternary expression breakdown">
+        <span class="t-part t-cond" id="t-cond">(a &gt; b)</span>
+        <span class="t-op">?</span>
+        <span class="t-part t-branch" id="t-true">a</span>
+        <span class="t-op">:</span>
+        <span class="t-part t-branch" id="t-false">b</span>
+      </div>
+
+      <!-- 源码 -->
+      <pre class="code-panel" aria-label="Example code"><code><span class="code-line" id="L1"><span class="tok-kw">int</span> a = <span class="tok-num">3</span>, b = <span class="tok-num">7</span>;</span><span class="code-line" id="L2"><span class="tok-kw">int</span> max = (a &gt; b) ? a : b;   <span class="tok-com">// ternary operator</span></span></code></pre>
+
+      <div class="stage-row stage-center result-row">
+        <span class="badge badge-accent" id="badge-state">Ready to evaluate</span>
+      </div>
+    </div>
+  </main>
+
+  <aside class="anim-takeaway">
+    <h3>Key points</h3>
+    <ul>
+      <li><code>cond ? e1 : e2</code> First evaluate <code>cond</code>: if <b>true</b> take <code>e1</code>, if <b>false</b> take <code>e2</code>, only one side is evaluated.</li>
+      <li>It is<b>expression</b>(evaluates to a value), not a statement—can be used directly in assignments,<code>cout</code> output.</li>
+      <li>Common pitfall:<code>?:</code> precedence is very low (only above assignment); add parentheses when outputting:<code>cout &lt;&lt; (flag ? "yes" : "no");</code></li>
+      <li>Equivalent to <code>if (a&gt;b) max=a; else max=b;</code>, but more concise; for complex branches, if-else is still clearer.</li>
+    </ul>
+  </aside>
+
+  <script>/* CS1501 动画知识库 · 共享播放器 (Stepper)
+ *
+ * 统一的「单步 / 自动播放」控制器。每个动画只需定义一组 step：
+ *   { caption: "这一步在讲什么(可含 <b> <code>)", apply(stage, ctx){ ...改变 DOM 类/属性... } }
+ * Stepper 负责：注入控制条、进度、字幕、键盘(←/→/空格)、prefers-reduced-motion、自动播放。
+ *
+ * 用法：
+ *   import 不需要——直接 <script src="../shared/anim.js"><\/script>，然后：
+ *   CS.mount({
+ *     stage: '#stage',
+ *     steps: [ {caption:'…', apply(st){…}}, … ],
+ *     autoplayDelay: 1600,          // 可选，自动播放每步间隔(ms)
+ *     loop: false                   // 可选，自动播放到末尾是否回到开头
+ *   });
+ *
+ * 约定：apply(stage, ctx) 必须是「幂等」的——给定 step 索引，能从任何状态正确渲染该步的最终画面，
+ * 这样前进/后退/跳转都正确。不要在 apply 里做相对增量（除非自己处理回退）。
+ */
+(function () {
+  const prefersReduced = window.matchMedia &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  class Stepper {
+    constructor(opts) {
+      this.stage = typeof opts.stage === 'string' ? document.querySelector(opts.stage) : opts.stage;
+      this.steps = opts.steps || [];
+      this.autoplayDelay = opts.autoplayDelay || 1700;
+      this.loop = !!opts.loop;
+      this.ctx = opts.ctx || {};
+      this.i = -1;
+      this.playing = false;
+      this._timer = null;
+      this._build();
+      // 支持 ?step=N 深链到指定步（从1开始，便于截图/分享），?autoplay=1 自动播放
+      let start = 0;
+      try {
+        const p = new URLSearchParams(location.search);
+        const s = parseInt(p.get('step'), 10);
+        if (!isNaN(s)) start = Math.max(0, Math.min(this.steps.length - 1, s - 1));
+        this.go(start);
+        if (p.get('autoplay') === '1') this.play();
+        else return;
+      } catch (e) { /* ignore */ }
+      this.go(start);
+    }
+
+    _build() {
+      // 字幕区
+      this.captionEl = document.createElement('div');
+      this.captionEl.className = 'anim-caption';
+      this.captionEl.setAttribute('aria-live', 'polite');
+
+      // 控制条
+      const bar = document.createElement('div');
+      bar.className = 'anim-controls';
+      bar.innerHTML = `
+        <button class="anim-btn" data-act="restart" title="Restart (R)" aria-label="Restart">↺</button>
+        <button class="anim-btn" data-act="prev" title="Previous step (←)" aria-label="Previous step">‹ Previous</button>
+        <button class="anim-btn anim-btn-primary" data-act="play" title="Play/Pause (Space)" aria-label="Play">▶ Play</button>
+        <button class="anim-btn" data-act="next" title="Next step (→)" aria-label="Next step">Next ›</button>
+        <div class="anim-progress" role="progressbar" aria-label="Progress"><div class="anim-progress-bar"></div></div>
+        <span class="anim-step-count"></span>`;
+      this.bar = bar;
+      this.barEl = {
+        restart: bar.querySelector('[data-act=restart]'),
+        prev: bar.querySelector('[data-act=prev]'),
+        play: bar.querySelector('[data-act=play]'),
+        next: bar.querySelector('[data-act=next]'),
+        progress: bar.querySelector('.anim-progress-bar'),
+        count: bar.querySelector('.anim-step-count'),
+      };
+
+      const card = this.stage.closest('.anim-card') || this.stage.parentElement;
+      card.appendChild(this.captionEl);
+      card.appendChild(bar);
+
+      this.barEl.restart.addEventListener('click', () => { this.pause(); this.go(0); });
+      this.barEl.prev.addEventListener('click', () => { this.pause(); this.prev(); });
+      this.barEl.next.addEventListener('click', () => { this.pause(); this.next(); });
+      this.barEl.play.addEventListener('click', () => this.toggle());
+
+      document.addEventListener('keydown', (e) => {
+        if (e.target.matches('input,textarea')) return;
+        if (e.key === 'ArrowLeft') { this.pause(); this.prev(); }
+        else if (e.key === 'ArrowRight') { this.pause(); this.next(); }
+        else if (e.key === ' ') { e.preventDefault(); this.toggle(); }
+        else if (e.key.toLowerCase() === 'r') { this.pause(); this.go(0); }
+      });
+    }
+
+    go(idx) {
+      if (idx < 0 || idx >= this.steps.length) return;
+      this.i = idx;
+      const step = this.steps[idx];
+      try { step.apply && step.apply(this.stage, this.ctx); }
+      catch (err) { console.error('[CS animation] step', idx, 'failed:', err); }
+      this.captionEl.innerHTML = step.caption || '';
+      const pct = this.steps.length <= 1 ? 100 : (idx / (this.steps.length - 1)) * 100;
+      this.barEl.progress.style.width = pct + '%';
+      this.barEl.count.textContent = `${idx + 1} / ${this.steps.length}`;
+      this.barEl.prev.disabled = idx === 0;
+      this.barEl.next.disabled = idx === this.steps.length - 1 && !this.loop;
+    }
+
+    next() {
+      if (this.i < this.steps.length - 1) this.go(this.i + 1);
+      else if (this.loop) this.go(0);
+      else this.pause();
+    }
+    prev() { if (this.i > 0) this.go(this.i - 1); }
+
+    toggle() { this.playing ? this.pause() : this.play(); }
+    play() {
+      if (this.i >= this.steps.length - 1 && !this.loop) this.go(0);
+      this.playing = true;
+      this.barEl.play.innerHTML = '❚❚ Pause';
+      const tick = () => {
+        if (!this.playing) return;
+        if (this.i >= this.steps.length - 1 && !this.loop) { this.pause(); return; }
+        this.next();
+        if (this.playing) this._timer = setTimeout(tick, this.autoplayDelay);
+      };
+      this._timer = setTimeout(tick, prefersReduced ? this.autoplayDelay * 0.6 : this.autoplayDelay);
+    }
+    pause() {
+      this.playing = false;
+      this.barEl.play.innerHTML = '▶ Play';
+      clearTimeout(this._timer);
+    }
+  }
+
+  // 便捷工厂
+  function mount(opts) { return new Stepper(opts); }
+
+  // 小工具：批量切换类
+  function setClass(el, cls, on) { el && el.classList.toggle(cls, !!on); }
+  function clearAll(nodeList, ...cls) {
+    nodeList.forEach(el => cls.forEach(c => el.classList.remove(c)));
+  }
+
+  window.CS = { Stepper, mount, setClass, clearAll, prefersReduced };
+})();
+</script><script>
+(() => {
+  const mount = CS.mount;
+  let player = null;
+  CS.mount = (options) => (player = mount(options));
+  addEventListener("message", (event) => {
+    const message = event.data;
+    if (message?.type !== "interax-component-event" || message.topic !== "lecture:cue") return;
+    const cue = message.payload ?? {};
+    const narrated = cue.mode === "step" && Number.isInteger(cue.step);
+    document.documentElement.classList.toggle("is-narrated", narrated);
+    if (narrated && player) { player.pause(); player.go(Math.max(0, cue.step - 1)); }
+  });
+})();
+</script>
+  <script>
+    const valA   = document.querySelector('#cell-a .val');
+    const valB   = document.querySelector('#cell-b .val');
+    const valMax = document.querySelector('#cell-max .val');
+    const cellMax = document.getElementById('cell-max');
+    const cellA = document.getElementById('cell-a');
+    const cellB = document.getElementById('cell-b');
+
+    const tCond  = document.getElementById('t-cond');
+    const tTrue  = document.getElementById('t-true');
+    const tFalse = document.getElementById('t-false');
+    const badge  = document.getElementById('badge-state');
+
+    const L1 = document.getElementById('L1');
+    const L2 = document.getElementById('L2');
+    const lines = [L1, L2];
+    function activeLine(n) { lines.forEach((l, k) => CS.setClass(l, 'is-active', k === n)); }
+
+    // 固定数据：a=3, b=7  →  (a>b) 为 false  →  取 b = 7
+    function resetVisual() {
+      valA.textContent = '3'; valB.textContent = '7';
+      CS.clearAll([cellA, cellB, cellMax], 'is-active', 'is-changed', 'is-ok');
+      CS.clearAll([tCond], 'is-active', 'is-true', 'is-false');
+      CS.clearAll([tTrue, tFalse], 'is-picked', 'is-skipped');
+      CS.clearAll(lines, 'is-active');
+      badge.className = 'badge badge-accent';
+    }
+
+    CS.mount({
+      stage: '#stage',
+      autoplayDelay: 2000,
+      steps: [
+        {
+          caption: 'Initial: <code>a = 3</code>, <code>b = 7</code>, <code>max</code> is not yet determined. We will use the ternary operator to find the larger value.',
+          apply() { resetVisual(); valMax.textContent = '?'; activeLine(0); CS.setClass(cellA, 'is-active', true); CS.setClass(cellB, 'is-active', true); }
+        },
+        {
+          caption: 'Execute line 2: first <b>evaluate the condition</b> <code>(a &gt; b)</code>, i.e. <code>3 &gt; 7</code>. This step determines which branch is taken.',
+          apply() {
+            resetVisual(); valMax.textContent = '?'; activeLine(1);
+            CS.setClass(cellA, 'is-active', true); CS.setClass(cellB, 'is-active', true);
+            CS.setClass(tCond, 'is-active', true);
+            badge.textContent = 'Evaluating: 3 > 7';
+          }
+        },
+        {
+          caption: 'The condition result is <b>false</b> (3 is not greater than 7). The condition box turns red, indicating the <b>false</b> branch.',
+          apply() {
+            resetVisual(); valMax.textContent = '?'; activeLine(1);
+            CS.setClass(tCond, 'is-false', true);
+            badge.className = 'badge badge-err'; badge.textContent = '(a > b) == false';
+          }
+        },
+        {
+          caption: 'Because the condition is false: <b>take the right side of the colon</b> <code>b</code> as the value of the whole expression; the left side <code>a</code> is <b>skipped and not evaluated</b>.',
+          apply() {
+            resetVisual(); valMax.textContent = '?'; activeLine(1);
+            CS.setClass(tCond, 'is-false', true);
+            CS.setClass(tTrue, 'is-skipped', true);
+            CS.setClass(tFalse, 'is-picked', true);
+            badge.className = 'badge badge-ok'; badge.textContent = 'Take branch: b';
+          }
+        },
+        {
+          caption: 'Assign the branch value <b>7</b> to <code>max</code>. The ternary expression as a whole evaluates to 7 and writes it into the box.',
+          apply() {
+            resetVisual(); activeLine(1);
+            CS.setClass(tCond, 'is-false', true);
+            CS.setClass(tTrue, 'is-skipped', true);
+            CS.setClass(tFalse, 'is-picked', true);
+            valMax.textContent = '7';
+            CS.setClass(cellMax, 'is-changed', true);
+            badge.className = 'badge badge-ok'; badge.textContent = 'max = 7';
+          }
+        },
+        {
+          caption: 'End: <code>max == 7</code>. It is equivalent to <code>if (a&gt;b) max=a; else max=b;</code>, but written as a one-line <b>expression</b>.',
+          apply() {
+            resetVisual(); activeLine(1);
+            valMax.textContent = '7';
+            CS.setClass(cellMax, 'is-ok', true);
+            CS.setClass(tFalse, 'is-picked', true);
+            CS.setClass(tCond, 'is-false', true);
+            badge.className = 'badge badge-ok'; badge.textContent = '✓ Equivalent to if-else';
+          }
+        }
+      ]
+    });
+  </script>
+</body>
+</html>

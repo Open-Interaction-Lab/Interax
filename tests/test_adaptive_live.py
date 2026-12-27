@@ -268,7 +268,7 @@ async def test_real_visual_session_answers_edits_and_mixed_goals(
                     try:
                         await page.goto(f"{address}/")
                         await expect(page.locator("#connection")).to_contain_text("后端在线")
-                        await page.select_option("#skill", "mini-game")
+                        await page.select_option("#skill", "live-slides")
                         await page.locator("#create").click()
                         await expect(page.locator("#send")).to_be_enabled()
                         identity = await page.locator("#identity").inner_text()
@@ -312,7 +312,7 @@ async def test_real_visual_session_answers_edits_and_mixed_goals(
                                 answer = page.locator("#answer")
                                 await expect(answer).to_be_visible()
                                 if index == 1:
-                                    await expect(answer).to_contain_text("mini-game")
+                                    await expect(answer).to_contain_text("live-slides")
                                     assert timing["calls"] == 1
                                 else:
                                     assert any(
@@ -359,7 +359,7 @@ async def test_real_visual_session_answers_edits_and_mixed_goals(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("skill", ["animation", "mini-game", "live-slides"])
+@pytest.mark.parametrize("skill", ["live-slides"])
 async def test_real_builtin_skill_answers_preserve_board(tmp_path: Path, skill: str) -> None:
     example = load_skill_example(
         ROOT / "skills", skill, load_config(ROOT / "interax.toml"), workspace_parent=tmp_path

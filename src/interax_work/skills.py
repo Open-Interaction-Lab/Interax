@@ -211,7 +211,16 @@ def skill_catalog(root: str | Path) -> list[dict[str, object]]:
     directory = Path(root)
     if directory.is_symlink() or not directory.is_dir():
         raise FileNotFoundError(f"Skill root is absent: {root}")
-    return [Skill(path).catalog() for path in sorted(directory.iterdir()) if path.is_dir()]
+    catalog = []
+    for path in sorted(directory.iterdir()):
+        if not path.is_dir():
+            continue
+        # A removed Skill may leave only Python's untracked bytecode directory.
+        cache = path / "__pycache__"
+        if not path.is_symlink() and cache.is_dir() and list(path.iterdir()) == [cache]:
+            continue
+        catalog.append(Skill(path).catalog())
+    return catalog
 
 
 def load_skill(root: str | Path) -> Skill:

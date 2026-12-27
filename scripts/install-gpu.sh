@@ -4,6 +4,18 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 service="${1:-all}"
 case "$service" in
+  --help|-h)
+    cat <<'EOF'
+Usage: scripts/install-gpu.sh [all|asr|tts|voxturn]
+
+Prepare the isolated .venv-omni CUDA 13 environment and pinned model checkpoints.
+Requirements: Linux x86_64, NVIDIA driver >= 580 (CUDA 13), uv, ffmpeg, sox, g++, libsndfile.
+Environment:
+  MODEL_SOURCE=modelscope       Download Qwen checkpoints from ModelScope instead of Hugging Face.
+  INTERAX_SKIP_DRIVER_CHECK=1   Bypass the NVIDIA driver >= 580 preflight check.
+EOF
+    exit 0
+    ;;
   all|asr|tts|voxturn) ;;
   *)
     echo "Usage: $0 [all|asr|tts|voxturn]" >&2
@@ -22,6 +34,16 @@ for command in uv nvidia-smi ffmpeg sox g++; do
     exit 1
   fi
 done
+if [[ "${INTERAX_SKIP_DRIVER_CHECK:-0}" != 1 ]]; then
+  driver_version="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader -i "${GPU_INDEX:-0}" | head -n 1 | tr -d '[:space:]')"
+  driver_major="${driver_version%%.*}"
+  if [[ -z "$driver_major" || ! "$driver_major" =~ ^[0-9]+$ || "$driver_major" -lt 580 ]]; then
+    echo "Local GPU serving requires NVIDIA driver >= 580 for CUDA 13 (detected: ${driver_version:-unknown})." >&2
+    echo "Upgrade the NVIDIA driver, or use a cloud API preset under config/presets/." >&2
+    echo "Set INTERAX_SKIP_DRIVER_CHECK=1 to bypass this check." >&2
+    exit 1
+  fi
+fi
 if ! ldconfig -p 2>/dev/null | grep 'libsndfile\.so' >/dev/null; then
   echo "libsndfile is missing. On Debian or Ubuntu, install libsndfile1." >&2
   exit 1

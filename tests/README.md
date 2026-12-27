@@ -6,6 +6,14 @@ The test suite covers framework contracts, persistence, API behavior, browser SD
 
 ## Run
 
+For browser tests, install Chromium and both web workspaces from the repository root. On Linux, use `install --with-deps chromium` if system libraries are missing. The end-to-end voice tests also require the optional Voice dependencies.
+
+```bash
+.venv/bin/python -m playwright install chromium
+(cd examples/live-lecture/src/interax_live_lecture/web && npm ci)
+(cd src/interax_voice/web && npm ci)
+```
+
 After a full install, run the CPU checks below from the repository root. For a fresh environment, use the [locked installation](../README.md#reproducible-installation-and-package-imports) first. Reserve `uv sync --locked --extra dev` for a separate minimal environment. It can remove optional dependencies and the installed example package, causing tests to skip.
 
 ```bash
@@ -26,7 +34,7 @@ The following checks use real application workflows and browser behavior. Applic
 
 | Test | Coverage |
 | --- | --- |
-| `test_harness_live.py` | HTTP and Chromium delivery for built-in Skills, multi-topic pagination, planning-time execution, concurrency, and game interaction |
+| `test_harness_live.py` | HTTP and Chromium delivery for `live-slides`, multi-topic pagination and execution during planning |
 | `test_adaptive_live.py` | Generic Streaming/Coding file generation, rendering, follow-up questions, existing files, edits, and mixed goals |
 | `test_demo_live.py` | Workbench static routes and application asset isolation |
 | `test_quick_live.py` | Real tool reads and writes, NDJSON events, first-text timing, final answers, and temporary-workspace cleanup |
@@ -37,7 +45,7 @@ The following checks use real application workflows and browser behavior. Applic
 | `live_support.py` | Temporary HTTP servers, prefix proxies, Chromium discovery and mouse input on scaled frames |
 | `voice/test_live_e2e.py` | Browser voice conversations, multiple turns, interruptions, delegation progress, and recovery. Requires a Voice frontend and Qwen3-TTS CustomVoice with built-in `Vivian`. Start TTS with `./scripts/start-tts.sh <gpu>`. Set `INTERAX_VOICE_E2E_URL` and `INTERAX_VOICE_E2E_TTS_URL`; failure cases also need `INTERAX_VOICE_E2E_FAILING_URL`. Set `INTERAX_VOICE_E2E_RECORD_DIR` to save session events. This suite is marked `voice_live`, so `-m integration` does not run it. |
 
-Live checks measure readable intermediate state separately from final component readiness. Browser scenarios use real input and generated content. The game check starts from its visible menu and exercises animation, controls, score/height events, and restart.
+Live checks distinguish the first readable intermediate result from the final delivered components. Browser scenarios use real input and generated content.
 
 ## Protocol regression
 
@@ -65,7 +73,6 @@ Live checks measure readable intermediate state separately from final component 
 
 ## Optional video capabilities
 
-HTML/CSS animation checks use a browser. Remotion video export additionally requires Node.js, Chromium, and local npm dependencies. See the [Remotion README](../skills/animation/remotion/README.md).
 
 ## Voice delegation and clarification
 

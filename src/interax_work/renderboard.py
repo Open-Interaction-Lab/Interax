@@ -507,10 +507,48 @@ class Renderboard:
                 f"Page supports at most {page.canvas.max_items} active component Items"
             )
 
-    def apply(self, operation: RenderboardOperation) -> str:
+    @staticmethod
+    def _validate_peer_states(
+        state: RenderboardState,
+        expected_peer_states: Mapping[tuple[int, str], tuple[int | None, bool | None]],
+    ) -> None:
+        for (peer_pageid, peer_item_id), (expected_revision, expected_hidden) in (
+            expected_peer_states.items()
+        ):
+            peer = next(
+                (
+                    item
+                    for item in state.items
+                    if item.pageid == peer_pageid
+                    and item.item_id == peer_item_id
+                    and not item.deleted
+                ),
+                None,
+            )
+            if peer is None:
+                raise ValueError(
+                    f"Edit conflict: peer Item ({peer_pageid}, {peer_item_id}) is missing or deleted"
+                )
+            if expected_revision is not None and peer.active_revision != expected_revision:
+                raise ValueError(
+                    f"Edit conflict: peer Item ({peer_pageid}, {peer_item_id}) revision changed"
+                )
+            if expected_hidden is not None and peer.hidden != expected_hidden:
+                raise ValueError(
+                    f"Edit conflict: peer Item ({peer_pageid}, {peer_item_id}) visibility changed"
+                )
+
+    def apply(
+        self,
+        operation: RenderboardOperation,
+        *,
+        expected_peer_states: Mapping[tuple[int, str], tuple[int | None, bool | None]] | None = None,
+    ) -> str:
         """Apply one validated operation and return its active HTML path or summary."""
         with file_lock(self.session.root / ".interax" / "renderboard.lock"):
             state = self.state
+            if expected_peer_states:
+                self._validate_peer_states(state, expected_peer_states)
             if operation.action == "create_page":
                 if self.mode == "single":
                     raise ValueError("Single-page Renderboard mode cannot create pages")
@@ -801,6 +839,11 @@ class Renderboard:
             elif operation.action in {"hide_item", "show_item"}:
                 if existing.deleted:
                     raise ValueError("Visibility changes require an existing Item")
+                if (
+                    operation.expected_revision is not None
+                    and existing.active_revision != operation.expected_revision
+                ):
+                    raise ValueError("Edit conflict: Item revision changed during visibility update")
                 if operation.action == "show_item":
                     self._validate_component_layout(state, page, existing.item_id, existing.bounds)
                 replacement = existing.model_copy(

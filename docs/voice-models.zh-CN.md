@@ -94,6 +94,8 @@ GPT-Live 在 `use_external_asr = true` 时检查已配置的 ASR。
 
 ## 配置百炼流式 ASR 和 TTS
 
+[百炼轻量预设](../config/presets/voice-api-bailian.toml) 组合使用 Paraformer、CosyVoice、SmartTurn 和词表打断，关闭 VoiceMem，无需本机 VoxTurn 服务。详见[轻量安装](runtime.zh-CN.md#轻量安装)。
+
 InteraX 已接入阿里云百炼 API，支持流式 ASR 和 TTS。
 示例默认使用本地 Qwen ASR 和 Qwen3-TTS 服务。
 在文本模型级联流水线中，可以用根目录示例中的备选配置完整替换 `[asr]` 和 `[tts]` 区块。
@@ -126,7 +128,7 @@ HTTP OpenAI 兼容地址和 `/api/v1` 地址用于其他协议。
 Inference ASR 支持 8 或 16 kHz PCM，`paraformer-realtime-8k-v2`、`fun-asr-flash-8k-realtime` 等模型需使用 8 kHz。
 Realtime ASR 使用 16 kHz。
 适配器会将浏览器音频重采样到配置的采样率。
-ASR 的 `language` 默认留空以开启自动语种检测（realtime 省略语言提示，inference 发送中英双提示）；需要限制单语时可填写 `zh`、`en` 等代码。
+Voice 向百炼 ASR 传递会话语言。单独调用适配器、没有会话语言时，若 `language` 留空，realtime 会省略语言提示，inference 会同时提示 `zh` 和 `en`。
 Qwen Realtime TTS 的 `language` 使用 `Chinese`、`English` 或 `Auto` 等名称，默认跟随当前锁定的会话语言。
 
 云端推荐组合为 **`paraformer-realtime-v2` ASR** 和 **`cosyvoice-v3-flash` TTS**，音色使用 `longanyang`，两者均配置 `protocol = "inference"`。
@@ -139,7 +141,7 @@ Paraformer 在对比中一次返回了准确的最终转写，另一次超时。
 真实调用中，ASR 延迟和可靠性仍有待解决。
 
 [`cloud-bailian` 预设](runtime.zh-CN.md#生成-interaxtoml)已选用这套组合。手动配置时，从配置模板复制推荐的 `[asr]` 和 `[tts]` 注释区块，去掉注释前缀，完整替换 `interax.toml` 中的对应区块。
-请在安装前设置对应的环境变量。
+如果没有本地 VoxTurn 服务，还需在 `[turn]` 中设置 `eot = "smartturn"` 和 `barge_in = "lexicon"`。请在安装前设置对应的环境变量。
 推荐 ASR 使用 16000 Hz，TTS 使用 24000 Hz。
 示例采用 ASR `timeout = 120` 和 TTS `timeout = 60`，以容纳实测中的云端等待时间。
 [配置模板](../interax.example.toml)

@@ -10,7 +10,7 @@
 - `items.json`：heading、body、diagram、formula、exercise、media、interactive 的粒度与 revision 策略。
 - `visual.json`：1280×720 画布、标题/正文/双栏/网格槽位与多 Page 策略。
 - `config.toml`：多 Page StreamingAgent、并发、轮次与 Skill 绑定。
-- `tools.json`：web、weather、Remotion 与工作区读取的 allowlist 声明。
+- `tools.json` 列出公开工具 `renderboard_operation`、`web_search`、`web_fetch`、`weather` 和私有工具 `workspace_read`。
 - `example.py`：区分首张幻灯片、新主题 Page 和定向编辑；校验 `page_title`。
 - `materials/page.html`：复制到新 Page 的幻灯片页面壳。
 
@@ -23,9 +23,9 @@
 
 真实测试检查两个 active Page，确认第一张 Page 在委托结束前可见，并验证新主题进入新 Page。`example.py` 从当前画板选择首张、加页或编辑策略；plan validator 拒绝把新主题写进已有 Page 的标题。
 
-`tools.json` 声明能力目录。`renderboard_operation` 与 `workspace_read` 是协议声明，`web_search`、`web_fetch`、`weather`、`remotion_render` 对应宿主工具。部署级其他函数工具在 Skill Session 中按 `public_tools ∪ private_tools` 过滤；Application 自有工具直接进入 Agent。
+`tools.json` 声明能力目录。`renderboard_operation` 与 `workspace_read` 是协议声明，`web_search`、`web_fetch`、`weather` 对应宿主工具。幻灯片视觉优先使用浏览器原生 HTML、CSS、SVG 和少量内联交互，保证内容可编辑、可移植。部署级其他函数工具在 Skill Session 中按 `public_tools ∪ private_tools` 过滤；Application 自有工具直接进入 Agent。
 
-制作事实性幻灯片时，Worker 会用精确查询执行 Search，优先使用 Search 返回的正文；只有正文缺失、被截断或需要指定页面时才调用 Fetch。来源 URL 和日期会留在研究摘要中。用户已经提供完整资料，或只是调整版式时，直接进入排版。
+制作事实性幻灯片时，Worker 会用精确查询执行 Search，优先使用 Search 返回的正文；只有正文缺失、被截断或需要指定页面时才调用 Fetch。来源 URL 和日期会留在研究摘要中。用户已经提供完整资料，或只是调整版式时，直接进入排版。新的主题创建新的 Page，除非用户明确要求替换或删除现有 Page。
 
 ## 分页契约
 

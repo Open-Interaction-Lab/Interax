@@ -1,6 +1,6 @@
 {
   "version": 1,
   "page_mode": "multi",
-  "public_tools": ["renderboard_operation", "web_search", "web_fetch", "weather", "remotion_render"],
+  "public_tools": ["renderboard_operation", "web_search", "web_fetch", "weather"],
   "private_tools": ["workspace_read"]
 }

@@ -498,3 +498,22 @@ def test_qwen_asr_language_hint_can_be_disabled(tmp_path: Path, language: str) -
     config = load_config(path, environ={"INTERAX_VOICE_ASR_LANGUAGE": language})
     assert isinstance(config.asr, QwenRealtimeASRConfig)
     assert config.asr.language == (language if language in ("English", "Chinese") else None)
+
+
+def test_voice_api_presets_validate_without_local_gpu_or_memory() -> None:
+    presets_dir = Path(__file__).parents[2] / "config/presets"
+
+    bailian = load_config(presets_dir / "voice-api-bailian.toml", environ={})
+    assert bailian.asr.provider == "bailian"
+    assert bailian.tts.provider == "bailian"
+    assert bailian.llm.provider == "deepseek"
+    assert bailian.turn.eot == "smartturn"
+    assert bailian.turn.barge_in == "lexicon"
+    assert bailian.memory.enabled is False
+
+    live = load_config(presets_dir / "voice-api-openai-live.toml", environ={})
+    assert isinstance(live.llm, OpenAILiveLLMConfig)
+    assert live.llm.use_external_asr is False
+    assert live.turn.eot == "smartturn"
+    assert live.turn.barge_in == "lexicon"
+    assert live.memory.enabled is False

@@ -402,7 +402,16 @@ async def test_first_formal_revision_waits_for_the_rewritten_opening(
             ),
         )
         assert not spoken(partial)
-        set_page(backend, session, 0, text=spoken_page("新开场。"))
+        current_request = backend.snapshots[session].requests[-1].request_id
+        set_page(backend, session, 0, text=spoken_page("新开场。"), request_id=current_request)
+        opening = await wait_task(
+            runtime,
+            formal.id,
+            lambda task: bool(spoken(task)),
+        )
+        assert "新开场。" in presentation(opening)["pages"][0]["html"]
+        assert spoken(opening) == [("0", 0, "新开场。")]
+        assert not cast(dict[str, Any], narration(opening))["complete"]
         complete_request(backend, session)
         assert spoken(await terminal(runtime, formal.id)) == [
             ("0", 0, "新开场。"),
@@ -700,3 +709,699 @@ async def test_narration_is_only_published_to_a_client_that_enabled_it(tmp_path:
         done = await terminal(runtime, task.id)
         assert narration(done) is None
         assert [p["id"] for p in presentation(done)["pages"]] == ["0"]
+
+
+@pytest.mark.parametrize("marker", ["【开课例子】", "[Opening example] "])
+async def test_private_example_never_becomes_a_standalone_script(
+    tmp_path: Path,
+    marker: str,
+) -> None:
+    async with runtime_fixture(tmp_path) as (runtime, backend):
+        prepared = cast(
+            Task,
+            await runtime.send(
+                message(marker + "Regression", metadata={"preparation": True}), NARRATED
+            ),
+        )
+        session, draft, _ = backend.submissions[-1]
+        set_page(backend, session, 0, text=spoken_page("Private example."), request_id=draft)
+        complete_request(backend, session)
+        assert not spoken(await terminal(runtime, prepared.id))
+        formal = cast(
+            Task,
+            await runtime.send(
+                message("Teach regression.\n[Start lesson]", context_id=prepared.context_id),
+                NARRATED,
+            ),
+        )
+        request_id = backend.submissions[-1][1]
+        set_page(backend, session, 0, text=spoken_page("Grade three."), request_id=request_id)
+        complete_request(backend, session)
+        assert spoken(await terminal(runtime, formal.id)) == [("0", 0, "Grade three.")]
+
+
+def test_narration_model_reference_exposes_continuous_ready_prefix_and_monotonic_append() -> None:
+    from interax_live_lecture.narration import model_reference
+
+    from voice_intent.engine import _is_monotonic_append, _value_has_usable_content
+
+    def make_artifact(
+        steps: list[dict[str, Any]],
+        pages: list[dict[str, str]],
+        *,
+        complete: bool,
+    ) -> dict[str, Any]:
+        return {
+            "artifactId": "narration",
+            "extensions": [NARRATION_EXTENSION],
+            "parts": [
+                {
+                    "mediaType": "application/json",
+                    "data": {
+                        "narrationId": "urn:narration:bayes",
+                        "htmlId": "urn:html:bayes",
+                        "steps": steps,
+                        "pages": pages,
+                        "complete": complete,
+                    },
+                }
+            ],
+        }
+
+    empty_ref = model_reference(make_artifact([], [], complete=False))
+    assert empty_ref[0]["ready_pages"] == []
+    assert empty_ref[0]["ready_prefix_count"] == 0
+    assert empty_ref[0]["can_start_now"] is False
+    assert empty_ref[0]["complete"] is False
+    assert _value_has_usable_content(empty_ref) is False
+
+    page0_steps = [
+        {
+            "id": "0:0:a",
+            "pageId": "0",
+            "pageTitle": "贝叶斯定理：用证据更新信念",
+            "step": 0,
+            "text": "开场。",
+        }
+    ]
+    ref_p1 = model_reference(
+        make_artifact(
+            page0_steps,
+            [{"pageId": "0", "title": "贝叶斯定理：用证据更新信念", "shows": "封面"}],
+            complete=False,
+        )
+    )
+    assert [
+        {k: v for k, v in entry.items() if k != "digest"} for entry in ref_p1[0]["ready_pages"]
+    ] == [{"pageId": "0", "title": "贝叶斯定理：用证据更新信念", "steps": 1}]
+    assert isinstance(ref_p1[0]["ready_pages"][0]["digest"], str)
+    assert len(ref_p1[0]["ready_pages"][0]["digest"]) == 12
+    assert ref_p1[0]["ready_prefix_count"] == 1
+    assert ref_p1[0]["can_start_now"] is True
+    assert ref_p1[0]["complete"] is False
+    assert _value_has_usable_content(ref_p1) is True
+
+    # Bayes 25.2s snapshot: 3 ready pages (9 steps) + page 3 still generating, complete=False.
+    bayes_3pages_steps = [
+        *page0_steps,
+        *[
+            {
+                "id": f"1:{i}:b",
+                "pageId": "1",
+                "pageTitle": "为什么直觉常常出错",
+                "step": i,
+                "text": f"步{i}",
+            }
+            for i in range(4)
+        ],
+        *[
+            {
+                "id": f"2:{i}:c",
+                "pageId": "2",
+                "pageTitle": "医疗检测中的假阳性陷阱",
+                "step": i,
+                "text": f"步{i}",
+            }
+            for i in range(4)
+        ],
+    ]
+    bayes_pages_view = [
+        {"pageId": "0", "title": "贝叶斯定理：用证据更新信念", "shows": "封面"},
+        {"pageId": "1", "title": "为什么直觉常常出错", "shows": "图解"},
+        {"pageId": "2", "title": "医疗检测中的假阳性陷阱", "shows": "图解"},
+        {"pageId": "3", "title": "公式解剖", "shows": "占位"},
+    ]
+    ref_p3 = model_reference(make_artifact(bayes_3pages_steps, bayes_pages_view, complete=False))
+    assert [
+        {k: v for k, v in entry.items() if k != "digest"} for entry in ref_p3[0]["ready_pages"]
+    ] == [
+        {"pageId": "0", "title": "贝叶斯定理：用证据更新信念", "steps": 1},
+        {"pageId": "1", "title": "为什么直觉常常出错", "steps": 4},
+        {"pageId": "2", "title": "医疗检测中的假阳性陷阱", "steps": 4},
+    ]
+    assert ref_p3[0]["ready_pages"][0]["digest"] == ref_p1[0]["ready_pages"][0]["digest"]
+    assert ref_p3[0]["ready_prefix_count"] == 3
+    assert ref_p3[0]["steps"] == 9
+    assert ref_p3[0]["can_start_now"] is True
+    assert ref_p3[0]["complete"] is False
+    assert _is_monotonic_append(ref_p1, ref_p3) is True
+
+    ref_done = model_reference(
+        make_artifact(bayes_3pages_steps, bayes_pages_view[:3], complete=True)
+    )
+    assert ref_done[0]["complete"] is True
+    assert _is_monotonic_append(ref_p3, ref_done) is True
+
+    # Mutating page 0 title breaks monotonic append so stale reports are rejected.
+    mutated_steps = [{**page0_steps[0], "pageTitle": "改写后的封面"}]
+    ref_mutated = model_reference(
+        make_artifact(
+            mutated_steps,
+            [{"pageId": "0", "title": "改写后的封面", "shows": "封面"}],
+            complete=False,
+        )
+    )
+    assert _is_monotonic_append(ref_p1, ref_mutated) is False
+
+    # A gap in the middle stops the continuous prefix at the first unready page.
+    gap_ref = model_reference(
+        make_artifact(
+            [
+                page0_steps[0],
+                {"id": "2:0:c", "pageId": "2", "pageTitle": "第三页", "step": 0, "text": "后页。"},
+            ],
+            [
+                {"pageId": "0", "title": "贝叶斯定理：用证据更新信念", "shows": "封面"},
+                {"pageId": "1", "title": "未就绪的第二页", "shows": "占位"},
+                {"pageId": "2", "title": "第三页", "shows": "图解"},
+            ],
+            complete=False,
+        )
+    )
+    assert [
+        {k: v for k, v in entry.items() if k != "digest"} for entry in gap_ref[0]["ready_pages"]
+    ] == [{"pageId": "0", "title": "贝叶斯定理：用证据更新信念", "steps": 1}]
+    assert gap_ref[0]["ready_prefix_count"] == 1
+
+
+async def test_formal_revision_publishes_finalized_opening_prefix_before_course_finishes(
+    tmp_path: Path,
+) -> None:
+    from interax_work.status_view import PlanStatus
+
+    async with runtime_fixture(tmp_path) as (runtime, backend):
+        prepared = cast(
+            Task,
+            await runtime.send(
+                message("准备贝叶斯预备课", metadata={"preparation": True}), NARRATED
+            ),
+        )
+        session = backend.submissions[-1][0]
+        set_page(backend, session, 0, text=spoken_page("旧开场。"))
+        set_page(backend, session, 1, text=spoken_page("旧机制。"))
+        set_page(backend, session, 2, text=spoken_page("旧总结。"))
+        complete_request(backend, session)
+        await terminal(runtime, prepared.id)
+
+        formal = cast(
+            Task,
+            await runtime.send(
+                message("结合高中概率基础微调并加强医疗诊断例题", context_id=prepared.context_id),
+                NARRATED,
+            ),
+        )
+        formal_req = backend.submissions[-1][1]
+
+        # While page 0's revised slide plan is still processing, nothing is published yet.
+        snap = backend.snapshots[session]
+        p0_processing = PlanStatus(
+            id="p0-slide",
+            title="重写开场",
+            abstract="重写开场",
+            status="processing",
+            kind="slide",
+            request_id=formal_req,
+            pageid=0,
+        )
+        p1_canvas_processing = PlanStatus(
+            id="p1-canvas",
+            title="绘制第 2 页画板",
+            abstract="绘制画板",
+            status="processing",
+            kind="canvas",
+            request_id=formal_req,
+            pageid=1,
+        )
+        backend.snapshots[session] = snap.model_copy(
+            update={"plan_items": (*snap.plan_items, p0_processing, p1_canvas_processing)}
+        )
+        set_page(
+            backend,
+            session,
+            0,
+            text=spoken_page("新开场（高中医疗诊断版）。"),
+            request_id=formal_req,
+        )
+        await asyncio.sleep(0.05)
+        assert spoken(await runtime.get(formal.id)) == []
+
+        # Once page 0's slide plan is done (even while canvas & page 1 are still working),
+        # page 0 publishes immediately as a playable prefix with complete=False!
+        snap = backend.snapshots[session]
+        backend.snapshots[session] = snap.model_copy(
+            update={
+                "plan_items": tuple(
+                    plan.model_copy(update={"status": "done"}) if plan.id == "p0-slide" else plan
+                    for plan in snap.plan_items
+                )
+            }
+        )
+        early = await wait_task(runtime, formal.id, lambda t: len(spoken(t)) == 1)
+        assert spoken(early) == [("0", 0, "新开场（高中医疗诊断版）。")]
+        early_data = narration(early)
+        assert early_data is not None and early_data["complete"] is False
+        assert [p["pageId"] for p in early_data["pages"]] == ["0"]
+
+        # When revised page 1's slide lands while page 1's canvas is still processing,
+        # the playable prefix grows immediately to pages 0 and 1.
+        set_page(
+            backend,
+            session,
+            1,
+            text=spoken_page("新机制（条件概率树）。"),
+            request_id=formal_req,
+        )
+        grown = await wait_task(runtime, formal.id, lambda t: len(spoken(t)) == 2)
+        assert spoken(grown) == [
+            ("0", 0, "新开场（高中医疗诊断版）。"),
+            ("1", 0, "新机制（条件概率树）。"),
+        ]
+        assert cast(dict[str, Any], narration(grown))["complete"] is False
+
+        # Completing the request releases untouched trailing page 2 with complete=True.
+        complete_request(backend, session)
+        done = await terminal(runtime, formal.id)
+        assert spoken(done) == [
+            ("0", 0, "新开场（高中医疗诊断版）。"),
+            ("1", 0, "新机制（条件概率树）。"),
+            ("2", 0, "旧总结。"),
+        ]
+        assert cast(dict[str, Any], narration(done))["complete"] is True
+
+
+async def test_late_preparation_write_without_formal_ownership_is_not_published_as_ready_prefix(
+    tmp_path: Path,
+) -> None:
+    async with runtime_fixture(tmp_path) as (runtime, backend):
+        prepared = cast(
+            Task,
+            await runtime.send(
+                message("准备贝叶斯预备课", metadata={"preparation": True}), NARRATED
+            ),
+        )
+        session, prep_req = backend.submissions[-1][:2]
+        set_page(backend, session, 0, text=spoken_page("预备初稿。"), request_id=prep_req)
+        complete_request(backend, session)
+        await terminal(runtime, prepared.id)
+
+        formal = cast(
+            Task,
+            await runtime.send(
+                message("改成医疗诊断案例重讲", context_id=prepared.context_id), NARRATED
+            ),
+        )
+        formal_req = backend.submissions[-1][1]
+
+        # A late write from the prior preparation request alters step IDs while the formal
+        # request has no confirmed slide plan yet; it must NOT be mistaken for formal output.
+        set_page(backend, session, 0, text=spoken_page("预备迟到改写。"), request_id=prep_req)
+        await asyncio.sleep(0.06)
+        assert spoken(await runtime.get(formal.id)) == []
+
+        # Once the formal request itself writes page 0, the prefix publishes immediately.
+        set_page(backend, session, 0, text=spoken_page("正式医疗案例开场。"), request_id=formal_req)
+        early = await wait_task(runtime, formal.id, lambda t: len(spoken(t)) == 1)
+        assert spoken(early) == [("0", 0, "正式医疗案例开场。")]
+
+
+def test_narration_model_reference_digest_first_page_guard_and_invalid_empty() -> None:
+    from interax_live_lecture.narration import model_reference
+
+    from voice_intent.engine import _is_monotonic_append, _value_has_usable_content
+
+    def make_artifact(
+        steps: list[dict[str, Any]],
+        pages: list[dict[str, Any]],
+        *,
+        complete: bool = False,
+        heard_pages: list[str] | None = None,
+        deleted_pages: list[str] | None = None,
+    ) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "narrationId": "urn:narration:test",
+            "htmlId": "urn:html:test",
+            "steps": steps,
+            "pages": pages,
+            "complete": complete,
+        }
+        if heard_pages is not None:
+            data["heardPageIds"] = heard_pages
+        if deleted_pages is not None:
+            data["deletedPageIds"] = deleted_pages
+        return {
+            "artifactId": "narration",
+            "extensions": ["urn:interax:a2a:narration:v1"],
+            "parts": [{"mediaType": "application/json", "data": data}],
+        }
+
+    # 1. Rewriting text or replacing step ID with the same title and step count breaks monotonic.
+    base_pages = [{"pageId": "0", "title": "首页", "shows": "图解"}]
+    ref_v1 = model_reference(
+        make_artifact(
+            [{"id": "0:0:aaa", "pageId": "0", "pageTitle": "首页", "step": 0, "text": "旧正文。"}],
+            base_pages,
+        )
+    )
+    ref_same_id_new_text = model_reference(
+        make_artifact(
+            [{"id": "0:0:aaa", "pageId": "0", "pageTitle": "首页", "step": 0, "text": "新正文。"}],
+            base_pages,
+        )
+    )
+    ref_new_id_same_text = model_reference(
+        make_artifact(
+            [{"id": "0:0:bbb", "pageId": "0", "pageTitle": "首页", "step": 0, "text": "旧正文。"}],
+            base_pages,
+        )
+    )
+    assert _is_monotonic_append(ref_v1, ref_same_id_new_text) is False
+    assert _is_monotonic_append(ref_v1, ref_new_id_same_text) is False
+
+    # 2. Missing opening page narration must report ready_pages=[] and can_start_now=False.
+    missing_first = model_reference(
+        make_artifact(
+            [{"id": "1:0:b", "pageId": "1", "pageTitle": "第二页", "step": 0, "text": "第二页。"}],
+            [
+                {"pageId": "0", "title": "首页", "shows": "封面"},
+                {"pageId": "1", "title": "第二页", "shows": "图解"},
+            ],
+        )
+    )
+    assert missing_first[0]["ready_pages"] == []
+    assert missing_first[0]["can_start_now"] is False
+    assert _value_has_usable_content(missing_first) is False
+
+    # 3. Incremental task skips already-heard pages so the first incremental page is valid start.
+    incremental = model_reference(
+        make_artifact(
+            [{"id": "1:0:b", "pageId": "1", "pageTitle": "补充例题", "step": 0, "text": "例题。"}],
+            [
+                {"pageId": "0", "title": "已讲首页", "shows": "封面"},
+                {"pageId": "1", "title": "补充例题", "shows": "图解"},
+            ],
+            heard_pages=["0"],
+        )
+    )
+    assert [p["pageId"] for p in incremental[0]["ready_pages"]] == ["1"]
+    assert incremental[0]["can_start_now"] is True
+
+    # 4. Deleted opening page skips to the first active page.
+    deleted_first = model_reference(
+        make_artifact(
+            [{"id": "1:0:b", "pageId": "1", "pageTitle": "新首页", "step": 0, "text": "开场。"}],
+            [
+                {"pageId": "0", "title": "已删旧页", "shows": "旧"},
+                {"pageId": "1", "title": "新首页", "shows": "新"},
+            ],
+            deleted_pages=["0"],
+        )
+    )
+    assert [p["pageId"] for p in deleted_first[0]["ready_pages"]] == ["1"]
+    assert deleted_first[0]["can_start_now"] is True
+
+    # 5. Invalid narration artifact projects to empty list [] so wakeup is never consumed.
+    invalid = {
+        "artifactId": "narration",
+        "extensions": ["urn:interax:a2a:narration:v1"],
+        "parts": [{"mediaType": "application/json", "data": {"steps": "broken"}}],
+    }
+    assert model_reference(invalid) == []
+    assert _value_has_usable_content(model_reference(invalid)) is False
+
+
+async def test_formal_revision_rejects_stale_active_revision_even_when_page_had_done_plan(
+    tmp_path: Path,
+) -> None:
+    from interax_work.status_view import PlanStatus
+
+    async with runtime_fixture(tmp_path) as (runtime, backend):
+        prepared = cast(
+            Task,
+            await runtime.send(
+                message("准备贝叶斯预备课", metadata={"preparation": True}), NARRATED
+            ),
+        )
+        session, prep_req = backend.submissions[-1][:2]
+        set_page(backend, session, 0, text=spoken_page("预备初稿。"), request_id=prep_req)
+        complete_request(backend, session)
+        await terminal(runtime, prepared.id)
+
+        formal = cast(
+            Task,
+            await runtime.send(
+                message("按医疗案例改写开场", context_id=prepared.context_id), NARRATED
+            ),
+        )
+        formal_req = backend.submissions[-1][1]
+
+        # Formal request's page 0 slide plan is already marked done, yet the active revision on
+        # page 0 was overwritten back to STALE by the older preparation request.
+        snap = backend.snapshots[session]
+        done_formal_p0 = PlanStatus(
+            id="formal-p0-slide",
+            title="正式开场",
+            abstract="正式开场",
+            status="done",
+            kind="slide",
+            request_id=formal_req,
+            pageid=0,
+        )
+        backend.snapshots[session] = snap.model_copy(
+            update={"plan_items": (*snap.plan_items, done_formal_p0)}
+        )
+        set_page(backend, session, 0, text=spoken_page("STALE"), request_id=prep_req)
+        await asyncio.sleep(0.06)
+        assert spoken(await runtime.get(formal.id)) == []
+
+        # Only once the active revision on page 0 belongs to formal_req can it publish.
+        set_page(backend, session, 0, text=spoken_page("正式医疗开场。"), request_id=formal_req)
+        early = await wait_task(runtime, formal.id, lambda t: len(spoken(t)) == 1)
+        assert spoken(early) == [("0", 0, "正式医疗开场。")]
+
+
+async def test_pending_opening_page_without_item_blocks_first_and_revision_publish(
+    tmp_path: Path,
+) -> None:
+    from interax_live_lecture.artifacts import narration_artifact, page_views
+    from interax_live_lecture.narration import model_reference
+
+    from interax_work.status_view import PlanStatus
+
+    # 1. First publish: page 0 slide is pending with NO Renderboard Item yet, page 1 is written.
+    async with runtime_fixture(tmp_path / "first") as (runtime, backend):
+        task = cast(Task, await runtime.send(message("讲贝叶斯定理"), NARRATED))
+        session, req_id = backend.submissions[-1][:2]
+        snap = backend.snapshots[session]
+        p0_pending = PlanStatus(
+            id="p0-slide",
+            title="首页开场",
+            abstract="首页开场",
+            status="pending",
+            kind="slide",
+            request_id=req_id,
+            pageid=0,
+        )
+        backend.snapshots[session] = snap.model_copy(
+            update={"plan_items": (*snap.plan_items, p0_pending)}
+        )
+        set_page(backend, session, 1, text=spoken_page("第二页先完成了。"), request_id=req_id)
+        await asyncio.sleep(0.06)
+        assert spoken(await runtime.get(task.id)) == []
+
+        # Even if an artifact is assembled directly with page 1 steps + page_views(snapshot),
+        # page 0's planned placeholder leads the order so model_reference refuses to start.
+        views = page_views(backend.snapshots[session])
+        assert [view["pageId"] for view in views] == ["0", "1"]
+        direct_art = MessageToDict(
+            narration_artifact(
+                session,
+                [
+                    {
+                        "id": "1:0:a",
+                        "pageId": "1",
+                        "pageTitle": "页面 1",
+                        "step": 0,
+                        "text": "第二页先完成了。",
+                    }
+                ],
+                complete=False,
+                pages=views,
+            )
+        )
+        ref = model_reference(direct_art)
+        assert ref[0]["ready_pages"] == []
+        assert ref[0]["can_start_now"] is False
+
+    # 2. Revision publish: page 0 has no item yet (pending slide plan), page 1 is finalized.
+    async with runtime_fixture(tmp_path / "revision") as (runtime, backend):
+        prepared = cast(
+            Task,
+            await runtime.send(message("准备预备课", metadata={"preparation": True}), NARRATED),
+        )
+        session, prep_req = backend.submissions[-1][:2]
+        set_page(backend, session, 1, text=spoken_page("预备第二页。"), request_id=prep_req)
+        complete_request(backend, session)
+        await terminal(runtime, prepared.id)
+
+        formal = cast(
+            Task,
+            await runtime.send(message("补上开场并改写", context_id=prepared.context_id), NARRATED),
+        )
+        formal_req = backend.submissions[-1][1]
+        snap = backend.snapshots[session]
+        p0_pending = PlanStatus(
+            id="formal-p0-slide",
+            title="补写首页",
+            abstract="补写首页",
+            status="pending",
+            kind="slide",
+            request_id=formal_req,
+            pageid=0,
+        )
+        backend.snapshots[session] = snap.model_copy(
+            update={"plan_items": (*snap.plan_items, p0_pending)}
+        )
+        set_page(backend, session, 1, text=spoken_page("正式第二页。"), request_id=formal_req)
+        await asyncio.sleep(0.06)
+        assert spoken(await runtime.get(formal.id)) == []
+
+
+def test_narration_rejects_boolean_step_index_across_protobuf_roundtrip() -> None:
+    from a2a.types import Artifact, Part
+    from google.protobuf.json_format import ParseDict
+    from interax_live_lecture.narration import model_reference, narration_data
+
+    part = Part(media_type="application/json")
+    ParseDict(
+        {
+            "narrationId": "urn:narration:bool-step",
+            "htmlId": "urn:html:bool-step",
+            "steps": [
+                {
+                    "id": "0:true:abc",
+                    "pageId": "0",
+                    "pageTitle": "首页",
+                    "step": True,
+                    "text": "布尔步骤索引应被拒绝。",
+                }
+            ],
+            "pages": [{"pageId": "0", "title": "首页", "shows": "封面"}],
+            "complete": False,
+        },
+        part.data,
+    )
+    proto = Artifact(
+        artifact_id="narration",
+        name="讲述",
+        extensions=[NARRATION_EXTENSION],
+        parts=[part],
+    )
+    roundtripped = MessageToDict(proto)
+    assert roundtripped["parts"][0]["data"]["steps"][0]["step"] is True
+    with pytest.raises(ValueError, match="position on the page"):
+        narration_data(roundtripped)
+    assert model_reference(roundtripped) == []
+
+
+async def test_formal_revision_completed_still_rejects_stale_prep_overwrite(
+    tmp_path: Path,
+) -> None:
+    from interax_live_lecture.narration import model_reference
+
+    from interax_work.status_view import PlanStatus
+
+    async with runtime_fixture(tmp_path) as (runtime, backend):
+        prepared = cast(
+            Task,
+            await runtime.send(
+                message("准备贝叶斯预备课", metadata={"preparation": True}), NARRATED
+            ),
+        )
+        session, prep_req = backend.submissions[-1][:2]
+        set_page(backend, session, 0, text=spoken_page("预备初稿。"), request_id=prep_req)
+        complete_request(backend, session)
+        await terminal(runtime, prepared.id)
+
+        formal = cast(
+            Task,
+            await runtime.send(
+                message("按正式深度重写首页", context_id=prepared.context_id), NARRATED
+            ),
+        )
+        formal_req = backend.submissions[-1][1]
+        snap = backend.snapshots[session]
+        done_formal_p0 = PlanStatus(
+            id="formal-p0-slide",
+            title="正式首页",
+            abstract="正式首页",
+            status="done",
+            kind="slide",
+            request_id=formal_req,
+            pageid=0,
+        )
+        backend.snapshots[session] = snap.model_copy(
+            update={"plan_items": (*snap.plan_items, done_formal_p0)}
+        )
+        set_page(backend, session, 0, text=spoken_page("正式首页"), request_id=formal_req)
+        early = await wait_task(runtime, formal.id, lambda t: len(spoken(t)) == 1)
+        assert spoken(early) == [("0", 0, "正式首页")]
+
+        # Old preparation request overwrites page 0 back to STALE, then formal completes.
+        set_page(backend, session, 0, text=spoken_page("STALE"), request_id=prep_req)
+        complete_request(backend, session)
+        finished = await terminal(runtime, formal.id)
+        assert spoken(finished) == []
+        narration_art = next(a for a in finished.artifacts if a.artifact_id == "narration")
+        ref = model_reference(MessageToDict(narration_art))
+        assert ref[0]["ready_pages"] == []
+        assert ref[0]["can_start_now"] is False
+
+
+async def test_formal_revision_completed_blocks_stale_p0_but_preserves_untouched_p1(
+    tmp_path: Path,
+) -> None:
+    from interax_live_lecture.narration import model_reference
+
+    from interax_work.status_view import PlanStatus
+
+    async with runtime_fixture(tmp_path) as (runtime, backend):
+        prepared = cast(
+            Task,
+            await runtime.send(message("准备两页预备课", metadata={"preparation": True}), NARRATED),
+        )
+        session, prep_req = backend.submissions[-1][:2]
+        set_page(backend, session, 0, text=spoken_page("预备首页。"), request_id=prep_req)
+        set_page(backend, session, 1, text=spoken_page("保留第二页。"), request_id=prep_req)
+        complete_request(backend, session)
+        await terminal(runtime, prepared.id)
+
+        formal = cast(
+            Task,
+            await runtime.send(message("只重写第 0 页", context_id=prepared.context_id), NARRATED),
+        )
+        formal_req = backend.submissions[-1][1]
+        snap = backend.snapshots[session]
+        done_formal_p0 = PlanStatus(
+            id="formal-p0-slide",
+            title="正式首页",
+            abstract="正式首页",
+            status="done",
+            kind="slide",
+            request_id=formal_req,
+            pageid=0,
+        )
+        backend.snapshots[session] = snap.model_copy(
+            update={"plan_items": (*snap.plan_items, done_formal_p0)}
+        )
+        set_page(backend, session, 0, text=spoken_page("正式首页"), request_id=formal_req)
+        await wait_task(runtime, formal.id, lambda t: len(spoken(t)) == 1)
+
+        # Old preparation request clobbers page 0 with STALE, then formal completes.
+        # STALE must stay blocked while untouched page 1 keeps its narration steps.
+        set_page(backend, session, 0, text=spoken_page("STALE"), request_id=prep_req)
+        complete_request(backend, session)
+        finished = await terminal(runtime, formal.id)
+        assert spoken(finished) == [("1", 0, "保留第二页。")]
+        narration_art = next(a for a in finished.artifacts if a.artifact_id == "narration")
+        ref = model_reference(MessageToDict(narration_art))
+        assert [p["pageId"] for p in ref[0]["ready_pages"]] == ["1"]

@@ -6,7 +6,7 @@ cd "$root"
 
 if [[ "${1:-}" == --help ]]; then
   cat <<'EOF'
-Usage: scripts/start-interax.sh
+Usage: scripts/framework/start-interax.sh
 
 Starts the Work backend, A2A adapter, and Voice frontend. Configure service URLs and
 credentials in interax.toml. Set INTERAX_CONFIG to use another configuration file.
@@ -14,7 +14,7 @@ EOF
   exit 0
 fi
 if (($# > 0)); then
-  echo "Usage: scripts/start-interax.sh" >&2
+  echo "Usage: scripts/framework/start-interax.sh" >&2
   exit 2
 fi
 
@@ -26,6 +26,9 @@ fi
 if ! command -v curl >/dev/null 2>&1; then
   echo "Missing command: curl." >&2
   exit 1
+fi
+if ! command -v node >/dev/null 2>&1; then
+  echo "Warning: node not found in PATH; demo/animation JS smoke checks will be skipped." >&2
 fi
 
 config="${INTERAX_CONFIG:-$root/interax.toml}"
@@ -121,7 +124,7 @@ service_pids+=("$voice_pid")
 wait_for_service "$voice_pid" "$voice_home" "Voice frontend"
 
 echo "Interax services are ready. Voice frontend: $voice_home"
-echo "Start the Work browser with ./scripts/start-demo.sh."
+echo "Start the Work browser with ./scripts/framework/start-demo.sh."
 wait -n "${service_pids[@]}"
 echo "An Interax service stopped; shutting down the remaining services." >&2
 exit 1

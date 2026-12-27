@@ -19,9 +19,9 @@
 
 ## 环境要求
 
-- Linux x86_64、Python 3.12、uv 0.11.7、Node.js 22.18+（含 npm）、`curl`、`ffmpeg`、`ldconfig` 和 `libsndfile`。
+- Linux x86_64、Python 3.12、uv 0.11.7～0.14.x、Node.js 22.18+（含 npm）、`curl`、`ffmpeg`、`ldconfig` 和 `libsndfile`。
 - 在仓库根目录 `interax.toml` 中配置好对话与规划大模型（例如 DeepSeek 或 OpenAI 兼容接口），并通过环境变量注入对应密钥。
-- 安装脚本检测到 `nvidia-smi` 时会自动准备本地 GPU 模型，需安装 NVIDIA 驱动、`sox` 和 `g++`。参见[系统依赖安装示例](../../docs/runtime.zh-CN.md#安装框架)。
+- 安装脚本检测到 `nvidia-smi` 时会自动准备本地 GPU 模型，需安装 580 或更高版本的 NVIDIA 驱动、`sox` 和 `g++`。参见[系统依赖安装示例](../../docs/runtime.zh-CN.md#安装框架)。
 
 ## 第一步：安装
 
@@ -57,7 +57,7 @@ uv pip install --python .venv/bin/python --no-deps -e examples/live-lecture
 1. **大模型与语音服务（`[providers.*]`、`[llm]`、`[asr]`、`[tts]`、`[turn]`）**：
    - 在 `[providers.deepseek]` 与 `[llm]` 中配置模型地址、模型名及密钥环境变量。
    - 按部署机器选择本地 GPU 服务（`qwen_realtime` ASR + `qwen3_tts` TTS + `voxturn`）或云端语音接口（阿里云百炼或 OpenAI 兼容接口），详细配置见[语音模型指南](../../docs/voice-models.zh-CN.md)。
-   - 启动前可用内置自检确认 ASR 连通：
+   - 使用外部 ASR 时，启动前运行以下自检。使用 OpenAI Live 且设置 `use_external_asr = false` 时跳过。
 
      ```bash
      .venv/bin/python -m interax_voice --config interax.toml --check-asr
@@ -96,7 +96,7 @@ uv pip install --python .venv/bin/python --no-deps -e examples/live-lecture
 
    - `narration`：开启同步分步讲课及讲课工具（`lecture_control`、`lecture_answer`、`lecture_board`、`lecture_delete_pages`）。
    - `duck`：检测到学习者开口时先平滑压低播报音量，待判停/打断结果确定后再恢复或打断。
-   - `rejoin`：`held` 表示重连或继续历史对话时先保持暂停，等学习者发话再续讲；`playing` 表示重连后自动续播。
+   - 设置 `rejoin = "held"` 时，重连后要等学习者要求继续。设置 `rejoin = "playing"` 时，重连后会自动续播原本正在讲的课。两种设置都会保留明确暂停、等待答题和等待同意续讲的状态。
    - `reader`：可选的 PDF 文本提取 Unix Socket 地址（UTF-8 `.txt` 与 `.md` 讲义上限 15 MB，无需配置此项）。
    - `courses` / `clips`：可选的现成课程分步动画目录（见[课程素材](#课程素材)）。
 
@@ -112,6 +112,10 @@ uv pip install --python .venv/bin/python --no-deps -e examples/live-lecture
    preparation = ["examples/live-lecture/guidance/lecture-preparation.md"]
    handoff = ["examples/live-lecture/guidance/lecture-handoff.md"]
    ```
+
+   学习者要求现在开课时，前台只合问一次缺少的年龄、年级或基础。等待回答期间，Intent 可私下准备一页通用例子。学习者只答一项即可开始整课，关闭 Intent 也能开课。
+
+   正式课的首页和对应讲稿就绪后，系统立即开讲，后台可以继续生成后续页面。无法确认是否受理时，系统会告知学习者，避免重复提交。私下准备的例子不能单独播放。
 
    意图模型默认读取 `DEEPSEEK_API_KEY`，可在 `[intent]` 下覆盖 `api_key_env`、`base_url` 与 `model`。
 
@@ -158,6 +162,8 @@ uv pip install --python .venv/bin/python --no-deps -e examples/live-lecture
 
 ## 课堂交互功能
 
+课程支持五套主题，也可以自定义配色和字体。可以试着说“用深色科技风讲线性回归，用时间轴展示主要步骤”。同一堂课可以组合宿主直接渲染的版式和交互画板。详见[课程主题和版式](skills/live-lecture/README.zh-CN.md#页面种类)。
+
 - **同步黑板与分步讲授**：课件页面、数学公式与宿主直画图示（`plot`、`flow`、`forces`、`circuit`、`lens`、`light`、`code`、`scene`、`quiz`）与语音讲稿按步同步呈现。详见 [Live Lecture Skill 说明](skills/live-lecture/README.zh-CN.md) 与 [Voice 网页端说明](src/interax_live_lecture/web/README.zh-CN.md)。
 - **随时打断与翻页删页**：讲课中随时插话提问，系统自动暂停并在回答后询问是否续讲；支持语音暂停、继续、重讲、按页码或标题词跳页，以及删页（“删掉第 3、5 页”或“删掉这页”，至少保留一页）。
 - **多课件切换**：黑板上存在多份课件或插播补充时，可用语音（如“回到原来的课”“切到第二个课件”）或点击顶部标签与“讲这页”在课件间自由切换。
@@ -166,12 +172,14 @@ uv pip install --python .venv/bin/python --no-deps -e examples/live-lecture
 
 ## 课程素材
 
-讲课可以使用存放在 `skills/live-lecture/clips/` 下的现成分步动画。每个动画包含一个 HTML 文件，在 `index.json` 中登记编号、所属 `course`、标题、说明、别名以及每步字幕与讲稿，并可附带同名 `.jpg` 缩略图。仓库内置 63 个 C++ 动画，其他课程动画作为生成产物保存在部署机器上。
+讲课可以使用存放在 `skills/live-lecture/clips/` 下的现成分步动画。每个动画包含一个 HTML 文件，在 `index.json` 中登记编号、所属 `course`、标题、说明、别名以及每步字幕与讲稿，并可附带同名 `.jpg` 缩略图。仓库内置 63 个中英文 C++ 动画，其他课程动画作为生成产物保存在部署机器上。
 
 - 在 `interax.toml` 的 `[lecture]` 中配置 `clips` 和 `courses` 后，页面左边缘会显示“课程素材”栏，可按课程浏览、按标题搜索并在弹窗中试播。
-- 勾选课程作为预加载素材后，规划模型会逐页比对动画字幕：完全吻合直接复用，部分吻合据此改编（每节课最多两页），其余页面现场生成。
+- 中文会话中，规划模型可复用已勾选课程里的匹配动画，每节课最多改编两页。英文动画可供浏览和试播，英文授课页面由规划模型现场生成。
 
 ## 验证
+
+按[浏览器测试环境说明](../../tests/README.zh-CN.md#执行)准备 Chromium，启用画板布局检查和浏览器测试。没有可用的隔离浏览器时，系统仍执行静态校验，但无法检查实际渲染后的布局。
 
 在仓库根目录运行 CPU 安全的完整校验：
 

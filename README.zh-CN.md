@@ -24,7 +24,7 @@
 
 ## 手动快速开始
 
-在 CPU 主机上运行 Demo，先确认[系统依赖](docs/runtime.zh-CN.md#安装框架)，并在服务端环境中设置 `DEEPSEEK_API_KEY` 和 `DASHSCOPE_API_KEY`。在仓库根目录依次生成配置、安装并启动 Voice。
+在 CPU 主机上运行 Demo 前，请检查[系统依赖](docs/runtime.zh-CN.md#安装框架)，安装 Node.js 22.18+（含 npm）和 uv 0.11.7～0.14.x，并在服务端设置 `DEEPSEEK_API_KEY` 和 `DASHSCOPE_API_KEY`。在仓库根目录依次生成配置、安装依赖并启动 Voice。
 
 ```bash
 python3 scripts/configure.py --preset cloud-bailian
@@ -38,12 +38,14 @@ python3 scripts/configure.py --preset cloud-bailian
 
 部署 [Live Lecture](docs/runtime.zh-CN.md#启动-live-lecture) 时，第一步加 `--live-lecture`，再按应用说明安装。切换前先停止框架启动脚本，两者共用 8765、8766、8080 和 8081 端口。
 
+仅需 [Work 和 A2A](src/a2a_adapters/README.zh-CN.md#快速开始) 时，运行 `./scripts/install.sh --profile backend`，无需 Node.js。使用[云端语音且不启用 VoiceMem](docs/runtime.zh-CN.md#轻量安装) 时，运行 `./scripts/install.sh --profile voice-api`。默认的 `full` 模式检测到 `nvidia-smi` 后还会准备[本地 GPU 服务](docs/runtime.zh-CN.md#启动本地-gpu-模型)。
+
 ## 核心组件与支持模型
 
 - **Interax Work**（`src/interax_work/`、`src/a2a_adapters/`）：通过 A2A 规划和执行委托任务，持续流式返回进度、文件和交互式 HTML。
 - **Interax Voice**（`src/interax_voice/`）：浏览器语音前端，对接可替换的 ASR、TTS、LLM、记忆和轮次检测服务。
 - **浏览器 SDK**（`src/interax_sdk/`）：将自定义 Web 前端接入 Work HTTP API。
-- **Skills 与示例**（`skills/`、`examples/`、`demo/`）：框架级示例 Skill（`live-slides`、`animation`、`mini-game`）、通用 Work Demo，以及独立应用 [Live Lecture](examples/live-lecture/README.zh-CN.md)。
+- **Skills 与示例**（`skills/`、`examples/`、`demo/`）：框架级交互式 `live-slides` Skill、通用 Work Demo，以及独立应用 [Live Lecture](examples/live-lecture/README.zh-CN.md)。
 
 | 层级 | 支持的模型与服务 |
 | --- | --- |
@@ -58,7 +60,7 @@ python3 scripts/configure.py --preset cloud-bailian
 | 路径 | 职责 |
 | --- | --- |
 | `src/` | 框架运行时、语音前端、模型服务适配器与浏览器 SDK |
-| `skills/` | 框架级可复用 Skill（`live-slides`、`animation`、`mini-game`） |
+| `skills/` | 框架级交互式 `live-slides` Skill |
 | `examples/` | 基于框架扩展接口构建的独立应用（`live-lecture`） |
 | `demo/` | Interax Work 通用浏览器客户端 |
 | `scripts/` | 预设配置生成器、安装脚本、模型服务与启动脚本 |
@@ -68,7 +70,7 @@ python3 scripts/configure.py --preset cloud-bailian
 
 ## 测试
 
-按[锁定版本安装](#可复现安装与包导入)后，在仓库根目录运行[离线检查](tests/README.zh-CN.md)。
+按[锁定版本](#可复现安装与包导入)安装后，先[准备浏览器测试环境](tests/README.zh-CN.md#执行)，再在仓库根目录运行离线检查。
 
 ```bash
 .venv/bin/python -m pytest -m 'not integration and not voice_live'
@@ -81,7 +83,8 @@ git ls-files -z '*.sh' | xargs -0 -n1 bash -n
 用 Python 3.12 和仓库锁文件安装依赖。仅运行 `uv sync --locked --extra dev` 可能移除可选依赖和示例包。
 
 ```bash
-python -m pip install uv==0.11.7
+curl -LsSf https://astral.sh/uv/install.sh | sh
+uv self update 0.14.0
 uv sync --locked --python 3.12 --extra dev --extra voice --extra a2a --extra lecture --extra voice-mem --extra voice-mem-audio
 uv lock --check
 ```

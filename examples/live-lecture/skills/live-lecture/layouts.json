@@ -131,6 +131,47 @@
       "use": "光在平面上的反射或折射，角度由宿主算出并标注，一条线一步",
       "points": [0, 3],
       "items": [{"item": "slide", "made_by": "drawn"}]
+    },
+    {
+      "name": "cards",
+      "label": "卡片网格",
+      "use": "二到四张概念、维度或案例对比卡片，一张一步",
+      "points": [0, 0],
+      "items": [{"item": "slide", "made_by": "template"}]
+    },
+    {
+      "name": "timeline",
+      "label": "时间轴",
+      "use": "三到六个演进阶段、历史节点或阶段里程碑，一个节点一步",
+      "points": [0, 0],
+      "items": [{"item": "slide", "made_by": "template"}]
+    },
+    {
+      "name": "callout",
+      "label": "核心宣言",
+      "use": "一个大号核心结论、关键数字或悬念设问，下方可配至多三条精炼支撑",
+      "points": [0, 3],
+      "items": [{"item": "slide", "made_by": "template"}]
+    },
+    {
+      "name": "split",
+      "label": "双区聚焦",
+      "use": "左侧或右侧放一块聚焦面板（或配图），另一侧配一到四条要点解读",
+      "points": [1, 4],
+      "items": [
+        {"item": "slide", "made_by": "template"},
+        {"item": "figure", "made_by": "worker", "slot": "figure-right", "optional": true}
+      ]
+    },
+    {
+      "name": "canvas",
+      "label": "自由画板",
+      "use": "整页 1280×720 自由构图的信息图、情境插画、机制拆解或零外链轻量交互，底层同步保留同主题降级讲稿页",
+      "points": [0, 5],
+      "items": [
+        {"item": "slide", "made_by": "template"},
+        {"item": "canvas", "made_by": "worker", "slot": "canvas-full"}
+      ]
     }
   ]
 }

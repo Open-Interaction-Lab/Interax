@@ -9,6 +9,7 @@ from pipecat.frames.frames import (
     FunctionCallsStartedFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
+    LLMMessagesAppendFrame,
     LLMTextFrame,
     TTSSpeakFrame,
     UserStartedSpeakingFrame,
@@ -214,14 +215,20 @@ LEAKED = [
 ]
 
 
-async def test_a_tool_call_written_as_text_is_asked_for_once_and_then_admitted() -> None:
+@pytest.mark.parametrize(
+    ("language", "expected"),
+    [("en", "Sorry, I missed that. Could you say it again?"), ("zh", NOT_DONE_LINE)],
+)
+async def test_a_tool_call_written_as_text_is_asked_for_once_and_then_admitted(
+    language: str, expected: str
+) -> None:
     asked: list[int] = []
 
     async def recover() -> None:
         asked.append(1)
 
     frames, _ = await run_test(
-        ActionTagProcessor(recover=recover),
+        ActionTagProcessor(recover=recover, conversation_language=lambda: language),
         # The reply promised and only wrote the call; so did the reply to the reminder.
         frames_to_send=[*LEAKED, *LEAKED],
     )
@@ -229,8 +236,79 @@ async def test_a_tool_call_written_as_text_is_asked_for_once_and_then_admitted()
     assert asked == [1]
     said = [frame.text for frame in frames if isinstance(frame, TTSSpeakFrame)]
     # Nothing was done twice running: the user hears that, instead of waiting in silence.
-    assert said == [NOT_DONE_LINE]
+    assert said == [expected]
     assert "".join(f.text for f in frames if isinstance(f, LLMTextFrame)) == "好，马上开讲。\n" * 2
+
+
+async def test_clarification_does_not_retry_a_tool_call_written_as_text() -> None:
+    asked: list[bool] = []
+
+    async def recover() -> None:
+        asked.append(True)
+
+    frames, _ = await run_test(
+        ActionTagProcessor(recover=recover),
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("<needs_clarification>Who is it for?"),
+            LLMTextFrame('<send_message>{"agent":"a"}</send_message>'),
+            LLMFullResponseEndFrame(),
+        ],
+    )
+
+    assert not asked
+    assert [frame.text for frame in frames if isinstance(frame, LLMTextFrame)] == ["Who is it for?"]
+
+
+@pytest.mark.parametrize("tool", ["cancel_task", "create_job"])
+@pytest.mark.parametrize("question", ["Who is it for?", ""])
+@pytest.mark.parametrize("has_recover", [True, False], ids=["recover", "default"])
+async def test_clarification_recovers_an_allowed_tool_written_as_text(
+    tool: str, question: str, has_recover: bool
+) -> None:
+    asked: list[bool] = []
+
+    async def recover() -> None:
+        asked.append(True)
+
+    frames, upstream = await run_test(
+        ActionTagProcessor(recover=recover) if has_recover else ActionTagProcessor(),
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            LLMTextFrame(f"<needs_clarification>{question}<{tool}>{{}}</{tool}>"),
+            LLMFullResponseEndFrame(),
+        ],
+    )
+    assert asked == ([True] if has_recover else [])
+    reminders = [frame for frame in upstream if isinstance(frame, LLMMessagesAppendFrame)]
+    if has_recover or question:
+        assert not reminders
+    else:
+        [reminder] = reminders
+        assert reminder.run_llm and "Say the question now" in str(reminder.messages)
+    assert "".join(f.text for f in frames if isinstance(f, LLMTextFrame)) == question
+
+
+@pytest.mark.parametrize("tool", ["send_message", "get_task"])
+@pytest.mark.parametrize("question", ["你上几年级？", ""])
+async def test_clarification_keeps_speech_after_blocked_markup(tool: str, question: str) -> None:
+    text = f'<needs_clarification><{tool}>{{"secret":42}}</{tool}>{question}'
+    frames, upstream = await run_test(
+        ActionTagProcessor(),
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            *(LLMTextFrame(char) for char in text),
+            LLMFullResponseEndFrame(),
+        ],
+    )
+    recovery = [frame for frame in upstream if isinstance(frame, LLMMessagesAppendFrame)]
+    if question:
+        assert not recovery
+    else:
+        [request] = recovery
+        assert request.run_llm
+        assert "Say the question now" in str(request.messages)
+    assert "".join(f.text for f in frames if isinstance(f, LLMTextFrame)) == question
 
 
 async def test_each_user_turn_gets_its_own_reminder() -> None:

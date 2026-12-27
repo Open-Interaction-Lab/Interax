@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hmac
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -97,6 +97,7 @@ def create_app(
     token: str | None = None,
     poll_interval: float = 0.2,
     artifact_publishers: tuple[ArtifactPublisher, ...] = (),
+    on_shutdown: Sequence[Callable[[], Awaitable[None]]] = (),
 ) -> Starlette:
     """Create an application that owns the service and SQLite connection lifetime."""
     applications = [
@@ -192,7 +193,18 @@ def create_app(
         try:
             yield
         finally:
-            await runtime.close()
+            first_hook_error: BaseException | None = None
+            try:
+                await runtime.close()
+            finally:
+                for hook in on_shutdown:
+                    try:
+                        await hook()
+                    except BaseException as error:
+                        if first_hook_error is None:
+                            first_hook_error = error
+            if first_hook_error is not None:
+                raise first_hook_error
 
     # 非标准 A2A 路由，方便检查本服务是否能正常响应
     async def health(request: Request) -> Response:

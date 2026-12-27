@@ -12,14 +12,14 @@
     },
     {
       "kind": "body",
-      "unit": "one concise text block or bullet group",
+      "unit": "one takeaway or up to three short supporting points",
       "identity": "Use a stable kebab-case identity tied to its slide role, such as earth-facts or conclusion.",
       "abstract": "State the key claim or information the reader can now see.",
       "revision": "One revision is one complete editable text block; edits preserve the Item identity."
     },
     {
       "kind": "diagram",
-      "unit": "one self-contained explanatory diagram or illustration",
+      "unit": "one chart or diagram with direct labels and units",
       "identity": "Use a stable kebab-case identity naming the concept, such as solar-system or earth-orbit.",
       "abstract": "State what the diagram depicts and the relationship it makes visible.",
       "revision": "One revision is one complete rendered diagram; an improved depiction creates a new revision of the same Item."
@@ -47,7 +47,7 @@
     },
     {
       "kind": "interactive",
-      "unit": "one self-contained interactive demonstration",
+      "unit": "one interactive demo with keyboard controls and visible feedback",
       "identity": "Use a stable kebab-case identity naming the interaction, such as orbit-controls.",
       "abstract": "State what the learner can manipulate and what changes in response.",
       "revision": "One revision is one complete working interaction; changing its controls or behavior creates a new revision."

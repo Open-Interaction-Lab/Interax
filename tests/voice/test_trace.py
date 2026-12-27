@@ -20,6 +20,7 @@ from pipecat.frames.frames import (
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMContextFrame,
+    LLMContextUserTurnFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
@@ -497,7 +498,13 @@ async def test_announcement_opens_its_own_turn(hops: tuple[Hops, SessionTrace]):
     await h.context(11.0)
     await h.generate(11.0, ttfb=0.5, total=0.8)
     await h.bot_speaks(12.0, 13.0)
-    await h.context(20.0, role="developer")
+    await h.context(
+        20.0,
+        messages=[
+            {"role": "user", "content": "Earlier request"},
+            {"role": "developer", "content": "Report a background update"},
+        ],
+    )
     await h.generate(20.0, ttfb=0.5, total=0.7)
     await h.bot_speaks(20.8, 22.0)
 
@@ -507,6 +514,36 @@ async def test_announcement_opens_its_own_turn(hops: tuple[Hops, SessionTrace]):
     reply = requests(trace)[-1]
     assert (reply.turn, reply.attrs["purpose"]) == (2, "announcement")
     assert trace.active_turn is None
+
+
+@pytest.mark.parametrize("with_speculation", [False, True], ids=["ordinary", "withdrawn"])
+async def test_user_request_with_a_standing_note_stays_in_the_user_turn(
+    hops: tuple[Hops, SessionTrace], with_speculation: bool
+) -> None:
+    h, trace = hops
+    await h.user_turn(10.0, text="What comes next?")
+    if with_speculation:
+        await h.context(10.9, speculation=True)
+        await h.push(10.95, EagerEndOfTurnCancelFrame(), h.user_aggregator, h.memory)
+    await h.turn_stopped(11.0)
+    await h.push(
+        11.0,
+        LLMContextUserTurnFrame(text="What comes next?", timestamp=""),
+        h.user_aggregator,
+        h.memory,
+    )
+    await h.context(
+        11.0,
+        messages=[
+            {"role": "user", "content": "What comes next?"},
+            {"role": "developer", "content": "The current item is number four."},
+        ],
+    )
+    await h.generate(11.0, ttfb=0.2, total=0.4)
+
+    reply = requests(trace)[-1]
+    assert (reply.turn, reply.attrs["purpose"]) == (1, "user")
+    assert not any(event.kind == "announcement" for event in recorded(trace))
 
 
 async def test_announcement_after_an_unanswered_turn_opens_its_own(

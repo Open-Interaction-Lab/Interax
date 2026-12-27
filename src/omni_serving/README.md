@@ -6,6 +6,8 @@ This package provides Qwen3-ASR, Qwen3-TTS CustomVoice, and VoxTurn servers. The
 
 ## Install and start
 
+The installer checks for Linux x86_64 and NVIDIA driver 580 or newer. For [single-GPU setup and latency checks](../../docs/runtime.md#run-local-gpu-models), use `./scripts/model-services/start-gpu-single.sh 0`. This starts ASR and CustomVoice together. Add `--with-voxturn` to include VoxTurn.
+
 Use a compatible NVIDIA GPU host and run from the repository root.
 
 ```bash

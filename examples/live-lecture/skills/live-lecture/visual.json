@@ -22,8 +22,9 @@
     "figure-right": {"x": 672, "y": 168, "width": 536, "height": 472},
     "figure-scene": {"x": 600, "y": 150, "width": 624, "height": 512},
     "figure-full": {"x": 96, "y": 168, "width": 1088, "height": 440},
-    "figure-wide": {"x": 448, "y": 150, "width": 760, "height": 500}
+    "figure-wide": {"x": 448, "y": 150, "width": 760, "height": 500},
+    "canvas-full": {"x": 0, "y": 0, "width": 1280, "height": 720}
   },
-  "component_guidance": "The host renders every slide from the page record and places the figure in its slot above the slide. A figure fills its viewport with the board colour #254a3d, uses chalk white #f2eee0 with chalk yellow #f6d66b for emphasis, and labels parts in the lecture language at 22 px or larger.",
+  "component_guidance": "The host renders every slide from the page record using the active course theme and places any figure, interactive demo, or full-page canvas above the slide. A figure fills its viewport with the active theme's card background and palette given in its brief; a full-page canvas fills the 1280x720 canvas-full viewport offline using the active theme's CSS custom properties, keeps high contrast in both light and dark themes, and labels parts in the lecture language at legible sizes.",
   "presentation_guidance": "One Page teaches one idea. A lecture is a sequence of Pages in teaching order; a follow-up adds Pages and leaves taught Pages unchanged."
 }

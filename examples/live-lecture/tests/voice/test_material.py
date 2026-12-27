@@ -264,9 +264,11 @@ LECTURE = [step("0", 0, "这节课按你的讲义讲浮力。"), step("0", 1, "�
 
 async def test_uploaded_material_goes_with_the_next_lecture_request() -> None:
     backend = LectureBackend(LECTURE)
-    # Told of the material the model says so and asks; the learner agrees; it delegates.
+    question = "收到讲义了，你上几年级，之前学过浮力吗？"
+    request = "按上传的讲义给初二学生讲浮力，直接开讲，无需再问。"
     models = FakeModels(
-        replies=["收到讲义了，要我现在按它讲吗？", DELEGATE], before_tool_reply=LEAD
+        replies=[question, ("send_message", {"agent": "interax", "message": request})],
+        before_tool_reply=LEAD,
     )
 
     transport = await lecture_session(
@@ -279,16 +281,18 @@ async def test_uploaded_material_goes_with_the_next_lecture_request() -> None:
             *utterance(),
             *silence(7.0),
         ],
-        finals=["好，按它讲，我上初二"],
+        finals=["我上初二"],
     )
 
     told = json.dumps(models.chat_requests[0]["messages"], ensure_ascii=False)
     # The model is told the name as it would be said, without the file ending.
     assert MATERIAL_PROMPT[:12] in told and "《浮力讲义》" in told and "第三讲 浮力" in told
     assert "阿基米德原理" not in told  # the model sees how the material opens, not all of it
-    # What the backend receives is the model's request followed by the whole material.
+    # The grade alone settles the tutor's question. The marker prevents a second one.
+    assert len(models.chat_requests) == 2
+    assert [line for line in taught(models) if line.endswith(("?", "？"))] == [question]
     ((_, sent),) = [call for call in backend.calls if call[0] == "SendMessage"]
-    assert sent == DELEGATE[1]["message"] + enclosed("浮力讲义.pdf", HANDOUT)
+    assert sent == request + "\n[Start lesson]" + enclosed("浮力讲义.pdf", HANDOUT)
     # The page's task card and the model's own record of the call carry the request alone.
     shown = json.dumps(transport.output_transport.messages, ensure_ascii=False)
     assert "阿基米德原理" not in shown
@@ -352,12 +356,12 @@ async def test_loaded_courses_go_with_every_lecture_request() -> None:
         courses=["cs1501", "robot-nav"],
     )
     # With nothing loaded the request says so, and the lecture uses no ready-made animation.
-    nothing = f"\n{COURSES_OPENS}{COURSES_CLOSES}"
+    nothing = f"\n[Start lesson]\n{COURSES_OPENS}{COURSES_CLOSES}"
     assert narrator.attachment() == nothing
 
     # A course the site does not offer is not passed on.
     await narrator.take_courses(["robot-nav", "unknown"])
-    listed = f"\n{COURSES_OPENS}robot-nav{COURSES_CLOSES}"
+    listed = f"\n[Start lesson]\n{COURSES_OPENS}robot-nav{COURSES_CLOSES}"
     assert narrator.attachment() == listed
     assert narrator.attachment() == listed
 

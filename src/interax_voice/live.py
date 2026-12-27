@@ -7,7 +7,7 @@ import base64
 import json
 from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from loguru import logger
@@ -26,7 +26,7 @@ from openai.types.live.session_start_event_param import SessionStartEventParam
 from openai.types.live.session_started_event import SessionStartedEvent
 from openai.types.live.session_updated_event import SessionUpdatedEvent
 from openai.types.live.thinking_append_event_param import ThinkingAppendEventParam
-from pipecat.audio.utils import create_stream_resampler
+from pipecat.audio.utils import create_stream_resampler, is_silence
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
@@ -66,6 +66,8 @@ from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.utils.time import time_now_iso8601
 from websockets.exceptions import ConnectionClosed
 
+from interax_voice.harness.action_tags import CLARIFICATION_TAG, ActionTagParser
+
 OPENAI_SAMPLE_RATE = 24000
 TRANSCRIPT_IDLE_SECONDS = 1.2
 RESPONSE_IDLE_SECONDS = 2.0
@@ -88,7 +90,8 @@ RESPONSES_INSTRUCTIONS = (
     "the requested number of separate slides/pages. Never invent an agent, skill, or ID. "
     "Use returned context_id/task_id for follow-up information or modifications to the same "
     "work, omitting skill when continuing. Avoid starting duplicate tasks. Use get_task or "
-    "cancel_task for status or cancellation. Tool results are authoritative. Assistant speech "
+    "cancel_task for status or cancellation. Tool results are authoritative. Once send_message "
+    "is accepted, updates arrive automatically, so do not poll get_task. Assistant speech "
     "is not evidence of execution. Ask a brief clarification when needed and report actual "
     "tool status accurately. Keep spoken responses brief."
 )
@@ -99,6 +102,23 @@ class LLMResponsePendingFrame(ControlFrame):
     """A model-managed turn is awaiting its first output or has stopped waiting."""
 
     pending: bool
+
+
+@dataclass(kw_only=True, eq=False)
+class LiveResponseWait:
+    turn_id: int
+    timer: asyncio.Task[None] | None = None
+
+
+@dataclass(kw_only=True)
+class LiveDelegatedResponse:
+    turn_id: int
+    delegation_id: str | None
+    pending_calls: set[str] = field(default_factory=set)
+    has_tools: bool = False
+    is_completed: bool = False
+    should_reply: bool = False
+    is_interrupted: bool = False
 
 
 class OpenAILiveLLMService(LLMService[Any]):
@@ -139,12 +159,11 @@ class OpenAILiveLLMService(LLMService[Any]):
         self.use_external_asr = use_external_asr
         self.delegation_model = delegation_model
         self._tool_schemas: list[FunctionToolParam] = []
+        self._delegation_turns: dict[str, int] = {}
         self._active_responses: dict[str | None, str] = {}
+        self._responses: dict[str, LiveDelegatedResponse] = {}
         self._pending_calls: dict[str, str] = {}
-        self._response_calls: dict[str, set[str]] = {}
-        self._finished_responses: set[str] = set()
-        self._responses_needing_reply: set[str] = set()
-        self._interrupted_responses: set[str] = set()
+        self._sending_calls: set[str] = set()
         self._model = model
         self._voice = voice
         self._client: AsyncOpenAI | None = None
@@ -158,14 +177,21 @@ class OpenAILiveLLMService(LLMService[Any]):
         self._sent_context: set[tuple[str, str]] = set()
         self._resampler = create_stream_resampler()
         self._input_transcript = ""
-        self._last_user_transcript = ""
+        # Complete transcript prefixes Live itself has heard or said, by role.
+        self._live_words: dict[str, deque[str]] = {
+            "user": deque(maxlen=128),
+            "assistant": deque(maxlen=128),
+        }
         self._output_text = ""
+        self._output_tags = ActionTagParser()
         self._delegations: deque[str] = deque(maxlen=128)
         # Keep transcript assembly independent of the base class's speaking flags.
         self._input_turn_active = False
         self._assistant_speaking = False
+        self._turn_id = 0
         self._received_output_for_input = False
-        self._pending_response_task: asyncio.Task[None] | None = None
+        self._pending_response: LiveResponseWait | None = None
+        self._response_retry_count = 0
         self._response_end_task: asyncio.Task[None] | None = None
         self._transcript_end_task: asyncio.Task[None] | None = None
 
@@ -318,9 +344,8 @@ class OpenAILiveLLMService(LLMService[Any]):
         elif isinstance(frame, LLMMessagesAppendFrame):
             await self.append_context(frame)
         elif isinstance(frame, VADUserStartedSpeakingFrame) and self.use_external_asr:
-            await self.finish_response()
+            await self.start_user_turn()
             await self.finish_user_turn_now()
-            self._received_output_for_input = False
             await self.broadcast_frame(ProposedUserStartedSpeakingFrame)
             await self.push_frame(frame, direction)
         elif isinstance(frame, VADUserStoppedSpeakingFrame) and self.use_external_asr:
@@ -344,9 +369,9 @@ class OpenAILiveLLMService(LLMService[Any]):
             await self.send_delegation_result(frame)
         elif isinstance(frame, FunctionCallCancelFrame):
             response_id = self._pending_calls.get(frame.tool_call_id)
-            if response_id is not None:
+            if response_id is not None and frame.tool_call_id not in self._sending_calls:
                 if not frame.run_llm:
-                    self._interrupted_responses.add(response_id)
+                    self._responses[response_id].is_interrupted = True
                 await self.send_delegation_result(
                     FunctionCallResultFrame(
                         function_name=frame.function_name,
@@ -369,8 +394,7 @@ class OpenAILiveLLMService(LLMService[Any]):
             try:
                 event = await anext(events)
             except StopAsyncIteration:
-                await self.finish_live_turns()
-                return
+                break
             except (OpenAIError, ConnectionClosed, OSError, TimeoutError, ValueError) as error:
                 await self.finish_live_turns()
                 self._startup_error = type(error).__name__
@@ -392,14 +416,21 @@ class OpenAILiveLLMService(LLMService[Any]):
             elif isinstance(event, ResponseEvent):
                 await self.process_response_event(event)
             elif isinstance(event, SessionClosedEvent):
-                await self.finish_live_turns()
-                return
+                break
             elif isinstance(event, ErrorEvent):
                 await self.finish_live_turns()
-                self._startup_error = event.error.message
+                self._startup_error = event.error.message.strip() or (
+                    f"OpenAI Live error: {event.error.code}"
+                    if event.error.code.strip()
+                    else "OpenAI Live session failed"
+                )
                 self._session_started.set()
-                await self.push_error(event.error.message, force_treat_as_permanent=True)
+                await self.push_error(self._startup_error, force_treat_as_permanent=True)
                 return
+        await self.finish_live_turns()
+        self._startup_error = "OpenAI Live connection closed unexpectedly"
+        self._session_started.set()
+        await self.push_error(self._startup_error, force_treat_as_permanent=True)
 
     async def send_audio(self, frame: InputAudioRawFrame) -> None:
         connection = self._connection
@@ -474,6 +505,23 @@ class OpenAILiveLLMService(LLMService[Any]):
             if not isinstance(entry, LLMSpecificMessage)
         )
 
+    def without_live_words(self, role: str, content: str) -> str:
+        """Drop what Live itself heard or said, keeping a note added before it, such as memory.
+
+        Repeating the conversation to Live in the middle of a reply can make it promise work
+        without delegating it.
+        """
+        known = self._live_words.get(role, ())
+        note, separator, words = content.rpartition("\n\n")
+        if "".join(content.split()) in known:
+            return ""
+        return note if separator and note and "".join(words.split()) in known else content
+
+    def remember_live_words(self, role: str, content: str) -> None:
+        normalized = "".join(content.split())
+        if normalized:
+            self._live_words[role].append(normalized)
+
     async def append_new_context(self, messages: Sequence[LLMContextMessage]) -> None:
         for message in messages:
             if isinstance(message, LLMSpecificMessage):
@@ -482,11 +530,9 @@ class OpenAILiveLLMService(LLMService[Any]):
             content = message.get("content")
             if not isinstance(role, str) or not isinstance(content, str):
                 continue
+            content = self.without_live_words(role, content)
             signature = (role, content)
-            if signature in self._sent_context or content in {
-                self._input_transcript,
-                self._last_user_transcript,
-            }:
+            if not content or signature in self._sent_context:
                 continue
             await self.append_live_context(
                 f"{role}: {content}", should_speak=False, delegation_id=None
@@ -507,12 +553,14 @@ class OpenAILiveLLMService(LLMService[Any]):
 
     async def process_input_transcript_delta(self, delta: str) -> None:
         if not self._input_turn_active:
+            if not delta.strip():
+                return
             self._input_turn_active = True
-            self._last_user_transcript = ""
             if not self.use_external_asr:
-                await self.finish_response()
+                await self.start_user_turn()
                 await self.broadcast_frame(ProposedUserStartedSpeakingFrame)
         self._input_transcript += delta
+        self.remember_live_words("user", self._input_transcript)
         if not self.use_external_asr:
             self._received_output_for_input = False
             await self.push_frame(
@@ -543,6 +591,15 @@ class OpenAILiveLLMService(LLMService[Any]):
     async def process_output_transcript_delta(self, delta: str) -> None:
         await self.begin_assistant_response()
         self._output_text += delta
+        self.remember_live_words("assistant", self._output_text)
+        self._output_tags.feed(delta)
+        if (
+            self._input_turn_active
+            and not self.use_external_asr
+            and self._output_tags.first_tag == CLARIFICATION_TAG
+        ):
+            # A question starts a new exchange even while the input silence timer is open.
+            await self.finish_user_turn_now()
         llm_text = LLMTextFrame(delta)
         llm_text.includes_inter_frame_spaces = True
         llm_text.skip_tts = True
@@ -550,56 +607,122 @@ class OpenAILiveLLMService(LLMService[Any]):
         await self.schedule_response_end()
 
     async def process_output_audio_delta(self, encoded: str) -> None:
-        await self.begin_assistant_response()
-        await self.push_frame(OutputAudioRawFrame(base64.b64decode(encoded), OPENAI_SAMPLE_RATE, 1))
-        await self.schedule_response_end()
+        audio = base64.b64decode(encoded)
+        # Live streams silence between answers, so only audible audio counts as speech.
+        audible = not is_silence(audio)
+        if audible:
+            await self.begin_assistant_response()
+        await self.push_frame(OutputAudioRawFrame(audio, OPENAI_SAMPLE_RATE, 1))
+        if audible:
+            await self.schedule_response_end()
 
-    async def expect_pending_response(self, *, tool_continuation: bool = False) -> None:
-        if tool_continuation and self._pending_response_task is not None:
-            task, self._pending_response_task = self._pending_response_task, None
-            if task is not asyncio.current_task():
-                await self.cancel_task(task)
-            self._pending_response_task = self.create_task(self.expire_pending_response())
-            return
-        if self._pending_response_task is not None or (
-            self._received_output_for_input and not tool_continuation
+    def has_pending_tools(self, turn_id: int) -> bool:
+        # Each tool response needs both its final outputs and response.completed.
+        return any(
+            response.turn_id == turn_id and response.has_tools
+            for response in self._responses.values()
+        )
+
+    async def expect_pending_response(
+        self, *, tool_continuation: bool = False
+    ) -> LiveResponseWait | None:
+        previous_wait = self._pending_response
+        if not tool_continuation and (previous_wait is not None or self._received_output_for_input):
+            return previous_wait
+        wait = LiveResponseWait(turn_id=self._turn_id)
+        self._pending_response = wait
+        if not tool_continuation:
+            self.start_response_timer(wait)
+        if previous_wait is None:
+            await self.push_frame(LLMResponsePendingFrame(pending=True))
+        elif previous_wait.timer is not None and previous_wait.timer is not asyncio.current_task():
+            await self.cancel_task(previous_wait.timer)
+        return wait
+
+    def start_response_timer(self, wait: LiveResponseWait | None) -> None:
+        if (
+            wait is not None
+            and wait is self._pending_response
+            and not self.has_pending_tools(wait.turn_id)
         ):
-            return
-        self._pending_response_task = self.create_task(self.expire_pending_response())
-        await self.push_frame(LLMResponsePendingFrame(pending=True))
+            wait.timer = self.create_task(self.expire_pending_response(wait))
 
-    async def expire_pending_response(self) -> None:
-        await asyncio.sleep(FIRST_OUTPUT_TIMEOUT_SECONDS)
-        await self.finish_pending_response()
+    async def expire_pending_response(self, wait: LiveResponseWait) -> None:
+        while True:
+            await asyncio.sleep(FIRST_OUTPUT_TIMEOUT_SECONDS)
+            if wait is not self._pending_response or wait.turn_id != self._turn_id:
+                return
+            if self.has_pending_tools(wait.turn_id):
+                # Keep the pending frame set until the protocol can continue this response.
+                wait.timer = None
+                return
+            connection = self._connection
+            if (
+                self._response_retry_count
+                or connection is None
+                or any(
+                    response.turn_id == wait.turn_id and not response.is_completed
+                    for response in self._responses.values()
+                )
+            ):
+                logger.warning("OpenAI Live response timed out before producing output")
+                break
+            self._response_retry_count += 1
+            logger.warning("OpenAI Live produced no response; requesting one retry")
+            try:
+                await connection.send({"type": "response.create"})
+            except (OpenAIError, ConnectionClosed, OSError, TimeoutError, ValueError) as error:
+                logger.warning("OpenAI Live response retry failed: {}", type(error).__name__)
+                if wait is self._pending_response and wait.turn_id == self._turn_id:
+                    await self.finish_pending_response(wait)
+                    await self.push_error("OpenAI Live response retry failed", exception=error)
+                return
+        message = (
+            "OpenAI Live response timed out after retry"
+            if self._response_retry_count
+            else "OpenAI Live response timed out before producing output"
+        )
+        await self.finish_pending_response(wait)
+        if wait.turn_id == self._turn_id:
+            await self.push_error(message)
 
-    async def finish_pending_response(self) -> None:
-        task, self._pending_response_task = self._pending_response_task, None
-        if task is None:
+    async def finish_pending_response(self, wait: LiveResponseWait | None) -> None:
+        if wait is None or wait is not self._pending_response:
             return
-        if task is not asyncio.current_task():
-            await self.cancel_task(task)
-        if self._pending_response_task is None:
+        self._pending_response = None
+        if wait.timer is not None and wait.timer is not asyncio.current_task():
+            await self.cancel_task(wait.timer)
+        if self._pending_response is None:
             await self.push_frame(LLMResponsePendingFrame(pending=False))
 
     async def begin_assistant_response(self) -> None:
+        wait = self._pending_response
         self._received_output_for_input = True
         if not self._assistant_speaking:
             self._assistant_speaking = True
             self._output_text = ""
+            self._output_tags = ActionTagParser()
             await self.push_frame(LLMFullResponseStartFrame())
             await self.push_frame(BotStartedSpeakingFrame())
-        await self.finish_pending_response()
+        await self.finish_pending_response(wait)
+
+    async def start_user_turn(self) -> None:
+        self._turn_id += 1
+        self._response_retry_count = 0
+        self._received_output_for_input = False
+        await self.finish_response()
 
     async def finish_user_turn_now(self) -> None:
         if not self._input_turn_active:
             return
+        turn_id = self._turn_id
         text = self._input_transcript
-        self._last_user_transcript = text
         self._input_transcript = ""
         self._input_turn_active = False
         await self.cancel_transcript_timer()
         if not self.use_external_asr:
-            await self.expect_pending_response()
+            if turn_id == self._turn_id:
+                await self.expect_pending_response()
             # The upstream aggregator commits user history; downstream consumers show captions.
             for direction in (FrameDirection.UPSTREAM, FrameDirection.DOWNSTREAM):
                 await self.push_frame(
@@ -612,7 +735,6 @@ class OpenAILiveLLMService(LLMService[Any]):
                     ),
                     direction,
                 )
-        if not self.use_external_asr:
             await self.broadcast_frame(ProposedUserStoppedSpeakingFrame)
 
     async def schedule_response_end(self) -> None:
@@ -626,7 +748,7 @@ class OpenAILiveLLMService(LLMService[Any]):
 
     async def finish_response(self, *, release_pending: bool = True) -> None:
         if release_pending:
-            await self.finish_pending_response()
+            await self.finish_pending_response(self._pending_response)
         if (
             self._response_end_task is not None
             and self._response_end_task is not asyncio.current_task()
@@ -648,55 +770,75 @@ class OpenAILiveLLMService(LLMService[Any]):
 
     async def process_response_event(self, event: ResponseEvent) -> None:
         payload = event.event
-        if payload.get("type") == "response.created":
-            response = payload.get("response")
-            if isinstance(response, dict) and isinstance(response.get("id"), str):
-                self._active_responses[event.delegation_id] = response["id"]
+        event_type = payload.get("type")
+        delegation_id = event.delegation_id
+        if event_type == "session.delegation.created":
+            if delegation_id is not None:
+                self._delegation_turns.setdefault(delegation_id, self._turn_id)
+            logger.info("OpenAI Live delegation created: {}", delegation_id)
             return
-        response_id = self._active_responses.get(event.delegation_id)
-        if payload.get("type") in {"response.completed", "response.failed", "response.incomplete"}:
-            response = payload.get("response")
-            if not isinstance(response, dict) or not isinstance(response.get("id"), str):
+        if event_type in {
+            "response.created",
+            "response.completed",
+            "response.failed",
+            "response.incomplete",
+        }:
+            snapshot = payload.get("response")
+            if not isinstance(snapshot, dict) or not isinstance(snapshot.get("id"), str):
                 return
-            response_id = response["id"]
-            self._active_responses.pop(event.delegation_id, None)
-            if payload["type"] != "response.completed":
-                self._finished_responses.discard(response_id)
-                self._responses_needing_reply.discard(response_id)
-                self._interrupted_responses.discard(response_id)
-                self._response_calls.pop(response_id, None)
-                self._pending_calls = {
-                    call: owner
-                    for call, owner in self._pending_calls.items()
-                    if owner != response_id
-                }
-                await self.finish_pending_response()
-                await self.push_error("OpenAI Live delegated response failed")
+            response_id = snapshot["id"]
+            response = self._responses.get(response_id)
+            if event_type == "response.created":
+                if response is None:
+                    turn_id = (
+                        self._delegation_turns.setdefault(delegation_id, self._turn_id)
+                        if delegation_id is not None
+                        else self._turn_id
+                    )
+                    self._active_responses[delegation_id] = response_id
+                    self._responses[response_id] = LiveDelegatedResponse(
+                        turn_id=turn_id, delegation_id=delegation_id
+                    )
                 return
-            if response_id in self._response_calls:
-                self._finished_responses.add(response_id)
+            if response is None:
+                if event_type != "response.completed":
+                    await self.push_error("OpenAI Live delegated response failed")
+                return
+            if event_type == "response.completed" and response.has_tools:
+                if self._active_responses.get(response.delegation_id) == response_id:
+                    self._active_responses.pop(response.delegation_id)
+                response.is_completed = True
                 await self.continue_response(response_id)
+                return
+            failed = event_type != "response.completed"
+            await self.retire_response(response_id, failed=failed)
+            if failed:
+                await self.push_error("OpenAI Live delegated response failed")
             return
-        if payload.get("type") != "response.output_item.done":
+        if event_type != "response.output_item.done":
             return
         item = payload.get("item")
         if not isinstance(item, dict) or item.get("type") != "function_call":
             return
         call_id, name, arguments = item.get("call_id"), item.get("name"), item.get("arguments")
+        if isinstance(call_id, str) and call_id in self._delegations:
+            return
+        response_id = payload.get("response_id", self._active_responses.get(delegation_id))
         if (
             not isinstance(call_id, str)
             or not isinstance(name, str)
             or not isinstance(arguments, str)
-            or response_id is None
+            or not isinstance(response_id, str)
+            or response_id not in self._responses
         ):
             raise ValueError(
                 "Live function call requires a response and string call_id, name and arguments"
             )
-        if call_id in self._delegations:
-            return
         self._delegations.append(call_id)
         self._pending_calls[call_id] = response_id
-        self._response_calls.setdefault(response_id, set()).add(call_id)
+        response = self._responses[response_id]
+        response.has_tools = True
+        response.pending_calls.add(call_id)
         try:
             parsed = json.loads(arguments)
             if not isinstance(parsed, dict):
@@ -722,56 +864,102 @@ class OpenAILiveLLMService(LLMService[Any]):
             ]
         )
 
+    async def retire_response(self, response_id: str, *, failed: bool) -> None:
+        response = self._responses.pop(response_id, None)
+        if response is None:
+            return
+        delegation_id = response.delegation_id
+        if self._active_responses.get(delegation_id) == response_id:
+            self._active_responses.pop(delegation_id)
+        if delegation_id is not None and delegation_id not in self._active_responses:
+            self._delegation_turns.pop(delegation_id, None)
+        for call_id in response.pending_calls:
+            self._pending_calls.pop(call_id, None)
+        if (
+            failed
+            and response.turn_id == self._turn_id
+            and not self.has_pending_tools(response.turn_id)
+        ):
+            await self.finish_pending_response(self._pending_response)
+
     async def send_delegation_result(self, frame: FunctionCallResultFrame) -> None:
         connection = self._connection
-        if connection is None or frame.tool_call_id not in self._pending_calls:
+        call_id = frame.tool_call_id
+        response_id = self._pending_calls.get(call_id)
+        if connection is None or response_id is None or call_id in self._sending_calls:
             return
         if frame.properties is not None and not frame.properties.is_final:
             return
-        response_id = self._pending_calls[frame.tool_call_id]
-        await connection.send(
-            {
-                "type": "response.item.create",
-                "item": {
-                    "type": "function_call_output",
-                    "call_id": frame.tool_call_id,
-                    "output": json.dumps(frame.result, ensure_ascii=False),
-                },
-            }
-        )
-        if self._pending_calls.pop(frame.tool_call_id, None) is None:
+        self._sending_calls.add(call_id)
+        try:
+            await connection.send(
+                {
+                    "type": "response.item.create",
+                    "item": {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": json.dumps(frame.result, ensure_ascii=False),
+                    },
+                }
+            )
+        except (
+            asyncio.CancelledError,
+            OpenAIError,
+            ConnectionClosed,
+            OSError,
+            TypeError,
+            ValueError,
+        ) as error:
+            # A missing output prevents this response from ever reaching continuation.
+            response = self._responses.get(response_id)
+            await self.retire_response(response_id, failed=True)
+            if (
+                response is not None
+                and response.turn_id == self._turn_id
+                and not isinstance(error, asyncio.CancelledError)
+            ):
+                await self.push_error("OpenAI Live response continuation failed", exception=error)
+            raise
+        finally:
+            self._sending_calls.remove(call_id)
+        if self._pending_calls.pop(call_id, None) is None:
             return
+        response = self._responses[response_id]
         if frame.properties is None or frame.properties.run_llm is not False:
-            self._responses_needing_reply.add(response_id)
-        self._response_calls[response_id].remove(frame.tool_call_id)
+            response.should_reply = True
+        response.pending_calls.remove(call_id)
         await self.continue_response(response_id)
 
     async def continue_response(self, response_id: str) -> None:
-        if response_id not in self._finished_responses or self._response_calls[response_id]:
+        response = self._responses[response_id]
+        if not response.is_completed or response.pending_calls:
             return
         connection = self._connection
         assert connection is not None
-        should_continue = (
-            response_id in self._responses_needing_reply
-            and response_id not in self._interrupted_responses
-        )
-        self._responses_needing_reply.discard(response_id)
-        self._interrupted_responses.discard(response_id)
-        self._finished_responses.remove(response_id)
-        self._response_calls.pop(response_id)
-        if not should_continue:
-            await self.finish_pending_response()
-            return
-        await self.expect_pending_response(tool_continuation=True)
+        self._responses.pop(response_id)
+        wait = None
+        if response.turn_id == self._turn_id:
+            if response.should_reply and not response.is_interrupted:
+                wait = await self.expect_pending_response(tool_continuation=True)
+            elif not self.has_pending_tools(response.turn_id):
+                await self.finish_pending_response(self._pending_response)
+        # Live delegates no further request until this one is continued, even without a reply.
         try:
             await connection.send({"type": "response.create"})
-        except (OpenAIError, ConnectionClosed, OSError, TimeoutError, ValueError):
-            await self.finish_pending_response()
+        except (OpenAIError, ConnectionClosed, OSError, TimeoutError, ValueError) as error:
+            await self.finish_pending_response(wait)
+            if response.turn_id == self._turn_id:
+                await self.push_error("OpenAI Live response continuation failed", exception=error)
             raise
+        self.start_response_timer(wait)
 
     async def finish_live_turns(self) -> None:
         self._input_turn_active = False
         self._input_transcript = ""
+        self._delegation_turns.clear()
+        self._active_responses.clear()
+        self._responses.clear()
+        self._pending_calls.clear()
         await self.cancel_transcript_timer()
         await self.finish_response()
 

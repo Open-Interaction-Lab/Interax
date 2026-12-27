@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import copy
 import functools
 import hashlib
 import html
@@ -13,16 +14,29 @@ import json
 import logging
 import math
 import operator
+import os
 import random
 import re
 import shutil
 import tempfile
+import threading
+import time
 from collections import Counter
 from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Annotated, Any, Literal, NamedTuple, cast
+from typing import Annotated, Any, Literal, NamedTuple, Protocol, cast
 
+from interax_live_lecture import canvas_guard as _canvas_guard
+from interax_live_lecture import canvas_layout_gate as _canvas_layout_gate
+from interax_live_lecture import themes as _themes
+from interax_live_lecture.material import DESIGN_CLOSES, DESIGN_OPENS, THEME_CLOSES, THEME_OPENS
+from interax_live_lecture.opening import (
+    OPENING_EXAMPLES,
+    SHORT_SUPPLEMENTS,
+    START_LESSON,
+    starts_with_marker,
+)
 from interax_live_lecture.page_commands import (
     DELETE_PAGES,
     DELETE_PAGES_EN,
@@ -30,6 +44,7 @@ from interax_live_lecture.page_commands import (
     page_number,
 )
 from interax_live_lecture.page_titles import INLINE_TITLE_MATH, plain_page_title
+from interax_live_lecture.themes import ArtDirection, ThemeName, ThemeSpec
 from pydantic import (
     AliasChoices,
     BaseModel,
@@ -41,7 +56,17 @@ from pydantic import (
     model_validator,
 )
 
-from interax_work import PlanProposal, RenderboardOperation, StatusDocument, TaskContext
+from interax_work import (
+    ModelSettings,
+    PlanProposal,
+    RenderboardItem,
+    RenderboardOperation,
+    SessionAgent,
+    StatusDocument,
+    TaskContext,
+    TextEdit,
+    TextPatch,
+)
 from interax_work.skill_runtime import SkillExample
 from interax_work.skills import load_skill
 from interax_work.streaming import EventEmitter, StreamingEvent, UpstreamExecutor
@@ -49,19 +74,58 @@ from interax_work.workflows import StreamingWorkflow, Workflow, WorkflowContext
 
 logger = logging.getLogger(__name__)
 
+
+class _WorkerTextPatch(TextPatch):
+    """Exact-edit patch permitting empty edits, matching UpstreamExecutor's update_item contract."""
+
+    edits: tuple[TextEdit, ...]
+
+
+class _PlanItemLike(Protocol):
+    id: str
+    kind: str
+    instruction: str
+    pageid: int | None
+    attempts: int
+    max_attempts: int
+    timeout_seconds: float
+    renderboard_operation: RenderboardOperation | None
+
+
 SLIDE_KIND = "slide"
 FIGURE_KIND = "figure"
 DEMO_KIND = "demo"
+CANVAS_KIND = "canvas"
 SLIDE_ITEM = "slide"
 FIGURE_ITEM = "figure"
 DEMO_ITEM = "demo"
+CANVAS_ITEM = "canvas"
 CUE_TOPIC = "lecture:cue"
+
+# Tiered canvas worker output budgets and per-item execution timeouts.
+CANVAS_STANDARD_MAX_TOKENS = 8192
+CANVAS_INTERACTIVE_MAX_TOKENS = 16384
+CANVAS_STANDARD_TIMEOUT_SECONDS = 35.0
+CANVAS_INTERACTIVE_TIMEOUT_SECONDS = 60.0
+# Heavy canvas concurrency cap via 4-lane depends_on chains so slides never starve.
+HEAVY_VISUAL_LANES = 4
+# StreamingWorkflow sorts ready candidates by -item.priority (larger number runs earlier).
+SLIDE_PRIORITY_BASE = 200
+SLIDE_PRIORITY_MIN = 100
+SCENE_PRIORITY_BASE = 95
+DELETE_VISUAL_PRIORITY = 95
+URGENT_VISUAL_PRIORITY = 80
+EARLY_VISUAL_PRIORITY_BASE = 70
+LATE_VISUAL_PRIORITY_BASE = 50
 
 _SLOTS = load_skill(Path(__file__).resolve().parent).visual.layout
 # Markup and URLs cannot be read aloud. A lone operator can: a lesson on pointers says "*p".
 _UNSPEAKABLE = re.compile(r"\*\*|__|`|^\s*#|</?[a-z][^>]*>|\$|https?://", re.IGNORECASE)
 _SCRIPT = re.compile(
     r'<script type="application/json" id="lecture-script">(.*?)</script>', re.DOTALL
+)
+_SOURCE = re.compile(
+    r'<script type="application/json" id="lecture-source">(.*?)</script>', re.DOTALL
 )
 
 _JSON_ATE = {"\x08": "\\b", "\t": "\\t", "\n": "\\n", "\x0c": "\\f", "\r": "\\r"}
@@ -122,6 +186,11 @@ Layout = Literal[
     "circuit",
     "lens",
     "light",
+    "cards",
+    "timeline",
+    "callout",
+    "split",
+    "canvas",
 ]
 
 # The catalogue of layouts: what each page is made of, who makes each part and where it goes.
@@ -149,20 +218,64 @@ line is one complete {"page":{...}} record in teaching order. The host renders e
 fields the moment its line is complete and starts on it while you keep planning, so never write
 HTML, bounds, ids or file paths.
 
-The learner record says who you are teaching and fixes the style of the whole lecture:
+The learner record says who you are teaching and invents a compact bespoke visual `art_direction`
+for the whole lecture (different topics MUST choose genuinely different mode, palette, typography,
+and motif — never stamp every topic with the same blue grid):
 {"learner":{"audience": their age or grade, "known": what they already know about the topic,
 "style": "popular" | "framework" | "theory", "gaps": [prerequisites they lack and the lecture
-must cover first]}}
-Choose the style from the learner as the Skill describes, not from the topic.
+must cover first], "art_direction": {"name": short evocative topic-specific theme name (e.g.
+"深海生物发光图鉴", "梯度地形等高线实验室", "丝路敦煌暖金卷轴", "量子干涉霓虹暗房"),
+"mode": "light" | "dark", "bg": "#rrggbb", "accent": "#rrggbb",
+"palette": [2-3 "#rrggbb" visual accents], "typography": "serif" | "sans" | "rounded" | "mono",
+"motif": short surface/decoration cue, "mood": one terse phrase (<= 25 chars) on atmosphere}}}
+Keep `learner.art_direction` compact so Page 1 starts immediately: emit ONLY the core
+non-derivable fields above (`name`, `mode`, `bg`, `accent`, `palette` with 2-3 colors,
+`typography`, `motif`, and a terse `mood` <= 25 chars), and OMIT `surface`, `ink`, and `muted`
+(the host auto-derives WCAG AA contrast tokens from `mode` + `bg` + `accent`).
+Choose `style` from the learner as the Skill describes, not from the topic. You have full creative
+freedom to invent `art_direction` (`mode`, `bg`, `accent`, `palette`, `typography`, `motif`,
+`mood`) to fit THIS topic and learner — do NOT use a rigid subject-to-color lookup table, and do
+NOT default every lecture to a dark-blue tech grid or warm beige graph paper. Pick whatever light
+or dark polarity, palette, typography, and surface feel authentically brings this topic to life
+(Swiss poster, daylight editorial, sunlit botanical, gallery print, tactile studio, chalkboard,
+luminous lab, playful storybook, etc.). Only omit `art_direction` and set
+`"theme": "editorial" | "storybook" | "blueprint" | "studio" | "chalkboard"` when the learner
+explicitly asks for one of those named presets (such as "黑板风", "绘本风", "蓝图风", "极客风",
+"暖纸杂志"), or as a fallback.
 
-The first page is the latency path. Make it layout "title" with a short title, a sub line and one
-spoken sentence telling the learner what they will get. Emit it right after the learner record;
-do not outline first.
+The first two pages are the latency path. Make Page 1 strictly layout "title" (never attach
+canvas, figure, or demo) with a short title, a sub line and one spoken sentence telling the
+learner what they will get. Emit it right after the learner record; do not outline first. Prefer
+an instant host-rendered visual layout (`timeline`, `flow`, `compare`, `plot`, `cards`, or
+`callout`) on Page 2 so the opening roadmap or intuition renders cleanly in seconds with zero
+worker wait.
+
+Hybrid Visual-First page composition and layout variety:
+- **Host-rendered deterministic layouts form the crisp backbone (65%–80% of pages)**: every host
+  layout automatically inherits the course's bespoke `art_direction` and typesets math via LaTeX
+  (`ziamath`) with zero text collisions or missing subscripts. NEVER repeat the same layout on
+  adjacent pages — actively rotate `timeline`, `flow`, `compare`, `formula`, `derive`, `plot`,
+  `cards`, `callout`, `split` (with `figure` or `demo`), `steps`, `code`, `forces`, `circuit`,
+  `lens`, `light`, and `quiz` to match each page's teaching job.
+- **Selective high-impact `canvas` showcase (2–3 pages per lecture, ~20%–35% of pages)**: reserve
+  `layout: "canvas"` for the 2–3 most visually rewarding moments (typically from Page 3 onward) —
+  interactive parameter playgrounds (`interactive: true` with sliders/toggles) or bespoke animated
+  spatial scenes that no host layout can draw. Never use `canvas` on Page 1 (`title`), and avoid
+  using `canvas` for dense formula lists, proofs, or multi-station exam outlines (use `formula`,
+  `derive`, `timeline`, `compare`, `cards`).
+- Always include an early `quiz` on Page 4 (plus a second `quiz` ~2/3 through for `framework` /
+  `theory`), and vary consecutive layouts so the deck feels dynamic and well-paced.
 
 Page fields:
 - title: short page title, unique within the lecture. Re-emitting an existing title replaces that
   page; a new title adds a page after the last one.
 - layout: <<layouts>>.
+- art_direction: optional per-page bespoke visual override (same shape as `learner.art_direction`,
+  alias `design`). Omit on normal pages to inherit the course's art direction.
+- theme: optional "editorial" | "storybook" | "blueprint" | "studio" | "chalkboard". Omit on normal
+  pages to inherit the course visual; set only when the learner explicitly asks to switch to a
+  named preset mid-lecture (e.g. "用黑板风补一页"; never rewrite already-taught pages just to
+  change their style).
 - say: what the voice says when the page appears. Required on a title page, optional elsewhere.
 - sub: one supporting line under the title, for title and figure pages.
 - points: for points and steps pages, two to five objects {"text", "say"}. One point is one
@@ -170,6 +283,31 @@ Page fields:
   of the page; the right half is for something to look at, which the stage note below tells
   you how to write. A page that leaves it empty is a page the learner only listens to.
 - left, right: for compare pages, each {"title", "items": [phrases], "say"}.
+- cards: for cards pages, two to four objects {"title", "body", "tag" (optional), "say"}, laid out
+  as a 2-column, 3-column or 2x2 grid; one card is one reveal step.
+- timeline: for timeline pages, events holds three to six objects {"label", "title", "detail",
+  "say"}, shown on a horizontal axis (3-4) or compact 2-column axis (5-6); one event is one step.
+- callout: for callout pages, {"kicker" (optional), "headline", "detail" (optional), "say"} as a
+  focal statement (step 1), optionally backed by up to three short points underneath.
+- split: for split pages, {"side": "left" or "right", "heading" (optional), "items" (1-5 phrases,
+  optional), "quote" (optional), "say"} paired with one to four points on the opposite side; an
+  optional figure may replace the text panel on the chosen side.
+- canvas: for canvas pages (never on a title page), {"brief": what the 1280x720 full-page visual
+  shows and how it aligns with the spoken steps, "interactive": true or false (optional),
+  "sketch": optional compact host-rendered first-frame teaching diagram} paired with one to five
+  points (or a page-level say) that also drive the same-theme first-frame / fallback slide.
+  On key showcase `canvas` pages, include a compact `sketch` so the host renders an instant themed
+  SVG teaching diagram while the z=1 bespoke canvas upgrades asynchronously (and if the worker
+  degrades, the `sketch` first frame stands as a clear static visual fallback): {"kind": "regions"
+  (nested/overlapping sets or sample spaces such as 100->30) | "nodes" (concepts, circuits, or
+  causal chains with directed edges) | "bars" (proportional scale or prior->posterior comparison),
+  "items": 2-6 {"label", "value" (optional), "sub" (optional), "step" (optional 1..N), "group"
+  (optional), "tone" (optional "accent"|"series-1".."series-4")}, "links": optional [{"from": 0,
+  "to": 1, "label" (optional)}] for "nodes", "caption": optional short note}.
+  Keep spoken `say` and `points[].say` centered on explaining the core concept and phenomenon
+  itself — even when `"interactive": true`, treat any invitation to drag or click controls as an
+  optional brief closing remark rather than a hard opening dependency, so narration stays coherent
+  if the page falls back to the static slide.
 - formula: {"tex" or "text", "say": the formula read aloud in words}. Write tex (LaTeX) for
   anything with fractions, roots, sums, limits or stacked scripts; text holds one plain line of
   Unicode symbols.
@@ -303,18 +441,55 @@ RECORD_SCHEMA: dict[str, Any] = {
             "known": "<what they already know>",
             "style": "popular | framework | theory",
             "gaps": ["<a prerequisite to cover first>"],
+            "art_direction": {
+                "name": "<short evocative topic-specific theme name>",
+                "mode": "light | dark",
+                "bg": "#rrggbb",
+                "accent": "#rrggbb",
+                "palette": ["#rrggbb", "#rrggbb"],
+                "typography": "serif | sans | rounded | mono",
+                "motif": "<short surface/decoration cue>",
+                "mood": "<terse atmosphere phrase, <= 25 chars>",
+            },
+            "theme": (
+                "<optional preset ONLY when learner explicitly asks: "
+                "editorial | storybook | blueprint | studio | chalkboard>"
+            ),
         }
     },
     "page_record": {
         "page": {
             "title": "<short page title>",
-            "layout": "points",
+            "layout": (
+                "<best-fit layout: timeline | flow | compare | formula | derive | plot | cards | "
+                "callout | split | steps | points | canvas (2-3 hero/interactive showcase pages)>"
+            ),
+            "sub": "<optional supporting subtitle>",
+            "theme": (
+                "<optional preset override ONLY if learner asks to switch: "
+                "editorial | storybook | blueprint | studio | chalkboard>"
+            ),
+            "art_direction": "<optional per-page custom art_direction override>",
             "say": "<spoken when the page appears>",
+            "canvas": {
+                "brief": (
+                    "<ONLY when layout is canvas: concrete visual metaphor, regions, "
+                    "labels, and step choreography>"
+                ),
+                "interactive": False,
+                "sketch": {
+                    "kind": "regions | nodes | bars (optional first-frame diagram)",
+                    "items": [
+                        {"label": "<element 1>", "value": "<optional metric>", "step": 1},
+                        {"label": "<element 2>", "value": "<optional metric>", "step": 2},
+                    ],
+                    "caption": "<optional short caption>",
+                },
+            },
             "points": [
-                {"text": "<phrase on screen>", "say": "<one or two spoken sentences>"},
-                {"text": "<phrase on screen>", "say": "<one or two spoken sentences>"},
+                {"text": "<concise step 1 cue>", "say": "<one or two spoken sentences>"},
+                {"text": "<concise step 2 cue>", "say": "<one or two spoken sentences>"},
             ],
-            "figure": {"draw": "<optional: what the diagram shows>"},
         }
     },
     "title_page": {
@@ -492,8 +667,126 @@ RECORD_SCHEMA: dict[str, Any] = {
             ],
         }
     },
+    "cards_page": {
+        "page": {
+            "title": "<concepts or cases compared in cards>",
+            "layout": "cards",
+            "say": "<spoken when the page appears>",
+            "cards": [
+                {
+                    "tag": "<optional short badge>",
+                    "title": "<card heading>",
+                    "body": "<concise explanation on the card>",
+                    "say": "<spoken when this card appears>",
+                },
+                {
+                    "tag": "<optional short badge>",
+                    "title": "<card heading>",
+                    "body": "<concise explanation on the card>",
+                    "say": "<spoken when this card appears>",
+                },
+            ],
+        }
+    },
+    "timeline_page": {
+        "page": {
+            "title": "<evolution or sequence shown>",
+            "layout": "timeline",
+            "say": "<spoken when the page appears>",
+            "events": [
+                {
+                    "label": "<year, phase or milestone tag>",
+                    "title": "<short event heading>",
+                    "detail": "<what happened or changed>",
+                    "say": "<spoken when this milestone appears>",
+                },
+                {
+                    "label": "<next phase>",
+                    "title": "<short event heading>",
+                    "detail": "<what happened or changed>",
+                    "say": "<spoken when this milestone appears>",
+                },
+                {
+                    "label": "<third phase>",
+                    "title": "<short event heading>",
+                    "detail": "<what happened or changed>",
+                    "say": "<spoken when this milestone appears>",
+                },
+            ],
+        }
+    },
+    "callout_page": {
+        "page": {
+            "title": "<key takeaway or question>",
+            "layout": "callout",
+            "say": "<spoken when the page appears>",
+            "callout": {
+                "kicker": "<optional short eyebrow label>",
+                "headline": "<focal takeaway, striking figure or hook>",
+                "detail": "<optional concise elaboration>",
+                "say": "<spoken when the headline appears>",
+            },
+            "points": [
+                {"text": "<optional support point>", "say": "<spoken with this support>"},
+            ],
+        }
+    },
+    "split_page": {
+        "page": {
+            "title": "<paired focal panel and points>",
+            "layout": "split",
+            "say": "<spoken when the page appears>",
+            "points": [
+                {"text": "<first interpretation point>", "say": "<spoken for point 1>"},
+                {"text": "<second interpretation point>", "say": "<spoken for point 2>"},
+            ],
+            "split": {
+                "side": "right",
+                "heading": "<optional panel heading>",
+                "quote": "<optional key excerpt or focal rule>",
+                "items": ["<optional detail 1>", "<optional detail 2>"],
+                "say": "<spoken when focusing on this panel>",
+            },
+        }
+    },
+    "canvas_page": {
+        "page": {
+            "title": "<full-page visual canvas title>",
+            "layout": "canvas",
+            "sub": "<optional supporting subtitle>",
+            "say": "<spoken when the page appears>",
+            "canvas": {
+                "brief": "<what the 1280x720 canvas illustrates and reveals step by step>",
+                "interactive": False,
+                "sketch": {
+                    "kind": "regions | nodes | bars (optional; include on Page 2 & key pages)",
+                    "items": [
+                        {"label": "<element 1>", "value": "<optional metric>", "step": 1},
+                        {"label": "<element 2>", "value": "<optional metric>", "step": 2},
+                    ],
+                    "caption": "<optional short caption>",
+                },
+            },
+            "points": [
+                {"text": "<step 1 cue and fallback point>", "say": "<spoken for step 1>"},
+                {"text": "<step 2 cue and fallback point>", "say": "<spoken for step 2>"},
+            ],
+        }
+    },
 }
 
+OPENING_EXAMPLE = (
+    "Prepare one private example for this topic while the learner is being asked about their "
+    "background. Write one content page with a complete spoken script. Use an everyday example "
+    "that assumes no particular age, grade or prior knowledge. Do not write a learner record, "
+    "question, title page, second page or conclusion."
+)
+FORMAL_OPENING = (
+    "Teach the complete lecture now, starting with a title page. The voice tutor has handled "
+    "clarification. Do not ask the learner anything else. Use the actual age or grade and prior "
+    "knowledge in the request; leave unknown details unspecified. Emit the learner record "
+    "followed by lesson pages."
+)
 SHORT_SUPPLEMENT = (
     "Prepare an independent supplement of one or two pages for an ongoing lesson. "
     "Use the audience in the request, or assume a curious adult without background. "
@@ -519,11 +812,21 @@ MEET_THE_LEARNER = (
 )
 TEACH_NOW = (
     "You asked the learner: {question}\nTheir reply is this request. The topic to teach is: "
-    "{topic}\nDo not ask anything more. Where the reply leaves something open, assume a curious "
-    "adult without background. Emit the learner record and teach the complete lecture now, "
+    "{topic}\nDo not ask anything more. Leave unanswered details unspecified. "
+    "Emit the learner record and teach the complete lecture now, "
     "starting with the title page."
 )
 THE_LEARNER = " The learner: {audience}; already knows: {known}; style: {style}."
+THE_THEME = (
+    " Active theme: {theme}. Keep this theme across pages unless the learner asks to switch "
+    "styles, in which case set `theme` only on the revised or newly added pages."
+)
+THE_ART_DIRECTION = (
+    " Active custom art direction: {name} ({mode} mode, typography: {typography}; "
+    "mood: {mood}; palette: {palette}). Keep this custom art direction across pages unless "
+    "the learner explicitly asks to switch styles, in which case set `theme` or `art_direction` "
+    "only on the revised or newly added pages."
+)
 FOLLOW_UP = (
     "The learner interrupted the lecture with a question or asked for something more on the "
     "board. The lecture is waiting for them, so be brief: add one or two new pages, three at "
@@ -600,10 +903,9 @@ REVISION = (
 FIGURE_BRIEF = (
     "Draw this teaching figure: {draw}\n"
     "Return one self-contained inline SVG that fills the {width}x{height} viewport with "
-    'viewBox="0 0 {width} {height}". Begin with a full-size rounded rectangle filled #254a3d so '
-    "the figure covers its slot: it is drawn on a blackboard. Use chalk white #f2eee0 for lines "
-    "and text, chalk yellow #f6d66b for emphasis, and the chalk colours #9bd0ff, #a5e39a and "
-    "#ff9f8e to tell parts apart; fill shapes with those colours at low opacity, never white. "
+    'viewBox="0 0 {width} {height}". Begin with a full-size rounded rectangle filled with the '
+    "active theme's card surface so the figure covers its slot cleanly.\n"
+    "{theme_brief}\n"
     "Label every part in the language of the description with text of at "
     "least 22 px, inside the viewport and clear of other labels. A short CSS animation is welcome "
     "when it shows the idea, such as a stroke being drawn or a part moving into place; it ends "
@@ -617,16 +919,68 @@ DEMO_BRIEF = (
     "Return one self-contained HTML fragment: a root <div>, one <style> and one <script>, with "
     "no markdown fences and no <html>, <head> or <body> tags. It fills exactly {width}x{height} "
     "px with no scrolling: give the root that fixed size and lay its children out inside it.\n"
-    "Look: a blackboard. Background #254a3d, chalk white #f2eee0 for text and lines, chalk "
-    "yellow #f6d66b for emphasis, the chalk colours #9bd0ff, #a5e39a and #ff9f8e for parts, "
-    "used at low opacity as fills; controls are dark with light text; every label in the "
-    "language of the description at 18 px or larger.\n"
+    "{theme_brief}\n"
+    "Label every control and readout in the language of the description at 18 px or larger.\n"
     "Behaviour: plain JavaScript with Canvas 2D or inline SVG; no external scripts, fonts, "
     "images or network. The learner changes something with sliders, buttons or dragging and sees "
     "the effect at once; show the current values of the quantities that matter, with units. "
     "Compute the mathematics or physics from its formulas. It starts in a sensible state that "
     "already shows the phenomenon. Declare each variable once and keep the script under 8000 "
     "characters."
+)
+CANVAS_BRIEF = (
+    "Craft a studio-grade, bespoke {width}x{height} visual teaching slide for page: "
+    "{title}{subtitle}\n"
+    "Visual brief: {brief}\n"
+    "{theme_brief}\n"
+    "Injected :root CSS tokens: {theme_tokens}\n"
+    "{step_cues}\n"
+    "Visual-first craft rule: treat this as a handcrafted keynote visual slide or interactive "
+    "explanatory diagram — at least 60% of the {width}x{height} canvas MUST be bespoke visual "
+    "storytelling (rich custom inline SVG illustrations/diagrams, live <canvas> simulations, "
+    "geometric or spatial metaphors, annotated charts, visual timelines, or purposeful CSS/SVG "
+    "animations). NEVER build plain bullet-point lists, walls of prose, or generic rectangular "
+    "card stacks! Honor the course's bespoke art direction (mood, surface materiality, motif, "
+    "typography, and injected CSS variables) so the slide feels unmistakably tailored to this "
+    "topic while staying cohesive across the deck.\n"
+    "Format & layout discipline: return one complete self-contained HTML/CSS/SVG/Canvas fragment "
+    "(never a JSON patch, no markdown fences, and no <!doctype>, <html>, <head> or <body> tags). "
+    "Fill the {width}x{height} viewport cleanly with generous whitespace, zero scrollbars, crisp "
+    "visual hierarchy (titles 34-44 px, legible labels >= 15 px in the lecture language), "
+    "{length_budget} Structure the root container with CSS Grid or Flex (non-overlapping tracks "
+    "for header, main visual stage, optional side panel, and legend/controls) — NEVER overlay "
+    "position:absolute floating cards, sidebars, or corner badges on top of a full-screen <svg>, "
+    "and NEVER hardcode tight fixed pixel heights on text cards where copy can spill or clip. "
+    "Keep each inline <svg> scoped inside its own Grid/Flex cell with a tight viewBox and ample "
+    "node spacing so pills, cards, or captions never overlap diagrams or each other, keep the "
+    "page header crisp and visible on every step, and do NOT invent unsolicited assumption "
+    "badges unless explicitly requested by the brief.\n"
+    "Step reveal & animation contract: keep step 0 (title and opening visual framing) visible on "
+    'entry. Bind step-synced highlights, reveals, or motions with data-step="1" .. '
+    'data-step="{last_step}" (optionally add data-reveal="dim" to soften upcoming visual regions '
+    "instead of hiding them), OR define window.__lectureCue = (step, cue) => {{ ... }} for custom "
+    "SVG/Canvas transitions. NEVER call window.addEventListener('message', ...), assign "
+    "window.onmessage, or attach a MutationObserver that mutates data-step itself — the host owns "
+    "lecture:cue message dispatch and calls [data-step] or window.__lectureCue(step, cue) "
+    "directly. If there are no numbered sub-steps, keep the entire visual visible.\n"
+    "SVG & overlay safety rules: (1) whenever an SVG element is positioned with "
+    'transform="translate(...)", keep the positioning transform on an outer <g> and apply CSS '
+    "opacity/translate animations ONLY to an inner child <g> — NEVER put CSS transform (such as "
+    "transform: translateY(0)) on a positioned <g>, because CSS transform overrides SVG "
+    "transform and collapses elements onto (0, 0); (2) never cover the viewport with a z-index > 0 "
+    "element that has an opaque background (decorative borders/frames must use "
+    "background: transparent or stay at z-index <= 0 behind content); (3) inside <svg> (outside "
+    "<foreignObject>), NEVER use HTML tags like <span>, <b>, <i>, <em>, <sub>, <sup>, <br>, "
+    "<div>, or <p> — HTML5 immediately closes </svg> on them and breaks the graphic; use <tspan> "
+    "for inline styling or subscripts/superscripts instead; (4) avoid rare Unicode subscript "
+    "characters (like ₁₂ᵢ) or raw LaTeX syntax (like \\(...\\) or $...$, since no MathJax/KaTeX "
+    "is loaded) — render math with clean HTML <sub>/<sup> or SVG <tspan>; (5) never let an SVG "
+    "<text> inherit fill: none from a parent <g> or write duplicate conflicting fill rules.\n"
+    "Offline contract: zero external URLs, CDNs, fonts, or network calls. Do not use http://, "
+    "https://, or // in src, href, srcset, url(...), @import, fetch(), XMLHttpRequest, WebSocket, "
+    "EventSource, navigator.sendBeacon, or external module imports; use inline SVG, CSS, Canvas "
+    "2D, and data: URIs only.\n"
+    "{interaction_guidance}"
 )
 # Added by the host before a worker's demo: say so when its script stops, instead of leaving a
 # blank panel. It stands first so that a script that stops on its first line is heard too.
@@ -636,7 +990,9 @@ _DEMO_GUARD = (
     'const note=document.createElement("div");note.id="demo-stopped";'
     'note.textContent="__STOPPED__";'
     'note.style.cssText="position:fixed;left:12px;bottom:10px;padding:6px 12px;border-radius:10px;'
-    'background:#f6d66b;color:#1d3a30;font:16px sans-serif;z-index:9";document.body.append(note);};'
+    "background:var(--accent,#1e293b);color:var(--accent-ink,#f8fafc);"
+    'border:1px solid var(--line,rgba(148,163,184,.35));font:16px sans-serif;z-index:9";'
+    "document.body.append(note);};"
     'if(document.body)say();else addEventListener("DOMContentLoaded",say);});</script>'
 )
 # Added after it: shrink a panel that outgrew its slot.
@@ -653,8 +1009,10 @@ _DEMO_FIT = (
 )
 _ELEMENT_ID = re.compile(r"""\bid\s*=\s*["']([A-Za-z_$][\w$]*)["']""")
 _DEMO_NOTICE = (
-    '<div style="width:100%;height:100vh;display:grid;place-items:center;background:#254a3d;'
-    'color:#a8b9ad;font:22px sans-serif;border-radius:22px">'
+    '<div style="width:100%;height:100vh;display:grid;place-items:center;'
+    "background:var(--card,#f8fafc);color:var(--muted,#475569);"
+    "border:1.5px solid var(--line,rgba(15,23,42,.16));font:22px sans-serif;"
+    'border-radius:var(--radius-slot,16px)">'
     "{failed}</div>"
 )
 
@@ -954,12 +1312,13 @@ def _plain(value: str) -> str:
     return stripped
 
 
-def _reads_within(limit: int) -> Any:
+def _reads_within(limit: int, *, count_math: bool = False) -> Any:
     """A validator: what the learner reads stays short even when it carries formulas."""
 
     def check(value: str) -> str:
         text = _rich(value)
-        if len(_INLINE.sub("xxx", text)) > limit:
+        measured = _plain(text) if count_math else _INLINE.sub("xxx", text)
+        if len(measured) > limit:
             raise ValueError(f"on-screen text stays within {limit} characters; say the rest")
         return text
 
@@ -1001,6 +1360,8 @@ _STRINGS = {
         "lens_say": "把这几条光线画完，像的位置就确定了。",
         "figure": "图示",
         "demo": "演示",
+        "canvas": "画板",
+        "timeline": "时间轴",
         "drawing": "图示绘制中",
         "building": "演示生成中",
         "stopped": "这个演示中途出错了，可以让我重做一个。",
@@ -1079,6 +1440,8 @@ _STRINGS = {
         "lens_say": "These rays tell us where the image forms.",
         "figure": "Diagram",
         "demo": "Demo",
+        "canvas": "Canvas",
+        "timeline": "Timeline",
         "drawing": "Drawing diagram",
         "building": "Building demo",
         "stopped": "This demo stopped working. Ask me to rebuild it.",
@@ -1231,6 +1594,96 @@ class Column(_Spec):
     _say = field_validator("say")(_spoken)
 
 
+class Card(_Spec):
+    """One concept or case card in a multi-card grid page."""
+
+    title: str = Field(min_length=1, max_length=120)
+    body: str = Field(min_length=1, max_length=260)
+    tag: str | None = Field(default=None, max_length=40)
+    say: str = Field(min_length=2, max_length=300)
+
+    _title = field_validator("title")(_reads_within(28, count_math=True))
+    _body = field_validator("body")(_reads_within(90, count_math=True))
+    _say = field_validator("say")(_spoken)
+
+    @field_validator("tag")
+    @classmethod
+    def tag_is_short(cls, value: str | None) -> str | None:
+        return _reads_within(12, count_math=True)(value) if value else None
+
+
+class TimelineEvent(_Spec):
+    """One dated or phased milestone along a timeline page."""
+
+    label: str = Field(min_length=1, max_length=60)
+    title: str = Field(min_length=1, max_length=120)
+    detail: str = Field(min_length=1, max_length=220)
+    say: str = Field(min_length=2, max_length=300)
+
+    _label = field_validator("label")(_reads_within(16, count_math=True))
+    _title = field_validator("title")(_reads_within(28, count_math=True))
+    _detail = field_validator("detail")(_reads_within(72, count_math=True))
+    _say = field_validator("say")(_spoken)
+
+
+class Callout(_Spec):
+    """One focal statement, key figure or hook on a callout page."""
+
+    kicker: str | None = Field(default=None, max_length=60)
+    headline: str = Field(min_length=1, max_length=240)
+    detail: str | None = Field(default=None, max_length=320)
+    say: str = Field(min_length=2, max_length=300)
+
+    _headline = field_validator("headline")(_reads_within(80, count_math=True))
+    _say = field_validator("say")(_spoken)
+
+    @field_validator("kicker")
+    @classmethod
+    def kicker_is_short(cls, value: str | None) -> str | None:
+        return _reads_within(18, count_math=True)(value) if value else None
+
+    @field_validator("detail")
+    @classmethod
+    def detail_is_short(cls, value: str | None) -> str | None:
+        return _reads_within(120, count_math=True)(value) if value else None
+
+
+class SplitPanel(_Spec):
+    """Focused side panel (or figure-side metadata) paired with points on a split page."""
+
+    side: Literal["left", "right"] = "right"
+    heading: str | None = Field(default=None, max_length=120)
+    items: tuple[str, ...] | None = Field(default=None, min_length=1, max_length=5)
+    quote: str | None = Field(default=None, max_length=320)
+    say: str = Field(min_length=2, max_length=300)
+
+    _say = field_validator("say")(_spoken)
+
+    @field_validator("heading")
+    @classmethod
+    def heading_is_short(cls, value: str | None) -> str | None:
+        return _reads_within(28, count_math=True)(value) if value else None
+
+    @field_validator("quote")
+    @classmethod
+    def quote_is_short(cls, value: str | None) -> str | None:
+        return _reads_within(120, count_math=True)(value) if value else None
+
+    @field_validator("items")
+    @classmethod
+    def items_are_short(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if value is None:
+            return None
+        check = _reads_within(60, count_math=True)
+        cleaned: list[str] = []
+        for entry in value:
+            text = entry.strip()
+            if not text:
+                raise ValueError("split items cannot be empty")
+            cleaned.append(check(text))
+        return tuple(cleaned)
+
+
 class Formula(_Spec):
     text: str | None = Field(default=None, min_length=1, max_length=80)
     tex: str | None = Field(default=None, min_length=1, max_length=300)
@@ -1285,7 +1738,182 @@ class Lead(_Spec):
 
 
 class Figure(_Spec):
-    draw: str = Field(min_length=4, max_length=400)
+    draw: str = Field(min_length=4, max_length=800)
+
+
+SketchKind = Literal["regions", "nodes", "bars"]
+
+_SKETCH_KIND_ALIASES: dict[str, SketchKind] = {
+    "region": "regions",
+    "regions": "regions",
+    "sets": "regions",
+    "venn": "regions",
+    "layers": "regions",
+    "node": "nodes",
+    "nodes": "nodes",
+    "graph": "nodes",
+    "flow": "nodes",
+    "chain": "nodes",
+    "bar": "bars",
+    "bars": "bars",
+    "scale": "bars",
+    "meter": "bars",
+    "compare": "bars",
+}
+
+_SKETCH_TONE_ALIASES: dict[str, str] = {
+    "accent": "accent",
+    "primary": "accent",
+    "main": "accent",
+    "highlight": "accent",
+    "series-1": "series-1",
+    "series1": "series-1",
+    "1": "series-1",
+    "s1": "series-1",
+    "series-2": "series-2",
+    "series2": "series-2",
+    "2": "series-2",
+    "s2": "series-2",
+    "secondary": "series-2",
+    "series-3": "series-3",
+    "series3": "series-3",
+    "3": "series-3",
+    "s3": "series-3",
+    "series-4": "series-4",
+    "series4": "series-4",
+    "4": "series-4",
+    "s4": "series-4",
+    "ok": "ok",
+    "success": "ok",
+    "positive": "ok",
+    "warn": "warn",
+    "warning": "warn",
+    "err": "err",
+    "error": "err",
+    "danger": "err",
+}
+
+_SKETCH_TONE_VARS: dict[str, str] = {
+    "accent": "var(--accent)",
+    "series-1": "var(--series-1)",
+    "series-2": "var(--series-2)",
+    "series-3": "var(--series-3)",
+    "series-4": "var(--series-4)",
+    "ok": "var(--ok)",
+    "warn": "var(--warn)",
+    "err": "var(--err)",
+}
+
+
+def _normalize_sketch_tone(value: object) -> str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    key = str(value).strip().casefold().replace("_", "-")
+    return _SKETCH_TONE_ALIASES.get(key)
+
+
+class SketchItem(_Spec):
+    """One labeled visual element in a host-rendered canvas first-frame teaching diagram."""
+
+    label: str = Field(min_length=1, max_length=60)
+    value: str | None = Field(default=None, max_length=40)
+    sub: str | None = Field(default=None, max_length=80)
+    step: int | None = Field(default=None, ge=0, le=12)
+    group: str | None = Field(default=None, max_length=32)
+    tone: str | None = Field(default=None, max_length=24)
+
+    @field_validator("label", mode="before")
+    @classmethod
+    def clean_label(cls, value: Any) -> str:
+        if value is None or isinstance(value, bool):
+            return ""
+        return " ".join(str(value).split())[:60]
+
+    @field_validator("value", mode="before")
+    @classmethod
+    def clean_value(cls, value: Any) -> str | None:
+        if value is None or isinstance(value, bool):
+            return None
+        cleaned = " ".join(str(value).split())[:40]
+        return cleaned or None
+
+    @field_validator("sub", mode="before")
+    @classmethod
+    def clean_sub(cls, value: Any) -> str | None:
+        if value is None or isinstance(value, bool):
+            return None
+        cleaned = " ".join(str(value).split())[:80]
+        return cleaned or None
+
+    @field_validator("group", mode="before")
+    @classmethod
+    def clean_group(cls, value: Any) -> str | None:
+        if value is None or isinstance(value, bool):
+            return None
+        cleaned = " ".join(str(value).split())[:32]
+        return cleaned or None
+
+    @field_validator("tone", mode="before")
+    @classmethod
+    def clean_tone(cls, value: Any) -> str | None:
+        return _normalize_sketch_tone(value)
+
+
+class SketchLink(_Spec):
+    """One directed relationship edge in a nodes first-frame teaching sketch."""
+
+    source: int = Field(ge=0, validation_alias=AliasChoices("from", "source"))
+    target: int = Field(ge=0, validation_alias=AliasChoices("to", "target"))
+    label: str | None = Field(default=None, max_length=40)
+
+    @field_validator("label", mode="before")
+    @classmethod
+    def clean_label(cls, value: Any) -> str | None:
+        if value is None or isinstance(value, bool):
+            return None
+        cleaned = " ".join(str(value).split())[:40]
+        return cleaned or None
+
+
+class CanvasSketch(_Spec):
+    """Compact structured teaching diagram rendered instantly on the z=0 canvas slide."""
+
+    kind: SketchKind
+    items: tuple[SketchItem, ...] = Field(min_length=2, max_length=6)
+    links: tuple[SketchLink, ...] = Field(default=(), max_length=12)
+    caption: str | None = Field(default=None, max_length=100)
+
+    @field_validator("kind", mode="before")
+    @classmethod
+    def normalize_kind(cls, value: Any) -> str:
+        raw = str(value or "").strip().casefold()
+        return _SKETCH_KIND_ALIASES.get(raw, raw)
+
+    @field_validator("caption", mode="before")
+    @classmethod
+    def clean_caption(cls, value: Any) -> str | None:
+        if value is None or isinstance(value, bool):
+            return None
+        cleaned = " ".join(str(value).split())[:100]
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def links_target_valid_items(self) -> CanvasSketch:
+        count = len(self.items)
+        for link in self.links:
+            if not (0 <= link.source < count and 0 <= link.target < count):
+                raise ValueError(f"sketch link index out of range for {count} items")
+            if link.source == link.target:
+                raise ValueError("sketch link cannot connect an item to itself")
+        return self
+
+
+class CanvasSpec(_Spec):
+    """Full-page 1280x720 free-form visual canvas rendered by a worker over a fallback slide."""
+
+    brief: str = Field(min_length=10, max_length=800)
+    interactive: bool = False
+    sketch: CanvasSketch | None = None
 
 
 # A choice that refers to the others by where they stand.
@@ -1465,18 +2093,32 @@ _STYLES = {
 
 
 class Learner(_Spec):
-    """Who the lecture is for; it fixes the style of the whole lecture."""
+    """Who the lecture is for; it fixes the style and visual theme of the whole lecture."""
 
     audience: str = Field(default="", max_length=120)
     known: str = Field(default="", max_length=300)
     style: Literal["popular", "framework", "theory"] = "popular"
     gaps: tuple[str, ...] = Field(default=(), max_length=6)
+    theme: ThemeName | None = None
+    art_direction: ArtDirection | None = Field(
+        default=None, validation_alias=AliasChoices("art_direction", "design")
+    )
 
     @field_validator("style", mode="before")
     @classmethod
     def one_of_three(cls, value: Any) -> str:
         written = str(value).strip().casefold()
         return next((style for name, style in _STYLES.items() if name in written), "popular")
+
+    @field_validator("theme", mode="before")
+    @classmethod
+    def named_theme(cls, value: Any) -> ThemeName | None:
+        return _themes.normalize_theme(value)
+
+    @field_validator("art_direction", mode="before")
+    @classmethod
+    def custom_art_direction(cls, value: Any) -> ArtDirection | None:
+        return _themes.parse_art_direction(value)
 
 
 class ClipStep(BaseModel):
@@ -2240,14 +2882,20 @@ ANIMATE_BRIEF = (
     "CS.link(path, fromElement, toElement) to draw it from one element to the other, or "
     "CS.link(path) to hide it; it measures the elements, so it stays right however the scene "
     "is laid out.\n"
-    "Colours: the page is a dark green blackboard with chalk-white text. Use only the "
+    "Colours: match the active lecture theme injected into this page. Use only the "
     "theme's variables: var(--color-text), "
     "--color-text-soft, --color-surface, --color-surface-2, --color-border, --color-accent, "
     "--color-ok, --color-warn, --color-err, --color-mem, and their -soft backgrounds (as in "
-    "--color-accent-soft). Do not style .anim-card or .stage, and set no fixed heights on them.\n"
+    "--color-accent-soft). Never hardcode raw hex colours, do not style .anim-card or .stage, "
+    "and set no fixed heights on them. "
+    'When drawing a full-bleed SVG scene inside .stage, keep the <svg viewBox="0 0 W H"> in '
+    "normal flow (width: 100%; height: auto; display: block) instead of position: absolute with "
+    "height: 100%, because .stage has no fixed height. When toggling layer visibility with a class "
+    "(such as .is-on), hide layers with a class selector (.layer {{ opacity: 0 }} + .layer.is-on "
+    "{{ opacity: 1 }}), never an #id {{ opacity: 0 }} rule whose specificity overrides .is-on.\n"
     "The scene fits {width}x{height} px without scrolling with room left under it for a "
     "caption line, labels are in the language of the captions at 16 px or larger, and the "
-    "whole fragment stays under 9000 characters."
+    "whole fragment stays under 16000 characters."
 )
 # Ends the instruction of an animation made on the model of a ready-made clip.
 ADAPTS_MARK = "\nAdapts clip "
@@ -2298,8 +2946,9 @@ ON_SCENE = (
     " one small example the rules act on, and the closing summary shows the finished structure"
     " while each point marks the part it recalls. A quiz that asks about a picture carries that"
     " picture as its scene, drawn as it stands when the question is asked; a quiz never"
-    " speaks of a picture the page does not have. Only the title page, compare and code"
-    " pages and pages with a clip, a demo, a figure or a chart go without a scene. Before you"
+    " speaks of a picture the page does not have. Only the title, compare, cards, timeline,"
+    " callout, split, canvas and code pages and pages with a clip, a demo, a figure or a chart"
+    " go without a scene. Before you"
     " end a points or steps page, check that it has its scene: pages added in a follow-up, a"
     " page of pitfalls, the summary and a page of questions to think about need one as much as"
     " any other. A process whose"
@@ -2381,7 +3030,7 @@ _SCENE_STYLE = re.compile(r"<style>(.*?)</style>", re.DOTALL)
 class Demo(_Spec):
     """A live panel: built by a worker from build, a ready-made clip, or an animation made here."""
 
-    build: str | None = Field(default=None, min_length=6, max_length=500)
+    build: str | None = Field(default=None, min_length=6, max_length=800)
     clip: str | None = None
     animate: str | None = Field(default=None, min_length=6, max_length=500)
     beats: tuple[Beat, ...] = Field(default=(), max_length=8)
@@ -2918,9 +3567,14 @@ class PageSpec(_Spec):
     points: tuple[Point, ...] = Field(default=(), max_length=12)
     left: Column | None = None
     right: Column | None = None
+    cards: tuple[Card, ...] = Field(default=(), max_length=4)
+    events: tuple[TimelineEvent, ...] = Field(default=(), max_length=6)
+    callout: Callout | None = None
+    split: SplitPanel | None = None
     formula: Formula | None = None
     figure: Figure | None = None
     demo: Demo | None = None
+    canvas: CanvasSpec | None = None
     # A picture the host draws to the right of the points, changed by each of them in turn.
     scene: Scene | None = None
     lead: Lead | None = None
@@ -2936,6 +3590,20 @@ class PageSpec(_Spec):
     circuit: Circuit | None = None
     lens: Lens | None = None
     light: Light | None = None
+    theme: ThemeName | None = None
+    art_direction: ArtDirection | None = Field(
+        default=None, validation_alias=AliasChoices("art_direction", "design")
+    )
+
+    @field_validator("theme", mode="before")
+    @classmethod
+    def named_theme(cls, value: Any) -> ThemeName | None:
+        return _themes.normalize_theme(value)
+
+    @field_validator("art_direction", mode="before")
+    @classmethod
+    def custom_art_direction(cls, value: Any) -> ArtDirection | None:
+        return _themes.parse_art_direction(value)
 
     @property
     def locale(self) -> str:
@@ -2959,14 +3627,124 @@ class PageSpec(_Spec):
                 or self.formula
                 or self.figure
                 or self.demo
+                or self.canvas
                 or self.lead
                 or self.lines
+                or self.cards
+                or self.events
+                or self.callout
+                or self.split
             ):
                 raise ValueError("a title page holds only title, sub and say")
+        if layout == "canvas":
+            if self.canvas is None:
+                raise ValueError("a canvas page needs canvas with brief")
+            if (
+                self.left
+                or self.right
+                or self.formula
+                or self.figure
+                or self.demo
+                or self.scene
+                or self.lead
+                or self.lines
+                or self.cards
+                or self.events
+                or self.callout
+                or self.split
+                or self.quiz
+                or self.code
+                or self.steps
+                or any(getattr(self, chart) is not None for chart in _DRAWN)
+            ):
+                raise ValueError(
+                    "a canvas page holds canvas, optional sub/say and up to five points"
+                )
+        elif self.canvas is not None:
+            raise ValueError("canvas belongs to a canvas page")
         if layout in {"points", "steps"} and not self.points:
             raise ValueError(f"a {layout} page needs points: objects with text and say")
         if layout == "compare" and (self.left is None or self.right is None):
             raise ValueError("a compare page needs left and right columns")
+        if layout == "cards":
+            if not (2 <= len(self.cards) <= 4):
+                raise ValueError("a cards page needs two to four cards")
+            if (
+                self.points
+                or self.left
+                or self.right
+                or self.formula
+                or self.figure
+                or self.demo
+                or self.lead
+                or self.lines
+                or self.events
+                or self.callout
+                or self.split
+            ):
+                raise ValueError("a cards page holds only two to four cards")
+        elif self.cards:
+            raise ValueError("cards belong to a cards page")
+        if layout == "timeline":
+            if not (3 <= len(self.events) <= 6):
+                raise ValueError("a timeline page needs three to six events")
+            if (
+                self.points
+                or self.left
+                or self.right
+                or self.formula
+                or self.figure
+                or self.demo
+                or self.lead
+                or self.lines
+                or self.cards
+                or self.callout
+                or self.split
+            ):
+                raise ValueError("a timeline page holds only three to six events")
+        elif self.events:
+            raise ValueError("events belong to a timeline page")
+        if layout == "callout":
+            if self.callout is None:
+                raise ValueError("a callout page needs callout with headline and say")
+            if (
+                self.left
+                or self.right
+                or self.formula
+                or self.figure
+                or self.demo
+                or self.lead
+                or self.lines
+                or self.cards
+                or self.events
+                or self.split
+            ):
+                raise ValueError("a callout page holds callout and up to three points")
+        elif self.callout is not None:
+            raise ValueError("callout belongs to a callout page")
+        if layout == "split":
+            if self.split is None:
+                raise ValueError("a split page needs split panel configuration")
+            if not self.points:
+                raise ValueError("a split page needs one to four points beside the split panel")
+            if self.figure is None and not (
+                self.split.heading or self.split.items or self.split.quote
+            ):
+                raise ValueError("a split page without figure needs heading, items or quote")
+            if (
+                self.left
+                or self.right
+                or self.formula
+                or self.demo
+                or self.lead
+                or self.lines
+                or self.cards
+                or self.events
+                or self.callout
+            ):
+                raise ValueError("a split page holds split, points and an optional figure")
+        elif self.split is not None:
+            raise ValueError("split belongs to a split page")
         if layout == "formula" and self.formula is None:
             raise ValueError("a formula page needs formula with text and say")
         if layout == "figure" and self.figure is None:
@@ -3049,6 +3827,8 @@ class PageSpec(_Spec):
                 title=f"{self.title[:45]} · {words['quiz_title']}",
                 layout="quiz",
                 quiz=self.quiz,
+                theme=self.theme,
+                art_direction=self.art_direction,
             )
             return (*self.model_copy(update={"quiz": None}).pages(), question)
         if self.layout in {"points", "steps"} and len(self.points) > 5 and self.scene is None:
@@ -3060,6 +3840,8 @@ class PageSpec(_Spec):
                     title=self._continued(1),
                     layout=self.layout,
                     points=self.points[4:],
+                    theme=self.theme,
+                    art_direction=self.art_direction,
                 ).pages(),
             )
         if (
@@ -3080,9 +3862,14 @@ class PageSpec(_Spec):
                 layout="demo",
                 say=words["try_say"],
                 demo=self.demo,
+                theme=self.theme,
+                art_direction=self.art_direction,
             )
             return (*self.model_copy(update={"demo": None}).pages(), hands_on)
-        if self.layout in {"formula", "figure", "demo", *_DRAWN} and len(self.points) > 3:
+        if (
+            self.layout in {"formula", "figure", "demo", "callout", *_DRAWN}
+            and len(self.points) > 3
+        ):
             return (
                 self.model_copy(update={"points": self.points[:3]}),
                 PageSpec(
@@ -3090,6 +3877,32 @@ class PageSpec(_Spec):
                     title=self._continued(1),
                     layout="points",
                     points=self.points[3:],
+                    theme=self.theme,
+                    art_direction=self.art_direction,
+                ),
+            )
+        if self.layout == "split" and len(self.points) > 4:
+            return (
+                self.model_copy(update={"points": self.points[:4]}),
+                PageSpec(
+                    language=self.language,
+                    title=self._continued(1),
+                    layout="points",
+                    points=self.points[4:],
+                    theme=self.theme,
+                    art_direction=self.art_direction,
+                ),
+            )
+        if self.layout == "canvas" and len(self.points) > 5:
+            return (
+                self.model_copy(update={"points": self.points[:5]}),
+                PageSpec(
+                    language=self.language,
+                    title=self._continued(1),
+                    layout="points",
+                    points=self.points[5:],
+                    theme=self.theme,
+                    art_direction=self.art_direction,
                 ),
             )
         if self.layout != "derive" or _derive_fit(self.lines, self.lead) is not None:
@@ -3150,7 +3963,15 @@ class PageSpec(_Spec):
         if self.light is not None:
             blocks.extend(beam.say for beam in self.light.steps)
         blocks.extend(line.say for line in self.lines)
+        blocks.extend(card.say for card in self.cards)
+        blocks.extend(event.say for event in self.events)
+        if self.callout is not None:
+            blocks.append(self.callout.say)
+        if self.split is not None and self.split.side == "left":
+            blocks.append(self.split.say)
         blocks.extend(point.say for point in self.points)
+        if self.split is not None and self.split.side == "right":
+            blocks.append(self.split.say)
         blocks.extend(column.say for column in (self.left, self.right) if column is not None)
         return tuple(blocks)
 
@@ -3229,16 +4050,44 @@ class PageSpec(_Spec):
             else:
                 shown.append(words["refracted"].format(angle, _number(round(bent, 1))))
         shown.extend(_plain(line.note) for line in self.lines if line.note)
+        shown.extend(f"{_plain(card.title)}{colon}{_plain(card.body)}" for card in self.cards)
+        if self.events:
+            shown.append(
+                words["timeline"]
+                + colon
+                + " → ".join(f"{_plain(e.label)} {_plain(e.title)}" for e in self.events)
+            )
+        if self.callout is not None:
+            headline = _plain(self.callout.headline)
+            shown.append(
+                f"{_plain(self.callout.kicker)}{colon}{headline}"
+                if self.callout.kicker
+                else headline
+            )
+        if self.split is not None:
+            panel_parts: list[str] = []
+            if self.split.heading:
+                panel_parts.append(_plain(self.split.heading))
+            if self.split.quote:
+                panel_parts.append(_plain(self.split.quote))
+            if self.split.items:
+                panel_parts.append(joiner.join(_plain(entry) for entry in self.split.items))
+            if panel_parts:
+                shown.append(colon.join(panel_parts))
         shown.extend(_plain(point.text) for point in self.points)
         shown.extend(
             words["column"].format(column.title, joiner.join(column.items))
             for column in (self.left, self.right)
             if column is not None
         )
+        if not shown and self.canvas is not None:
+            shown.append(self.canvas.brief[:120])
         return (self.title + colon + sep.join(shown) if shown else self.title)[:400]
 
     def figure_slot(self) -> str | None:
-        """The slot the page's figure or demo takes, if it has one."""
+        """The slot the page's figure, demo, or canvas takes, if it has one."""
+        if self.layout == "canvas" and self.canvas is not None:
+            return "canvas-full"
         if self.scene is not None:
             return "figure-scene"
         if (self.figure is None and self.demo is None) or self.layout == "quiz":
@@ -3271,6 +4120,10 @@ _CONTENT = (
     "code",
     "derive",
     "compare",
+    "cards",
+    "timeline",
+    "callout",
+    "split",
     "plot",
     "flow",
     "forces",
@@ -3280,6 +4133,7 @@ _CONTENT = (
     "formula",
     "demo",
     "figure",
+    "canvas",
     "points",
 )
 
@@ -3292,14 +4146,18 @@ def _speakable(value: Any) -> str | None:
     return text if len(text) >= 2 else None
 
 
-def _readable(value: Any, limit: int) -> str | None:
+def _readable(value: Any, limit: int, *, clip_math: bool = False) -> str | None:
     """On-screen text that will pass: a lone $ removed, plain text clipped to its room."""
     if not isinstance(value, str) or not value.strip():
         return None
     text = " ".join(value.split())
     if text.count("$") % 2:
         text = text.replace("$", "")
-    if "$" not in text and len(text) > limit:
+    if clip_math:
+        if len(_plain(text)) > limit:
+            source = _plain(text) if "$" in text else text
+            text = source[: limit - 1] + "…"
+    elif "$" not in text and len(text) > limit:
         text = text[: limit - 1] + "…"
     return text
 
@@ -3364,6 +4222,88 @@ def _repaired(page: dict[str, Any]) -> dict[str, Any]:
             if not column["title"] or not items:
                 column = None
         page[side] = column
+    cards: list[dict[str, Any]] = []
+    for entry in listed("cards"):
+        card = spoken(entry, fallback="body") or spoken(entry, fallback="title")
+        if card is None:
+            continue
+        title_text = _readable(card.get("title"), 28, clip_math=True)
+        body_text = _readable(card.get("body"), 90, clip_math=True)
+        tag_text = _readable(card.get("tag"), 12, clip_math=True)
+        if title_text and body_text:
+            repaired_card: dict[str, Any] = {
+                "title": title_text,
+                "body": body_text,
+                "say": card["say"],
+            }
+            if tag_text:
+                repaired_card["tag"] = tag_text
+            cards.append(repaired_card)
+    page["cards"] = cards[:4] if len(cards) >= 2 else []
+    events: list[dict[str, Any]] = []
+    for entry in listed("events"):
+        event = spoken(entry, fallback="detail") or spoken(entry, fallback="title")
+        if event is None:
+            continue
+        label_text = _readable(event.get("label"), 16, clip_math=True)
+        title_text = _readable(event.get("title"), 28, clip_math=True)
+        detail_text = _readable(event.get("detail"), 72, clip_math=True)
+        if label_text and title_text and detail_text:
+            events.append(
+                {
+                    "label": label_text,
+                    "title": title_text,
+                    "detail": detail_text,
+                    "say": event["say"],
+                }
+            )
+    page["events"] = events[:6] if len(events) >= 3 else []
+    callout = spoken(page.get("callout"), fallback="headline")
+    if callout is not None:
+        headline_text = _readable(callout.get("headline"), 80, clip_math=True)
+        kicker_text = _readable(callout.get("kicker"), 18, clip_math=True)
+        detail_text = _readable(callout.get("detail"), 120, clip_math=True)
+        if headline_text:
+            repaired_callout: dict[str, Any] = {
+                "headline": headline_text,
+                "say": callout["say"],
+            }
+            if kicker_text:
+                repaired_callout["kicker"] = kicker_text
+            if detail_text:
+                repaired_callout["detail"] = detail_text
+            callout = repaired_callout
+        else:
+            callout = None
+    page["callout"] = callout
+    split_written: Any = page.get("split")
+    split_panel: dict[str, Any] | None = None
+    if isinstance(split_written, dict):
+        split_raw = cast("dict[str, Any]", split_written)
+        side_val = "left" if split_raw.get("side") == "left" else "right"
+        heading_text = _readable(split_raw.get("heading"), 28, clip_math=True)
+        quote_text = _readable(split_raw.get("quote"), 120, clip_math=True)
+        split_items = [
+            cleaned
+            for entry in listed("items", split_raw)
+            if (cleaned := _readable(entry, 60, clip_math=True)) is not None
+        ][:5]
+        split_say = (
+            _speakable(split_raw.get("say"))
+            or _speakable(quote_text)
+            or _speakable(heading_text)
+            or (_speakable(split_items[0]) if split_items else None)
+        )
+        has_panel_text = bool(heading_text or quote_text or split_items)
+        if split_say is not None and (has_panel_text or page.get("figure") is not None):
+            split_panel = {"side": side_val, "say": split_say}
+            if heading_text:
+                split_panel["heading"] = heading_text
+            if quote_text:
+                split_panel["quote"] = quote_text
+            if split_items:
+                split_panel["items"] = split_items
+    page["split"] = split_panel
     lead = spoken(page.get("lead"), fallback="text")
     if lead is not None:
         lead["text"] = _readable(lead.get("text"), 140)
@@ -3387,10 +4327,11 @@ def _repaired(page: dict[str, Any]) -> dict[str, Any]:
     if beats and not (isinstance(animated, str) and len(animated.strip()) >= 6):
         animated = f"{page.get('title') or ''}：{beats[0]['text']}"
     continues: Any = panel.get("continues")
-    for name, field in (("figure", "draw"), ("demo", "build")):
+    for name, field, limit in (("figure", "draw", 800), ("demo", "build", 800)):
         part: Any = page.get(name)
         asked: Any = cast("dict[str, Any]", part).get(field) if isinstance(part, dict) else None
-        page[name] = part if isinstance(asked, str) and len(asked.strip()) >= 6 else None
+        cleaned = " ".join(asked.split())[:limit] if isinstance(asked, str) else ""
+        page[name] = {**cast("dict[str, Any]", part), field: cleaned} if len(cleaned) >= 6 else None
     if isinstance(named, str) and named in CLIPS:
         # A known clip wins over a description of the same panel: it is exact and instant.
         page["demo"] = {"clip": named}
@@ -3416,6 +4357,32 @@ def _repaired(page: dict[str, Any]) -> dict[str, Any]:
         page["demo"] = animation
     elif page["demo"] is not None:
         page["demo"] = {"build": page["demo"]["build"]}
+    canvas_written: Any = page.get("canvas")
+    canvas_spec: dict[str, Any] | None = None
+    if isinstance(canvas_written, dict):
+        canvas_raw = cast("dict[str, Any]", canvas_written)
+        brief_raw: Any = canvas_raw.get("brief")
+        cleaned_brief = " ".join(brief_raw.split())[:800] if isinstance(brief_raw, str) else ""
+        if len(cleaned_brief) >= 10:
+            canvas_spec = {
+                "brief": cleaned_brief,
+                "interactive": bool(canvas_raw.get("interactive", False)),
+            }
+            raw_sketch: Any = (
+                canvas_raw.get("sketch")
+                if canvas_raw.get("sketch") is not None
+                else page.get("sketch")
+            )
+            repaired_sketch = _repair_canvas_sketch(raw_sketch)
+            if repaired_sketch is not None:
+                canvas_spec["sketch"] = repaired_sketch
+    if page.get("layout") == "title" and canvas_written is not None:
+        logger.warning(
+            "Stripped canvas from title page %r to preserve fast-path cover",
+            page.get("title"),
+        )
+        canvas_spec = None
+    page["canvas"] = canvas_spec
     quiz = spoken(page.get("quiz"))
     if quiz is not None:
         options: list[dict[str, Any]] = []
@@ -3450,28 +4417,61 @@ def _repaired(page: dict[str, Any]) -> dict[str, Any]:
         "code": page["code"],
         "derive": page["lines"],
         "compare": page["left"] and page["right"],
+        "cards": page["cards"],
+        "timeline": page["events"],
+        "callout": page["callout"],
+        "split": page["split"] if (page["split"] and page["points"]) else None,
         **drawn,
         "formula": formula,
         "demo": page["demo"],
         "figure": page["figure"],
+        "canvas": page["canvas"],
         "points": page["points"],
     }
     layout = page.get("layout")
     needs = {"steps": "points", **{name: name for name in _CONTENT}}
     if layout == "title" and any(carries.values()):
         layout = None
+    if (
+        layout in {"cards", "timeline", "callout", "split", "canvas"}
+        and not carries[layout]
+        and carries["points"]
+    ):
+        layout = "points"
     if layout not in {"title", "steps", *_CONTENT} or (
         layout in needs and not carries[needs[layout]]
     ):
         layout = next((name for name in _CONTENT if carries[name]), "title")
     # A chart the host can draw is shown wherever the planner put it.
     for chart in reversed(_DRAWN):
-        if carries[chart] and layout not in {"quiz", "code", "derive", "compare"}:
+        if carries[chart] and layout not in {
+            "quiz",
+            "code",
+            "derive",
+            "compare",
+            "cards",
+            "timeline",
+            "callout",
+            "split",
+            "canvas",
+        }:
             layout = chart
     if page["demo"] is not None and "build" not in page["demo"]:
         # A clip or an animation narrates its own steps, so the page holds nothing else.
         layout = "demo"
-        page.update(points=[], left=None, right=None, formula=None, figure=None, quiz=None)
+        page.update(
+            points=[],
+            left=None,
+            right=None,
+            cards=[],
+            events=[],
+            callout=None,
+            split=None,
+            formula=None,
+            figure=None,
+            canvas=None,
+            quiz=None,
+        )
     asks_about_it = layout == "quiz" and page["quiz"] is not None
     beside_points = bool(page["points"]) and layout in {"points", "steps", "title"}
     if isinstance(pictured, dict) and (beside_points or asks_about_it):
@@ -3493,26 +4493,103 @@ def _repaired(page: dict[str, Any]) -> dict[str, Any]:
     if pictured is not None and asks_about_it:
         # The picture a question asks about stays with the question. It used to
         # be dropped here while the words kept speaking of the picture on the right.
-        page.update(points=[], figure=None, demo=None, formula=None)
+        page.update(
+            points=[],
+            cards=[],
+            events=[],
+            callout=None,
+            split=None,
+            figure=None,
+            demo=None,
+            canvas=None,
+            formula=None,
+        )
     elif pictured is not None:
         layout = "steps" if layout == "steps" else "points"
         # Five points are what fits beside a picture, and nothing else shares the page with it.
-        page.update(points=page["points"][:5], figure=None, demo=None, formula=None)
+        page.update(
+            points=page["points"][:5],
+            cards=[],
+            events=[],
+            callout=None,
+            split=None,
+            figure=None,
+            demo=None,
+            canvas=None,
+            formula=None,
+        )
     page["scene"] = pictured
     page["layout"] = layout
     # Each layout keeps what it has room for.
     if layout == "title":
         say = page["say"] or (lead or {}).get("say")
         page.update(lead=None, sub=page.get("sub") or (lead or {}).get("text"), say=say)
+    if layout != "canvas":
+        page["canvas"] = None
+    else:
+        page.update(
+            left=None,
+            right=None,
+            cards=[],
+            events=[],
+            callout=None,
+            split=None,
+            formula=None,
+            figure=None,
+            demo=None,
+            lead=None,
+            lines=[],
+            quiz=None,
+            code=None,
+            steps=[],
+        )
     if layout != "derive":
         page["lines"] = []
     else:
-        page.update(points=[], left=None, right=None, formula=None, figure=None, demo=None)
+        page.update(
+            points=[],
+            left=None,
+            right=None,
+            cards=[],
+            events=[],
+            callout=None,
+            split=None,
+            formula=None,
+            figure=None,
+            demo=None,
+        )
     if layout != "compare":
         page["left"] = page["right"] = None
-    if layout in {"compare", "quiz", "code", *_DRAWN}:
+    if layout != "cards":
+        page["cards"] = []
+    else:
+        page.update(points=[], formula=None)
+    if layout != "timeline":
+        page["events"] = []
+    else:
+        page.update(points=[], formula=None)
+    if layout != "callout":
+        page["callout"] = None
+    else:
+        page["formula"] = None
+    if layout != "split":
+        page["split"] = None
+    else:
+        page.update(formula=None, demo=None)
+    if layout in {"compare", "cards", "timeline", "callout", "quiz", "code", *_DRAWN}:
         page["figure"] = page["demo"] = None
-    if layout in {"compare", "figure", "demo", "quiz", "code", *_DRAWN}:
+    if layout in {
+        "compare",
+        "cards",
+        "timeline",
+        "callout",
+        "split",
+        "figure",
+        "demo",
+        "quiz",
+        "code",
+        *_DRAWN,
+    }:
         page["lead"] = None
     if layout in _DRAWN:
         page["formula"] = None
@@ -3527,6 +4604,11 @@ def _repaired(page: dict[str, Any]) -> dict[str, Any]:
     page["title"] = title or (page["say"] or words["explanation"])[:20]
     sub = page.get("sub")
     page["sub"] = " ".join(sub.split())[:120] if isinstance(sub, str) and sub.strip() else None
+    page["theme"] = _themes.normalize_theme(page.get("theme"))
+    raw_art: Any = page.get("art_direction") if "art_direction" in page else page.get("design")
+    parsed_art = _themes.parse_art_direction(raw_art)
+    page.pop("design", None)
+    page["art_direction"] = parsed_art.model_dump(mode="json") if parsed_art is not None else None
     return {name: value for name, value in page.items() if value not in (None, [], ())}
 
 
@@ -3821,7 +4903,210 @@ _VISUALS = (
         "The demo runs, reacts to the learner and matches the description",
         3,
     ),
+    _Visual(
+        CANVAS_KIND,
+        CANVAS_ITEM,
+        "brief",
+        CANVAS_BRIEF,
+        "The 1280x720 canvas is offline, legible, themed, and follows lecture:cue",
+        2,
+    ),
 )
+
+
+def _resolve_page_visual(
+    spec: PageSpec,
+    *,
+    theme: ThemeName | None = None,
+    art_direction: ArtDirection | None = None,
+) -> ThemeSpec:
+    """Resolve the active ThemeSpec (compiled custom art direction or preset) for a page."""
+    if art_direction is not None:
+        return _themes.compile_art_direction(art_direction)
+    if theme is not None:
+        return _themes.THEMES[theme]
+    if spec.art_direction is not None:
+        return _themes.compile_art_direction(spec.art_direction)
+    if spec.theme is not None:
+        return _themes.THEMES[spec.theme]
+    if spec.learner is not None and spec.learner.art_direction is not None:
+        return _themes.compile_art_direction(spec.learner.art_direction)
+    resolved = _themes.resolve_theme(
+        spec.learner.theme if spec.learner is not None else None,
+        style=spec.learner.style if spec.learner is not None else None,
+    )
+    return _themes.THEMES[resolved]
+
+
+def _repair_canvas_sketch(written: Any) -> dict[str, Any] | None:
+    """Repair a planner-written canvas.sketch dict, or return None without failing the page."""
+    if not isinstance(written, dict):
+        return None
+    raw = cast("dict[str, Any]", written)
+    kind_key = str(raw.get("kind") or "").strip().casefold()
+    kind = _SKETCH_KIND_ALIASES.get(kind_key)
+    if kind is None:
+        return None
+    raw_items = raw.get("items")
+    if not isinstance(raw_items, list):
+        return None
+    items: list[dict[str, Any]] = []
+    label_to_index: dict[str, int] = {}
+    for entry in cast("list[Any]", raw_items):
+        if not isinstance(entry, dict):
+            continue
+        item_raw = cast("dict[str, Any]", entry)
+        label_val = item_raw.get("label")
+        label = (
+            " ".join(str(label_val).split())[:60]
+            if label_val is not None and not isinstance(label_val, bool)
+            else ""
+        )
+        if not label:
+            continue
+        cleaned_item: dict[str, Any] = {"label": label}
+        val_raw = item_raw.get("value")
+        if val_raw is not None and not isinstance(val_raw, bool):
+            val_str = " ".join(str(val_raw).split())[:40]
+            if val_str:
+                cleaned_item["value"] = val_str
+        sub_raw = item_raw.get("sub")
+        if sub_raw is not None and not isinstance(sub_raw, bool):
+            sub_str = " ".join(str(sub_raw).split())[:80]
+            if sub_str:
+                cleaned_item["sub"] = sub_str
+        step_raw = item_raw.get("step")
+        if isinstance(step_raw, int) and not isinstance(step_raw, bool) and 0 <= step_raw <= 12:
+            cleaned_item["step"] = step_raw
+        group_raw = item_raw.get("group")
+        if group_raw is not None and not isinstance(group_raw, bool):
+            group_str = " ".join(str(group_raw).split())[:32]
+            if group_str:
+                cleaned_item["group"] = group_str
+        tone = _normalize_sketch_tone(item_raw.get("tone"))
+        if tone is not None:
+            cleaned_item["tone"] = tone
+        label_to_index.setdefault(label.casefold(), len(items))
+        items.append(cleaned_item)
+        if len(items) >= 6:
+            break
+    if len(items) < 2:
+        return None
+
+    def _resolve_endpoint(endpoint: Any) -> int | None:
+        if isinstance(endpoint, int) and not isinstance(endpoint, bool):
+            return endpoint if 0 <= endpoint < len(items) else None
+        if isinstance(endpoint, str):
+            text = endpoint.strip()
+            if text.isdigit():
+                idx = int(text)
+                return idx if 0 <= idx < len(items) else None
+            return label_to_index.get(text.casefold())
+        return None
+
+    links: list[dict[str, Any]] = []
+    seen_edges: set[tuple[int, int]] = set()
+    raw_links = raw.get("links")
+    if isinstance(raw_links, list):
+        for entry in cast("list[Any]", raw_links):
+            if not isinstance(entry, dict):
+                continue
+            link_raw = cast("dict[str, Any]", entry)
+            src = _resolve_endpoint(
+                link_raw.get("from") if "from" in link_raw else link_raw.get("source")
+            )
+            dst = _resolve_endpoint(
+                link_raw.get("to") if "to" in link_raw else link_raw.get("target")
+            )
+            if src is None or dst is None or src == dst or (src, dst) in seen_edges:
+                continue
+            seen_edges.add((src, dst))
+            cleaned_link: dict[str, Any] = {"source": src, "target": dst}
+            link_label = link_raw.get("label")
+            if link_label is not None and not isinstance(link_label, bool):
+                label_str = " ".join(str(link_label).split())[:40]
+                if label_str:
+                    cleaned_link["label"] = label_str
+            links.append(cleaned_link)
+            if len(links) >= 12:
+                break
+
+    payload: dict[str, Any] = {"kind": kind, "items": items}
+    if links:
+        payload["links"] = links
+    caption_raw = raw.get("caption")
+    if caption_raw is not None and not isinstance(caption_raw, bool):
+        caption_str = " ".join(str(caption_raw).split())[:100]
+        if caption_str:
+            payload["caption"] = caption_str
+    try:
+        return CanvasSketch.model_validate(payload).model_dump(mode="json", exclude_none=True)
+    except ValidationError:
+        return None
+
+
+def _canvas_instruction(
+    spec: PageSpec,
+    page_visual: ThemeName | ThemeSpec,
+    *,
+    width: int,
+    height: int,
+) -> str:
+    """Build the full worker instruction for a layout='canvas' PlanItem."""
+    brief = " ".join(spec.canvas.brief.split()) if spec.canvas is not None else spec.title
+    subtitle = f" — {spec.sub}" if spec.sub else ""
+    step_count = len(spec.narration())
+    step_word = "step" if step_count == 1 else "steps"
+    opening = spec.say or spec.title
+    cue_lines = [
+        f"Step cues ({step_count} {step_word} total; step 0 is the opening view):",
+        f"- step 0 (opening): {opening}",
+    ]
+    for index, point in enumerate(spec.points, start=1):
+        cue_lines.append(f"- step {index}: {_plain(point.text)} — {point.say}")
+    if spec.canvas is not None and spec.canvas.sketch is not None:
+        sketch = spec.canvas.sketch
+        anchor_bits = ", ".join(
+            f"{_plain(entry.label)}" + (f" ({_plain(entry.value)})" if entry.value else "")
+            for entry in sketch.items
+        )
+        cue_lines.append(
+            f"First-frame visual anchor ({sketch.kind}): {anchor_bits}. "
+            "Elevate this concept seamlessly in the bespoke canvas."
+        )
+    interactive = spec.canvas.interactive if spec.canvas is not None else False
+    length_budget = (
+        "and keep the entire fragment compact at 10,000-16,000 characters "
+        "(concise interactive JS and clean DOM/SVG/Canvas markup; never bloat or risk truncation)."
+        if interactive
+        else "and keep the entire fragment compact at 5,000-10,000 characters "
+        "(zero redundant comments, zero repetitive CSS boilerplate, crisp inline <svg> + "
+        "minimal CSS/JS for fast 10-15s generation)."
+    )
+    interaction_guidance = (
+        "Interaction: light offline interaction is requested — build responsive inline JS "
+        "controls (sliders, toggle tabs, clickable hotspots, step buttons, or live Canvas 2D / "
+        "SVG updates with numeric readouts) with stationary hit targets and zero external "
+        "dependencies, while still honoring data-step / window.__lectureCue."
+        if interactive
+        else "Interaction: craft bespoke non-template visual storytelling (rich inline SVG "
+        "illustration, geometric/spatial metaphor, annotated diagram, visual timeline, or "
+        "purposeful CSS/SVG motion); keep scripts minimal or omit <script> if pure HTML/CSS/SVG "
+        "is cleaner."
+    )
+    return CANVAS_BRIEF.format(
+        width=width,
+        height=height,
+        title=spec.title,
+        subtitle=subtitle,
+        brief=brief,
+        theme_brief=_themes.worker_brief(page_visual, kind="canvas"),
+        theme_tokens=_themes.slide_tokens_css(page_visual),
+        step_cues="\n".join(cue_lines),
+        last_step=max(1, step_count - 1),
+        length_budget=length_budget,
+        interaction_guidance=interaction_guidance,
+    )
 
 
 def _has_item(document: StatusDocument, pageid: int, item_id: str) -> bool:
@@ -3960,6 +5245,7 @@ def with_material(
             )
     if (
         spec.layout == "title"
+        or spec.layout == "canvas"
         or spec.quiz is not None
         or spec.learner is not None
         or (spec.demo is not None and spec.demo.source is not None)
@@ -3995,6 +5281,8 @@ def with_material(
             layout="demo",
             say=lead,
             demo=Demo(clip=found.clip, first=found.first, last=found.last),
+            theme=spec.theme,
+            art_direction=spec.art_direction,
         )
     elif adapted >= ADAPTED_PAGES:
         return spec
@@ -4025,6 +5313,8 @@ def with_material(
                 first=found.first,
                 last=found.last,
             ),
+            theme=spec.theme,
+            art_direction=spec.art_direction,
         )
     else:
         return spec
@@ -4039,6 +5329,34 @@ def _slide_language(document: StatusDocument, pageid: int | None) -> str | None:
     return None
 
 
+_THEME_MARKED = re.compile(f"{re.escape(THEME_OPENS)}(.*?){re.escape(THEME_CLOSES)}", re.DOTALL)
+_DESIGN_MARKED = re.compile(f"{re.escape(DESIGN_OPENS)}(.*?){re.escape(DESIGN_CLOSES)}", re.DOTALL)
+
+
+def theme_of(request: str) -> ThemeName | None:
+    """The active course theme carried between theme markers in a request, if valid."""
+    found: ThemeName | None = None
+    for raw in _THEME_MARKED.findall(request):
+        matched = _themes.normalize_theme(raw)
+        if matched is not None:
+            found = matched
+    return found
+
+
+def art_direction_of(request: str) -> ArtDirection | None:
+    """The active custom art direction carried between design markers in a request, if valid."""
+    found: ArtDirection | None = None
+    for raw in _DESIGN_MARKED.findall(request):
+        try:
+            parsed = json.loads(raw.strip())
+        except ValueError:
+            continue
+        matched = _themes.parse_art_direction(parsed)
+        if matched is not None:
+            found = matched
+    return found
+
+
 def normalize_record(
     record: Any,
     document: StatusDocument,
@@ -4049,6 +5367,9 @@ def normalize_record(
     append_only: bool = False,
     remaining_pages: int | None = None,
     language: str | None = None,
+    default_theme: ThemeName | None = None,
+    default_art_direction: ArtDirection | None = None,
+    first_page_fast_path: bool = False,
 ) -> Sequence[Any]:
     """Expand one compact page record into its slide PlanItem and optional figure.
 
@@ -4067,9 +5388,44 @@ def normalize_record(
         if target is None and not append_only and isinstance(page.get("title"), str):
             target = _slide_language(document, _taught_page(document, page["title"]))
         page["language"] = target or language
+    # A standalone diagram leaves the spoken slide ready while its separate figure loads.
+    # A canvas, demo or mixed cover would block the opening and needs the fast path.
+    if (
+        first_page_fast_path
+        and isinstance(page, dict)
+        and not (
+            page.get("layout") == "figure"
+            and page.get("figure") is not None
+            and all(page.get(field) is None for field in ("canvas", "demo", "scene"))
+        )
+    ):
+        stripped_fields = [
+            field for field in ("canvas", "figure", "demo", "scene") if page.get(field) is not None
+        ]
+        if page.get("layout") in {"canvas", "figure", "demo"} or stripped_fields:
+            logger.warning(
+                "Stripped %s from opening page %r of a new lecture to preserve fast-path cover",
+                ", ".join(stripped_fields) or page.get("layout"),
+                page.get("title"),
+            )
+            for field in ("canvas", "figure", "demo", "scene"):
+                page.pop(field, None)
+            if page.get("layout") in {"canvas", "figure", "demo"}:
+                page["layout"] = "points" if page.get("points") else "title"
     spec = usable_page(page)
     if spec is None:
         return ()
+    if spec.art_direction is None and spec.theme is None:
+        if default_art_direction is not None:
+            spec = spec.model_copy(update={"art_direction": default_art_direction})
+        elif spec.learner is not None and spec.learner.art_direction is not None:
+            spec = spec.model_copy(update={"art_direction": spec.learner.art_direction})
+        else:
+            inherited = _themes.normalize_theme(default_theme)
+            if inherited is None and spec.learner is not None:
+                inherited = _themes.resolve_theme(spec.learner.theme, style=spec.learner.style)
+            if inherited is not None:
+                spec = spec.model_copy(update={"theme": inherited})
     # A page already on screen as a preview keeps the form the learner is looking at.
     if language == "en" or spec.language == "en":
         loaded = frozenset()
@@ -4124,6 +5480,67 @@ def normalize_record(
             )
         )
     return records
+
+
+def _canvas_lane_dependency(document: StatusDocument, *, exclude_id: str) -> str | None:
+    """Return the predecessor canvas PlanItem id to keep concurrent canvases <= HEAVY_VISUAL_LANES.
+
+    StreamingWorkflow honors ``depends_on`` before launching items into its ``running`` pool
+    (unlike custom ``resources``, which are normalized to ``("renderboard",)`` on admission).
+    Because every canvas item terminates in ``done`` (validated output or silent fallback),
+    chaining each new canvas onto the shortest of 4 lanes across the entire session guarantees
+    at most 4 active canvas workers even across overlapping requests without starving
+    high-priority ``slide`` items or burning queued ``timeout_seconds``.
+    """
+    canvases = [
+        item
+        for item in document.plan_items
+        if item.kind == CANVAS_KIND
+        and item.generate_content
+        and item.status not in {"superseded", "failed"}
+        and item.id != exclude_id
+    ]
+    lanes: list[list[Any]] = [[] for _ in range(HEAVY_VISUAL_LANES)]
+    item_lane: dict[str, int] = {}
+    for entry in canvases:
+        parent_lane = next((item_lane[dep] for dep in entry.depends_on if dep in item_lane), None)
+        if parent_lane is None:
+            parent_lane = min(
+                range(HEAVY_VISUAL_LANES),
+                key=lambda idx: (
+                    sum(1 for item in lanes[idx] if item.status != "done"),
+                    len(lanes[idx]),
+                    idx,
+                ),
+            )
+        lanes[parent_lane].append(entry)
+        item_lane[entry.id] = parent_lane
+
+    def _lane_key(idx: int) -> tuple[int, int, int]:
+        pending = sum(1 for entry in lanes[idx] if entry.status != "done")
+        return (pending, len(lanes[idx]), idx)
+
+    chosen = min(range(HEAVY_VISUAL_LANES), key=_lane_key)
+    tail = lanes[chosen][-1] if lanes[chosen] else None
+    # Always chain onto the lane's previous item (even if already done) so subsequent lane
+    # reconstruction preserves stable 4-lane ownership without breaking concurrency bounds.
+    if tail is not None:
+        return str(tail.id)
+    return None
+
+
+def _slide_priority(number: int) -> int:
+    return max(SLIDE_PRIORITY_MIN, SLIDE_PRIORITY_BASE - number)
+
+
+def _visual_priority(number: int, *, urgent: bool = False, instant_scene: bool = False) -> int:
+    if instant_scene:
+        return max(85, SCENE_PRIORITY_BASE - min(number, 10))
+    if urgent:
+        return URGENT_VISUAL_PRIORITY
+    if number <= 3:
+        return EARLY_VISUAL_PRIORITY_BASE - number
+    return max(1, LATE_VISUAL_PRIORITY_BASE - number)
 
 
 def _page_records(
@@ -4209,6 +5626,12 @@ def _page_records(
         "bounds": _SLOTS["slide"].model_dump(),
         "z_index": 0,
     }
+    page_visual = _resolve_page_visual(spec)
+    if page_visual.art_direction is not None and spec.art_direction is not None:
+        spec = spec.model_copy(update={"art_direction": page_visual.art_direction})
+    slide_payload = spec.model_dump(mode="json", exclude_none=True, exclude_defaults=True)
+    if spec.art_direction is not None:
+        slide_payload["art_direction"] = spec.art_direction.model_dump(mode="json")
     records: list[Any] = [
         {
             "plan_item": {
@@ -4216,8 +5639,9 @@ def _page_records(
                 "kind": SLIDE_KIND,
                 "title": spec.title,
                 "abstract": summary,
-                "instruction": spec.model_dump_json(exclude_none=True, exclude_defaults=True),
+                "instruction": json.dumps(slide_payload, ensure_ascii=False, separators=(",", ":")),
                 "acceptance": ["The slide shows its heading and reveals each step in order"],
+                "priority": _slide_priority(number),
                 "generate_content": True,
                 "renderboard_operation": slide_operation,
                 **({"depends_on": [first.id]} if first is not None else {}),
@@ -4261,8 +5685,10 @@ def _page_records(
             if spec.demo.clip is not None
             else spec.demo.animate or spec.demo.build
         ),
+        CANVAS_ITEM: spec.canvas.brief if spec.canvas is not None else None,
     }
     previewed_page = taught if taught is not None else first.pageid if first is not None else None
+    urgent_visual = bool(append_only or taught is not None or after is not None)
     for visual in _VISUALS:
         request = asked[visual.item_id]
         # The plan item that draws this item on the page for the first time, when this record
@@ -4286,16 +5712,42 @@ def _page_records(
         title = f"{spec.title} · {label}"
         if request is not None and slot is not None:
             bounds = _SLOTS[slot]
+            if (
+                visual.item_id == FIGURE_ITEM
+                and spec.layout == "split"
+                and spec.split is not None
+                and spec.split.side == "left"
+                and slot == "figure-right"
+            ):
+                bounds = bounds.model_copy(
+                    update={"x": _SLOTS["slide"].width - bounds.x - bounds.width}
+                )
             described = " ".join(request.split())
+            if visual.item_id == CANVAS_ITEM:
+                instruction_text = _canvas_instruction(
+                    spec, page_visual, width=bounds.width, height=bounds.height
+                )
+            else:
+                brief_kind = "figure" if visual.item_id == FIGURE_ITEM else "demo"
+                instruction_text = visual.brief.format(
+                    **{visual.field: described},
+                    width=bounds.width,
+                    height=bounds.height,
+                    theme_brief=_themes.worker_brief(page_visual, kind=brief_kind),
+                )
+            is_instant_scene = visual.item_id == DEMO_ITEM and spec.scene is not None
             plan: dict[str, Any] = {
                 "id": f"{identity}-{visual.item_id}",
                 "kind": visual.kind,
                 "title": title,
                 "abstract": summary if cross_language else described,
-                "instruction": visual.brief.format(
-                    **{visual.field: described}, width=bounds.width, height=bounds.height
-                ),
+                "instruction": instruction_text,
                 "acceptance": [visual.acceptance],
+                "priority": _visual_priority(
+                    number,
+                    urgent=urgent_visual,
+                    instant_scene=is_instant_scene,
+                ),
                 "generate_content": True,
                 "renderboard_operation": {
                     "action": "update_item" if shown else "create_item",
@@ -4305,10 +5757,26 @@ def _page_records(
                     **target,
                     "bounds": bounds.model_dump(),
                     "z_index": 1,
+                    **({"hidden": True} if visual.item_id == CANVAS_ITEM else {}),
                 },
             }
+            deps: list[str] = []
             if drawing is not None:
-                plan["depends_on"] = [drawing.id]
+                deps.append(drawing.id)
+            if visual.item_id == CANVAS_ITEM:
+                is_interactive = spec.canvas.interactive if spec.canvas is not None else False
+                plan["timeout_seconds"] = (
+                    CANVAS_INTERACTIVE_TIMEOUT_SECONDS
+                    if is_interactive
+                    else CANVAS_STANDARD_TIMEOUT_SECONDS
+                )
+                lane_dep = _canvas_lane_dependency(
+                    document, exclude_id=f"{identity}-{visual.item_id}"
+                )
+                if lane_dep is not None and lane_dep not in deps:
+                    deps.append(lane_dep)
+            if deps:
+                plan["depends_on"] = deps
             if visual.item_id == DEMO_ITEM and spec.demo is not None and spec.demo.clip is not None:
                 captions = [step.text for step in spec.demo.stretch()]
                 plan["instruction"] = (
@@ -4321,10 +5789,17 @@ def _page_records(
                         width=bounds.width,
                         height=bounds.height,
                     )
+                    + "\n"
+                    + _themes.worker_brief(page_visual, kind="animate")
                     + f"{REDRAWS_MARK}{spec.demo.clip}{_stretch_mark(spec.demo)}"
                 )
                 plan["max_attempts"] = visual.attempts
             elif visual.item_id == DEMO_ITEM and spec.scene is not None:
+                scene_visual_fields: dict[str, Any] = (
+                    {"art_direction": page_visual.art_direction.model_dump(mode="json")}
+                    if page_visual.art_direction is not None
+                    else {"theme": page_visual.name}
+                )
                 plan["instruction"] = SCENE_INSTRUCTION + json.dumps(
                     {
                         "scene": spec.scene.model_dump(),
@@ -4334,20 +5809,25 @@ def _page_records(
                         # The page's opening line is step 0 and a lead box, when there is one,
                         # step 1: the scene stands as it began until the first point.
                         "offset": 1 if spec.lead is not None else 0,
+                        **scene_visual_fields,
                     },
                     ensure_ascii=False,
                 )
             elif visual.item_id == DEMO_ITEM and spec.demo is not None and spec.demo.animate:
-                plan["instruction"] = ANIMATE_BRIEF.format(
-                    animate=described,
-                    captions="\n".join(
-                        f"{number}. {beat.text}" for number, beat in enumerate(spec.demo.beats, 1)
-                    ),
-                    count=len(spec.demo.beats),
-                    width=bounds.width,
-                    height=bounds.height,
-                ) + (
-                    (
+                plan["instruction"] = (
+                    ANIMATE_BRIEF.format(
+                        animate=described,
+                        captions="\n".join(
+                            f"{number}. {beat.text}"
+                            for number, beat in enumerate(spec.demo.beats, 1)
+                        ),
+                        count=len(spec.demo.beats),
+                        width=bounds.width,
+                        height=bounds.height,
+                    )
+                    + "\n"
+                    + _themes.worker_brief(page_visual, kind="animate")
+                    + (
                         ""
                         if spec.demo.continues is None
                         else f"{CONTINUES_MARK}{spec.demo.continues}"
@@ -4374,6 +5854,7 @@ def _page_records(
                         else words["remove"].format(spec.title, label),
                         "instruction": f"Remove the {visual.kind} this page no longer uses.",
                         "acceptance": [f"The page shows no {visual.kind}"],
+                        "priority": DELETE_VISUAL_PRIORITY,
                         "generate_content": False,
                         "renderboard_operation": {
                             "action": "delete_item",
@@ -4390,7 +5871,19 @@ def validate_lecture_plan(proposal: PlanProposal, document: StatusDocument) -> N
     """Hold standard records to the same page contract the compact records produce."""
     for item in proposal.items:
         operation = item.renderboard_operation
-        stable = {SLIDE_KIND: SLIDE_ITEM, FIGURE_KIND: FIGURE_ITEM, DEMO_KIND: DEMO_ITEM}
+        stable = {
+            SLIDE_KIND: SLIDE_ITEM,
+            FIGURE_KIND: FIGURE_ITEM,
+            DEMO_KIND: DEMO_ITEM,
+            CANVAS_KIND: CANVAS_ITEM,
+        }
+        if (
+            operation is not None
+            and operation.action == "delete_page"
+            and item.kind == SLIDE_KIND
+            and item.id == f"remove-draft-{operation.pageid}"
+        ):
+            continue
         if item.kind not in stable:
             continue
         expected = stable[item.kind]
@@ -4482,8 +5975,8 @@ def _quiz(quiz: Quiz, step: int, words: Mapping[str, str]) -> str:
     )
 
 
-# Chalk on a dark board; the saturated inks of a light page are too dim here.
-_CURVE_COLOURS = ("#f6d66b", "#9bd0ff", "#a5e39a", "#e3b5ff")
+# Series colours resolve from the active theme's CSS custom properties for light and dark contrast.
+_CURVE_COLOURS = ("var(--series-1)", "var(--series-2)", "var(--series-3)", "var(--series-4)")
 _CHART_FULL, _CHART_RIGHT = (1088, 440), (536, 472)
 
 
@@ -5102,6 +6595,50 @@ def _column(column: Column, step: int) -> str:
     )
 
 
+def _card(card: Card, index: int, step: int) -> str:
+    badge = f'<span class="card-tag">{_rich_text(card.tag)}</span>' if card.tag else ""
+    return (
+        f'<article class="card" data-step="{step}">'
+        f'<div class="card-top"><span class="card-idx">{index:02d}</span>{badge}</div>'
+        f'<h2 class="card-title">{_rich_text(card.title)}</h2>'
+        f'<p class="card-body">{_rich_text(card.body)}</p></article>'
+    )
+
+
+def _timeline_event(event: TimelineEvent, step: int) -> str:
+    return (
+        f'<article class="tl-item" data-step="{step}">'
+        f'<div class="tl-track"><span class="tl-node"></span></div>'
+        f'<div class="tl-card"><div class="tl-head">'
+        f'<span class="tl-label">{_rich_text(event.label)}</span>'
+        f'<h2 class="tl-title">{_rich_text(event.title)}</h2></div>'
+        f'<p class="tl-detail">{_rich_text(event.detail)}</p></div></article>'
+    )
+
+
+def _callout(callout: Callout, step: int) -> str:
+    kicker = (
+        f'<div class="callout-kicker">{_rich_text(callout.kicker)}</div>' if callout.kicker else ""
+    )
+    detail = f'<p class="callout-detail">{_rich_text(callout.detail)}</p>' if callout.detail else ""
+    return (
+        f'<section class="callout-hero" data-step="{step}">{kicker}'
+        f'<p class="callout-headline">{_rich_text(callout.headline)}</p>{detail}</section>'
+    )
+
+
+def _split_panel(panel: SplitPanel, step: int) -> str:
+    parts: list[str] = []
+    if panel.heading:
+        parts.append(f'<h2 class="split-heading">{_rich_text(panel.heading)}</h2>')
+    if panel.quote:
+        parts.append(f'<blockquote class="split-quote">{_rich_text(panel.quote)}</blockquote>')
+    if panel.items:
+        entries = "".join(f"<li>{_rich_text(entry)}</li>" for entry in panel.items)
+        parts.append(f'<ul class="split-items">{entries}</ul>')
+    return f'<section class="split-panel" data-step="{step}">{"".join(parts)}</section>'
+
+
 def _located(lines: Sequence[str], steps: Sequence[RunStep]) -> list[int | None]:
     """The line each step executes, found by its text; None when it is not in the program.
 
@@ -5255,9 +6792,950 @@ _DRAWING: dict[str, Any] = {
 }
 
 
-def render_slide(spec: PageSpec, *, number: int, style: str, runtime: str) -> str:
+_SKETCH_VENN_GROUPS = ("venn", "overlap", "intersect", "交集", "相交")
+_SKETCH_MINUS_TRANS = str.maketrans({"−": "-", "–": "-", "—": "-", "﹣": "-", "－": "-"})
+_SKETCH_NUM_RE = re.compile(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)")
+
+
+def _parse_sketch_number(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    match = _SKETCH_NUM_RE.search(raw.translate(_SKETCH_MINUS_TRANS))
+    return float(match.group()) if match is not None else None
+
+
+def _svg_text_width(text: str, font_size: float) -> float:
+    total = 0.0
+    for ch in text:
+        if ord(ch) > 0x2E7F:
+            total += font_size
+        elif ch in "il1I.,:|/!()[] ":
+            total += font_size * 0.38
+        else:
+            total += font_size * 0.60
+    return total
+
+
+def _svg_truncate(text: str, max_width: float, font_size: float) -> str:
+    if _svg_text_width(text, font_size) <= max_width or len(text) <= 1:
+        return text
+    ellipsis_w = font_size * 0.7
+    budget = max(font_size, max_width - ellipsis_w)
+    acc = 0.0
+    out: list[str] = []
+    for ch in text:
+        cw = (
+            font_size
+            if ord(ch) > 0x2E7F
+            else font_size * 0.38
+            if ch in "il1I.,:|/!()[] "
+            else font_size * 0.60
+        )
+        if acc + cw > budget:
+            break
+        acc += cw
+        out.append(ch)
+    return "".join(out).rstrip() + "…"
+
+
+def _svg_fit_lines(
+    text: str,
+    max_width: float,
+    font_size: float,
+    *,
+    max_lines: int = 2,
+) -> list[str]:
+    if max_lines <= 1 or _svg_text_width(text, font_size) <= max_width:
+        return [_svg_truncate(text, max_width, font_size)]
+    acc = 0.0
+    split_at = len(text)
+    for idx, ch in enumerate(text):
+        cw = (
+            font_size
+            if ord(ch) > 0x2E7F
+            else font_size * 0.38
+            if ch in "il1I.,:|/!()[] "
+            else font_size * 0.60
+        )
+        if acc + cw > max_width:
+            split_at = max(1, idx)
+            break
+        acc += cw
+    first = text[:split_at].rstrip()
+    rest = text[split_at:].lstrip()
+    if not rest:
+        return [first]
+    return [first, _svg_truncate(rest, max_width, font_size)]
+
+
+def _sketch_item_color(item: SketchItem, index: int, group_colors: dict[str, str]) -> str:
+    if item.tone and item.tone in _SKETCH_TONE_VARS:
+        return _SKETCH_TONE_VARS[item.tone]
+    if item.group:
+        key = item.group.casefold()
+        if key not in group_colors:
+            group_colors[key] = _CURVE_COLOURS[len(group_colors) % len(_CURVE_COLOURS)]
+        return group_colors[key]
+    return _CURVE_COLOURS[index % len(_CURVE_COLOURS)]
+
+
+def _sketch_item_step(item: SketchItem, index: int, item_count: int, point_count: int) -> int:
+    if point_count <= 0:
+        return 0
+    if item.step is not None:
+        return max(0, min(point_count, item.step))
+    return min(point_count, (index * point_count) // max(1, item_count) + 1)
+
+
+def _sketch_text_fill(
+    visual: ThemeSpec | None,
+    *,
+    tint_var: str,
+    tint_alpha: float,
+    preferred_var: str,
+    base_var: str = "--card",
+    extra_tints: Sequence[tuple[str, float]] = (),
+) -> str:
+    if visual is None:
+        return preferred_var if preferred_var.startswith(("var(", "#")) else f"var({preferred_var})"
+    return _themes.text_color_on_tinted_surface(
+        visual,
+        tint_var=tint_var,
+        tint_alpha=tint_alpha,
+        preferred_var=preferred_var,
+        base_var=base_var,
+        extra_tints=extra_tints,
+        min_ratio=4.5,
+    )
+
+
+def _fill_attrs(color: str) -> str:
+    return f'fill="{color}" style="fill:{color}"'
+
+
+def _svg_value_pill(
+    x_right: float,
+    y_mid: float,
+    value: str,
+    color: str,
+    *,
+    font_size: float = 19.0,
+    max_width: float = 170.0,
+    visual: ThemeSpec | None = None,
+) -> str:
+    shown = _svg_truncate(value, max_width - 24.0, font_size)
+    pill_w = min(max_width, max(56.0, _svg_text_width(shown, font_size) + 24.0))
+    pill_h = font_size + 14.0
+    px = x_right - pill_w
+    py = y_mid - pill_h / 2.0
+    text_fill = _sketch_text_fill(visual, tint_var=color, tint_alpha=0.10, preferred_var=color)
+    return (
+        f'<rect x="{px:.1f}" y="{py:.1f}" width="{pill_w:.1f}" height="{pill_h:.1f}" '
+        f'rx="{pill_h / 2.0:.1f}" fill="var(--card)" stroke="none"/>'
+        f'<rect x="{px:.1f}" y="{py:.1f}" width="{pill_w:.1f}" height="{pill_h:.1f}" '
+        f'rx="{pill_h / 2.0:.1f}" fill="{color}" fill-opacity="0.10" '
+        f'stroke="{color}" stroke-width="1.5"/>'
+        f'<text class="sketch-value" data-pill-alpha="0.10" x="{px + pill_w / 2.0:.1f}" '
+        f'y="{y_mid + font_size * 0.35:.1f}" font-size="{font_size:.0f}" '
+        f'{_fill_attrs(text_fill)} text-anchor="middle">{_text(shown)}</text>'
+    )
+
+
+def _sketch_regions_svg(
+    sketch: CanvasSketch,
+    steps: Sequence[int],
+    colors: Sequence[str],
+    width: int,
+    height: int,
+    *,
+    visual: ThemeSpec | None = None,
+) -> str:
+    items = sketch.items
+    count = len(items)
+    use_venn = count in (2, 3) and any(
+        item.group and any(word in item.group.casefold() for word in _SKETCH_VENN_GROUPS)
+        for item in items
+    )
+    parts: list[str] = []
+    if use_venn:
+        cy = height * 0.50
+        radius = min(width * 0.27, height * 0.40)
+        cx_left = width * 0.35
+        cx_right = width * 0.65
+        for idx, (cx, text_dx) in enumerate(((cx_left, -radius * 0.28), (cx_right, radius * 0.28))):
+            item = items[idx]
+            color = colors[idx]
+            lbl_fill = _sketch_text_fill(
+                visual, tint_var=color, tint_alpha=0.16, preferred_var="--ink"
+            )
+            val_fill = _sketch_text_fill(
+                visual, tint_var=color, tint_alpha=0.16, preferred_var=color
+            )
+            sub_fill = _sketch_text_fill(
+                visual, tint_var=color, tint_alpha=0.16, preferred_var="--muted"
+            )
+            label = _svg_truncate(_plain(item.label), radius * 1.15, 20.0)
+            tx = cx + text_dx
+            lines_html = [
+                f'<text class="sketch-label" x="{tx:.1f}" y="{cy - (16 if item.value else 4):.1f}" '
+                f'font-size="20" {_fill_attrs(lbl_fill)} text-anchor="middle">{_text(label)}</text>'
+            ]
+            if item.value:
+                val = _svg_truncate(_plain(item.value), radius * 1.1, 24.0)
+                lines_html.append(
+                    f'<text class="sketch-value" x="{tx:.1f}" y="{cy + 20:.1f}" '
+                    f'font-size="24" {_fill_attrs(val_fill)} text-anchor="middle">'
+                    f"{_text(val)}</text>"
+                )
+            if item.sub:
+                sub = _svg_truncate(_plain(item.sub), radius * 1.15, 16.0)
+                sub_y = cy + (46 if item.value else 26)
+                lines_html.append(
+                    f'<text class="sketch-sub" x="{tx:.1f}" y="{sub_y:.1f}" '
+                    f'font-size="16" {_fill_attrs(sub_fill)} text-anchor="middle">'
+                    f"{_text(sub)}</text>"
+                )
+            parts.append(
+                f'<g class="sketch-item sketch-region" data-step="{steps[idx]}">'
+                f'<circle class="sketch-shape" cx="{cx:.1f}" cy="{cy:.1f}" r="{radius:.1f}" '
+                f'fill="{color}" fill-opacity="0.16" stroke="{color}" stroke-width="2.5"/>'
+                f"{''.join(lines_html)}</g>"
+            )
+        if count == 3:
+            mid = items[2]
+            color = colors[2]
+            lbl_fill = _sketch_text_fill(
+                visual, tint_var=color, tint_alpha=0.14, preferred_var="--ink"
+            )
+            val_fill = _sketch_text_fill(
+                visual, tint_var=color, tint_alpha=0.14, preferred_var=color
+            )
+            sub_fill = _sketch_text_fill(
+                visual, tint_var=color, tint_alpha=0.14, preferred_var="--muted"
+            )
+            bw, bh = min(210.0, width * 0.32), 108.0 if mid.sub else 84.0
+            bx, by = width * 0.50 - bw / 2.0, cy - bh / 2.0
+            label = _svg_truncate(_plain(mid.label), bw - 24.0, 18.0)
+            mid_lines = [
+                f'<text class="sketch-label" x="{width * 0.50:.1f}" y="{by + 30:.1f}" '
+                f'font-size="18" {_fill_attrs(lbl_fill)} text-anchor="middle">{_text(label)}</text>'
+            ]
+            if mid.value:
+                val = _svg_truncate(_plain(mid.value), bw - 24.0, 22.0)
+                mid_lines.append(
+                    f'<text class="sketch-value" x="{width * 0.50:.1f}" y="{by + 60:.1f}" '
+                    f'font-size="22" {_fill_attrs(val_fill)} text-anchor="middle">'
+                    f"{_text(val)}</text>"
+                )
+            if mid.sub:
+                sub = _svg_truncate(_plain(mid.sub), bw - 24.0, 16.0)
+                mid_lines.append(
+                    f'<text class="sketch-sub" x="{width * 0.50:.1f}" '
+                    f'y="{by + (88 if mid.value else 62):.1f}" '
+                    f'font-size="16" {_fill_attrs(sub_fill)} text-anchor="middle">'
+                    f"{_text(sub)}</text>"
+                )
+            parts.append(
+                f'<g class="sketch-item sketch-region" data-step="{steps[2]}">'
+                f'<rect class="sketch-shape" x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" '
+                f'height="{bh:.1f}" rx="16" fill="var(--card)" stroke="{color}" '
+                f'stroke-width="2.6"/>'
+                f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="16" '
+                f'fill="{color}" fill-opacity="0.14" stroke="none"/>'
+                f"{''.join(mid_lines)}</g>"
+            )
+        return "".join(parts)
+
+    if count in (2, 3):
+        boxes = (
+            [
+                (20.0, 18.0, float(width - 40), float(height - 36)),
+                (68.0, 126.0, float(width - 136), float(height - 168)),
+            ]
+            if count == 2
+            else [
+                (18.0, 16.0, float(width - 36), float(height - 32)),
+                (46.0, 102.0, float(width - 92), float(height - 132)),
+                (78.0, 190.0, float(width - 156), float(height - 234)),
+            ]
+        )
+        for idx, (item, (bx, by, bw, bh)) in enumerate(zip(items, boxes, strict=True)):
+            color = colors[idx]
+            is_inner = idx == count - 1
+            fill_op = 0.10 + idx * 0.06
+            lbl_fill = _sketch_text_fill(
+                visual, tint_var=color, tint_alpha=fill_op, preferred_var="--ink"
+            )
+            val_fill = _sketch_text_fill(
+                visual, tint_var=color, tint_alpha=fill_op, preferred_var=color
+            )
+            sub_fill = _sketch_text_fill(
+                visual, tint_var=color, tint_alpha=fill_op, preferred_var="--muted"
+            )
+            dash = ' stroke-dasharray="8 6"' if idx == 0 else ""
+            label_text = _plain(item.label)
+            val_text = _plain(item.value) if item.value else None
+            sub_text = _plain(item.sub) if item.sub else None
+            content: list[str] = [
+                f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="18" '
+                f'fill="var(--card)" stroke="none"/>',
+                f'<rect class="sketch-shape" x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" '
+                f'height="{bh:.1f}" rx="18" fill="{color}" fill-opacity="{fill_op:.2f}" '
+                f'stroke="{color}" stroke-width="{"2.6" if is_inner else "2.0"}"{dash}/>',
+            ]
+            if idx > 0:
+                prev_x, prev_y = boxes[idx - 1][0], boxes[idx - 1][1]
+                content.append(
+                    f'<path d="M{prev_x + 22:.1f},{prev_y + 80:.1f} '
+                    f'L{prev_x + 22:.1f},{by + 36:.1f} L{bx - 6:.1f},{by + 36:.1f}" '
+                    f'fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" '
+                    f'marker-end="url(#sketch-arrow)"/>'
+                )
+            if not is_inner:
+                max_label_w = bw - (210.0 if val_text else 68.0)
+                shown_label = _svg_truncate(label_text, max_label_w, 20.0)
+                content.append(
+                    f'<circle cx="{bx + 24:.1f}" cy="{by + 32:.1f}" r="6" fill="{color}"/>'
+                    f'<text class="sketch-label" x="{bx + 40:.1f}" y="{by + 39:.1f}" '
+                    f'font-size="20" {_fill_attrs(lbl_fill)}>{_text(shown_label)}</text>'
+                )
+                if val_text:
+                    content.append(
+                        _svg_value_pill(
+                            bx + bw - 18.0,
+                            by + 33.0,
+                            val_text,
+                            color,
+                            font_size=19.0,
+                            visual=visual,
+                        )
+                    )
+                if sub_text:
+                    shown_sub = _svg_truncate(sub_text, bw - 56.0, 16.0)
+                    content.append(
+                        f'<text class="sketch-sub" x="{bx + 40:.1f}" y="{by + 68:.1f}" '
+                        f'font-size="16" {_fill_attrs(sub_fill)}>{_text(shown_sub)}</text>'
+                    )
+            else:
+                content.append(
+                    f'<rect x="{bx + 12:.1f}" y="{by + 18:.1f}" width="6" '
+                    f'height="{max(24.0, bh - 36.0):.1f}" rx="3" fill="{color}"/>'
+                )
+                cy = by + bh / 2.0
+                cx_text = bx + bw / 2.0 + 4.0
+                max_inner_w = bw - 56.0
+                if val_text and sub_text:
+                    shown_label = _svg_truncate(label_text, max_inner_w, 22.0)
+                    shown_val = _svg_truncate(val_text, max_inner_w, 32.0)
+                    shown_sub = _svg_truncate(sub_text, max_inner_w, 17.0)
+                    content.append(
+                        f'<text class="sketch-label" x="{cx_text:.1f}" y="{cy - 34:.1f}" '
+                        f'font-size="22" {_fill_attrs(lbl_fill)} text-anchor="middle">'
+                        f"{_text(shown_label)}</text>"
+                        f'<text class="sketch-value" x="{cx_text:.1f}" y="{cy + 12:.1f}" '
+                        f'font-size="32" {_fill_attrs(val_fill)} text-anchor="middle">'
+                        f"{_text(shown_val)}</text>"
+                        f'<text class="sketch-sub" x="{cx_text:.1f}" y="{cy + 46:.1f}" '
+                        f'font-size="17" {_fill_attrs(sub_fill)} text-anchor="middle">'
+                        f"{_text(shown_sub)}</text>"
+                    )
+                elif val_text:
+                    shown_label = _svg_truncate(label_text, max_inner_w, 22.0)
+                    shown_val = _svg_truncate(val_text, max_inner_w, 34.0)
+                    content.append(
+                        f'<text class="sketch-label" x="{cx_text:.1f}" y="{cy - 18:.1f}" '
+                        f'font-size="22" {_fill_attrs(lbl_fill)} text-anchor="middle">'
+                        f"{_text(shown_label)}</text>"
+                        f'<text class="sketch-value" x="{cx_text:.1f}" y="{cy + 28:.1f}" '
+                        f'font-size="34" {_fill_attrs(val_fill)} text-anchor="middle">'
+                        f"{_text(shown_val)}</text>"
+                    )
+                else:
+                    shown_label = _svg_truncate(label_text, max_inner_w, 23.0)
+                    content.append(
+                        f'<text class="sketch-label" x="{cx_text:.1f}" '
+                        f'y="{cy - (12 if sub_text else -6):.1f}" '
+                        f'font-size="23" {_fill_attrs(lbl_fill)} text-anchor="middle">'
+                        f"{_text(shown_label)}</text>"
+                    )
+                    if sub_text:
+                        shown_sub = _svg_truncate(sub_text, max_inner_w, 17.0)
+                        content.append(
+                            f'<text class="sketch-sub" x="{cx_text:.1f}" y="{cy + 24:.1f}" '
+                            f'font-size="17" {_fill_attrs(sub_fill)} text-anchor="middle">'
+                            f"{_text(shown_sub)}</text>"
+                        )
+            parts.append(
+                f'<g class="sketch-item sketch-region" data-step="{steps[idx]}">'
+                f"{''.join(content)}</g>"
+            )
+        return "".join(parts)
+
+    # 4-6 items: outer universe box (item 0) enclosing tiled sub-region cards (items 1..N-1).
+    outer = items[0]
+    outer_color = colors[0]
+    outer_lbl_fill = _sketch_text_fill(
+        visual, tint_var=outer_color, tint_alpha=0.09, preferred_var="--ink"
+    )
+    outer_sub_fill = _sketch_text_fill(
+        visual, tint_var=outer_color, tint_alpha=0.09, preferred_var="--muted"
+    )
+    ox, oy, ow, oh = 18.0, 16.0, float(width - 36), float(height - 32)
+    outer_val = _plain(outer.value) if outer.value else None
+    outer_label = _svg_truncate(_plain(outer.label), ow - (210.0 if outer_val else 64.0), 20.0)
+    outer_parts = [
+        f'<rect x="{ox:.1f}" y="{oy:.1f}" width="{ow:.1f}" height="{oh:.1f}" rx="18" '
+        f'fill="var(--card)" stroke="none"/>',
+        f'<rect class="sketch-shape" x="{ox:.1f}" y="{oy:.1f}" width="{ow:.1f}" height="{oh:.1f}" '
+        f'rx="18" fill="{outer_color}" fill-opacity="0.09" stroke="{outer_color}" '
+        f'stroke-width="2" stroke-dasharray="8 6"/>',
+        f'<circle cx="{ox + 22:.1f}" cy="{oy + 30:.1f}" r="6" fill="{outer_color}"/>',
+        f'<text class="sketch-label" x="{ox + 38:.1f}" y="{oy + 37:.1f}" '
+        f'font-size="20" {_fill_attrs(outer_lbl_fill)}>{_text(outer_label)}</text>',
+    ]
+    if outer_val:
+        outer_parts.append(
+            _svg_value_pill(
+                ox + ow - 16.0,
+                oy + 31.0,
+                outer_val,
+                outer_color,
+                font_size=18.0,
+                visual=visual,
+            )
+        )
+    if outer.sub:
+        outer_sub = _svg_truncate(_plain(outer.sub), ow - 56.0, 16.0)
+        outer_parts.append(
+            f'<text class="sketch-sub" x="{ox + 38:.1f}" y="{oy + 64:.1f}" '
+            f'font-size="16" {_fill_attrs(outer_sub_fill)}>{_text(outer_sub)}</text>'
+        )
+    parts.append(
+        f'<g class="sketch-item sketch-region" data-step="{steps[0]}">{"".join(outer_parts)}</g>'
+    )
+
+    sub_items = items[1:]
+    sub_count = len(sub_items)
+    cols = 3 if width >= 900 and sub_count >= 3 else 2
+    rows = math.ceil(sub_count / cols)
+    gx, gy = ox + 18.0, oy + (80.0 if outer.sub else 66.0)
+    gw, gh = ow - 36.0, oh - (98.0 if outer.sub else 84.0)
+    gap = 12.0
+    cell_w = (gw - gap * (cols - 1)) / cols
+    cell_h = (gh - gap * (rows - 1)) / rows
+    for sub_idx, item in enumerate(sub_items):
+        idx = sub_idx + 1
+        row, col = divmod(sub_idx, cols)
+        is_lone_last = sub_idx == sub_count - 1 and col == 0 and cols == 2
+        cx = gx + col * (cell_w + gap)
+        cy = gy + row * (cell_h + gap)
+        cw = gw if is_lone_last else cell_w
+        color = colors[idx]
+        lbl_fill = _sketch_text_fill(visual, tint_var=color, tint_alpha=0.14, preferred_var="--ink")
+        val_fill = _sketch_text_fill(visual, tint_var=color, tint_alpha=0.14, preferred_var=color)
+        sub_fill = _sketch_text_fill(
+            visual, tint_var=color, tint_alpha=0.14, preferred_var="--muted"
+        )
+        val_text = _plain(item.value) if item.value else None
+        lbl_w = cw - (116.0 if val_text else 34.0)
+        lbl = _svg_truncate(_plain(item.label), lbl_w, 18.0)
+        cell_parts = [
+            f'<rect x="{cx:.1f}" y="{cy:.1f}" width="{cw:.1f}" height="{cell_h:.1f}" rx="14" '
+            f'fill="var(--card)" stroke="none"/>',
+            f'<rect class="sketch-shape" x="{cx:.1f}" y="{cy:.1f}" width="{cw:.1f}" '
+            f'height="{cell_h:.1f}" rx="14" fill="{color}" fill-opacity="0.14" '
+            f'stroke="{color}" stroke-width="2.2"/>',
+            f'<text class="sketch-label" x="{cx + 16:.1f}" y="{cy + cell_h * 0.42:.1f}" '
+            f'font-size="18" {_fill_attrs(lbl_fill)}>{_text(lbl)}</text>',
+        ]
+        if val_text:
+            val_shown = _svg_truncate(val_text, 96.0, 18.0)
+            cell_parts.append(
+                f'<text class="sketch-value" x="{cx + cw - 16:.1f}" y="{cy + cell_h * 0.42:.1f}" '
+                f'font-size="18" {_fill_attrs(val_fill)} text-anchor="end">'
+                f"{_text(val_shown)}</text>"
+            )
+        if item.sub:
+            sub_shown = _svg_truncate(_plain(item.sub), cw - 32.0, 16.0)
+            cell_parts.append(
+                f'<text class="sketch-sub" x="{cx + 16:.1f}" y="{cy + cell_h * 0.76:.1f}" '
+                f'font-size="16" {_fill_attrs(sub_fill)}>{_text(sub_shown)}</text>'
+            )
+        parts.append(
+            f'<g class="sketch-item sketch-region" data-step="{steps[idx]}">'
+            f"{''.join(cell_parts)}</g>"
+        )
+    return "".join(parts)
+
+
+def _rect_border_point(
+    cx: float,
+    cy: float,
+    bw: float,
+    bh: float,
+    tx: float,
+    ty: float,
+    *,
+    pad: float = 4.0,
+) -> tuple[float, float]:
+    dx, dy = tx - cx, ty - cy
+    if abs(dx) < 1e-6 and abs(dy) < 1e-6:
+        return cx, cy
+    half_w = bw / 2.0 + pad
+    half_h = bh / 2.0 + pad
+    scale = min(
+        half_w / abs(dx) if abs(dx) > 1e-6 else float("inf"),
+        half_h / abs(dy) if abs(dy) > 1e-6 else float("inf"),
+    )
+    return cx + dx * scale, cy + dy * scale
+
+
+def _sketch_nodes_svg(
+    sketch: CanvasSketch,
+    steps: Sequence[int],
+    colors: Sequence[str],
+    width: int,
+    height: int,
+) -> str:
+    items = sketch.items
+    count = len(items)
+    if count == 2:
+        bw, bh = min(230.0, (width - 140.0) / 2.0), 152.0
+        centers = [(width * 0.25, height * 0.50), (width * 0.75, height * 0.50)]
+    elif count == 3:
+        bw, bh = min(176.0, (width - 110.0) / 3.0), 148.0
+        centers = [
+            (width * 0.175, height * 0.50),
+            (width * 0.50, height * 0.50),
+            (width * 0.825, height * 0.50),
+        ]
+    elif count == 4:
+        bw, bh = min(230.0, (width - 130.0) / 2.0), 128.0
+        centers = [
+            (width * 0.25, height * 0.26),
+            (width * 0.75, height * 0.26),
+            (width * 0.75, height * 0.74),
+            (width * 0.25, height * 0.74),
+        ]
+    elif count == 5:
+        bw, bh = min(176.0, (width - 104.0) / 3.0), 124.0
+        centers = [
+            (width * 0.175, height * 0.26),
+            (width * 0.50, height * 0.26),
+            (width * 0.825, height * 0.26),
+            (width * 0.67, height * 0.74),
+            (width * 0.33, height * 0.74),
+        ]
+    else:
+        bw, bh = min(176.0, (width - 104.0) / 3.0), 124.0
+        centers = [
+            (width * 0.175, height * 0.26),
+            (width * 0.50, height * 0.26),
+            (width * 0.825, height * 0.26),
+            (width * 0.825, height * 0.74),
+            (width * 0.50, height * 0.74),
+            (width * 0.175, height * 0.74),
+        ]
+
+    links = sketch.links or tuple(
+        SketchLink(source=idx, target=idx + 1) for idx in range(count - 1)
+    )
+    edge_pairs = {(link.source, link.target) for link in links}
+    parts: list[str] = []
+
+    for link in links:
+        sx, sy = centers[link.source]
+        tx, ty = centers[link.target]
+        link_step = max(steps[link.source], steps[link.target])
+        same_row_skip = abs(sy - ty) < 12.0 and abs(tx - sx) > bw * 1.75
+        is_bidirectional = (link.target, link.source) in edge_pairs
+        if same_row_skip:
+            bow_dir = -1.0 if sy < height * 0.50 else 1.0
+            start_x, start_y = sx, sy + bow_dir * (bh / 2.0 + 4.0)
+            end_x, end_y = tx, ty + bow_dir * (bh / 2.0 + 8.0)
+            ctrl_x = (start_x + end_x) / 2.0
+            ctrl_y = sy + bow_dir * (bh / 2.0 + 54.0)
+            path_d = (
+                f"M{start_x:.1f},{start_y:.1f} Q{ctrl_x:.1f},{ctrl_y:.1f} {end_x:.1f},{end_y:.1f}"
+            )
+            mid_x = 0.25 * start_x + 0.5 * ctrl_x + 0.25 * end_x
+            mid_y = 0.25 * start_y + 0.5 * ctrl_y + 0.25 * end_y
+        else:
+            start_x, start_y = _rect_border_point(sx, sy, bw, bh, tx, ty, pad=3.0)
+            end_x, end_y = _rect_border_point(tx, ty, bw, bh, sx, sy, pad=9.0)
+            if is_bidirectional:
+                dx, dy = end_x - start_x, end_y - start_y
+                dist = math.hypot(dx, dy) or 1.0
+                nx, ny = -dy / dist * 20.0, dx / dist * 20.0
+                ctrl_x, ctrl_y = (start_x + end_x) / 2.0 + nx, (start_y + end_y) / 2.0 + ny
+                path_d = (
+                    f"M{start_x:.1f},{start_y:.1f} Q{ctrl_x:.1f},{ctrl_y:.1f} "
+                    f"{end_x:.1f},{end_y:.1f}"
+                )
+                mid_x = 0.25 * start_x + 0.5 * ctrl_x + 0.25 * end_x
+                mid_y = 0.25 * start_y + 0.5 * ctrl_y + 0.25 * end_y
+            else:
+                path_d = f"M{start_x:.1f},{start_y:.1f} L{end_x:.1f},{end_y:.1f}"
+                mid_x, mid_y = (start_x + end_x) / 2.0, (start_y + end_y) / 2.0
+        link_parts = [
+            f'<path d="{path_d}" fill="none" stroke="var(--muted)" stroke-width="2.4" '
+            f'stroke-linecap="round" marker-end="url(#sketch-arrow)"/>'
+        ]
+        if link.label:
+            lbl = _svg_truncate(_plain(link.label), 130.0, 16.0)
+            pw = max(44.0, _svg_text_width(lbl, 16.0) + 18.0)
+            ph = 26.0
+            lx = max(pw / 2.0 + 6.0, min(width - pw / 2.0 - 6.0, mid_x))
+            ly = max(ph / 2.0 + 6.0, min(height - ph / 2.0 - 6.0, mid_y))
+            link_parts.append(
+                f'<rect x="{lx - pw / 2.0:.1f}" y="{ly - ph / 2.0:.1f}" width="{pw:.1f}" '
+                f'height="{ph:.1f}" rx="13" fill="var(--card)" stroke="var(--line)" '
+                f'stroke-width="1.2"/>'
+                f'<text class="sketch-link-label" x="{lx:.1f}" y="{ly + 5.5:.1f}" '
+                f'text-anchor="middle">{_text(lbl)}</text>'
+            )
+        parts.append(f'<g class="sketch-link" data-step="{link_step}">{"".join(link_parts)}</g>')
+
+    for idx, (item, (cx, cy)) in enumerate(zip(items, centers, strict=True)):
+        color = colors[idx]
+        bx, by = cx - bw / 2.0, cy - bh / 2.0
+        val_text = _plain(item.value) if item.value else None
+        sub_text = _plain(item.sub) if item.sub else None
+        lbl_lines = _svg_fit_lines(
+            _plain(item.label),
+            bw - 24.0,
+            18.0 if count >= 5 else 19.0,
+            max_lines=1 if (val_text and sub_text) else 2,
+        )
+        lbl_size = 18 if count >= 5 else 19
+        node_parts = [
+            f'<rect class="sketch-shape" x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" '
+            f'height="{bh:.1f}" rx="14" fill="var(--card)" stroke="{color}" stroke-width="2.4"/>',
+            f'<rect x="{bx + 1:.1f}" y="{by + 1:.1f}" width="{bw - 2:.1f}" height="8" rx="4" '
+            f'fill="{color}" fill-opacity="0.85"/>',
+        ]
+        if val_text and sub_text:
+            val_shown = _svg_truncate(val_text, bw - 28.0, 18.0)
+            sub_shown = _svg_truncate(sub_text, bw - 24.0, 16.0)
+            node_parts.append(
+                f'<text class="sketch-label" x="{cx:.1f}" y="{by + 42:.1f}" '
+                f'font-size="{lbl_size}" text-anchor="middle">{_text(lbl_lines[0])}</text>'
+                f'<text class="sketch-value" x="{cx:.1f}" y="{by + 74:.1f}" '
+                f'font-size="20" fill="{color}" text-anchor="middle">{_text(val_shown)}</text>'
+                f'<text class="sketch-sub" x="{cx:.1f}" y="{by + 104:.1f}" '
+                f'font-size="16" text-anchor="middle">{_text(sub_shown)}</text>'
+            )
+        elif val_text:
+            val_shown = _svg_truncate(val_text, bw - 28.0, 20.0)
+            if len(lbl_lines) == 1:
+                node_parts.append(
+                    f'<text class="sketch-label" x="{cx:.1f}" y="{cy - 4:.1f}" '
+                    f'font-size="{lbl_size}" text-anchor="middle">{_text(lbl_lines[0])}</text>'
+                    f'<text class="sketch-value" x="{cx:.1f}" y="{cy + 32:.1f}" '
+                    f'font-size="21" fill="{color}" text-anchor="middle">{_text(val_shown)}</text>'
+                )
+            else:
+                node_parts.append(
+                    f'<text class="sketch-label" x="{cx:.1f}" y="{by + 40:.1f}" '
+                    f'font-size="{lbl_size}" text-anchor="middle">{_text(lbl_lines[0])}</text>'
+                    f'<text class="sketch-label" x="{cx:.1f}" y="{by + 64:.1f}" '
+                    f'font-size="{lbl_size}" text-anchor="middle">{_text(lbl_lines[1])}</text>'
+                    f'<text class="sketch-value" x="{cx:.1f}" y="{by + 98:.1f}" '
+                    f'font-size="20" fill="{color}" text-anchor="middle">{_text(val_shown)}</text>'
+                )
+        elif sub_text:
+            sub_shown = _svg_truncate(sub_text, bw - 24.0, 16.0)
+            y_lbl = cy - (12 if len(lbl_lines) == 1 else 22)
+            for l_idx, line_str in enumerate(lbl_lines):
+                node_parts.append(
+                    f'<text class="sketch-label" x="{cx:.1f}" y="{y_lbl + l_idx * 24:.1f}" '
+                    f'font-size="{lbl_size}" text-anchor="middle">{_text(line_str)}</text>'
+                )
+            node_parts.append(
+                f'<text class="sketch-sub" x="{cx:.1f}" y="{by + bh - 20:.1f}" '
+                f'font-size="16" text-anchor="middle">{_text(sub_shown)}</text>'
+            )
+        else:
+            start_y = cy + 6.0 - (len(lbl_lines) - 1) * 12.0
+            for l_idx, line_str in enumerate(lbl_lines):
+                node_parts.append(
+                    f'<text class="sketch-label" x="{cx:.1f}" y="{start_y + l_idx * 25:.1f}" '
+                    f'font-size="{lbl_size}" text-anchor="middle">{_text(line_str)}</text>'
+                )
+        parts.append(
+            f'<g class="sketch-item sketch-node" data-step="{steps[idx]}">{"".join(node_parts)}</g>'
+        )
+    return "".join(parts)
+
+
+def _sketch_bars_svg(
+    sketch: CanvasSketch,
+    steps: Sequence[int],
+    colors: Sequence[str],
+    width: int,
+    height: int,
+    *,
+    visual: ThemeSpec | None = None,
+) -> str:
+    items = sketch.items
+    count = len(items)
+    parsed: list[float | None] = [_parse_sketch_number(item.value) for item in items]
+    numeric = [val for val in parsed if val is not None]
+
+    top_pad, bot_pad = 18.0, 18.0
+    row_h = (height - top_pad - bot_pad) / count
+    track_x = 24.0
+    label_size = 18 if count >= 5 else 20
+    val_size = 19 if count >= 5 else 22
+
+    # When no item supplies a numeric value, render ordered label capsules instead of
+    # fabricating percentages or bar lengths.
+    if not numeric:
+        parts: list[str] = []
+        card_w = width - track_x * 2
+        card_h = min(64.0, max(40.0, row_h - 14.0))
+        rx = min(14.0, card_h / 2.0)
+        for idx, item in enumerate(items):
+            color = colors[idx]
+            cy = top_pad + idx * row_h + (row_h - card_h) / 2.0
+            mid_y = cy + card_h / 2.0
+            lbl_fill = _sketch_text_fill(
+                visual, tint_var=color, tint_alpha=0.10, preferred_var="--ink"
+            )
+            sub_fill = _sketch_text_fill(
+                visual, tint_var=color, tint_alpha=0.10, preferred_var="--muted"
+            )
+            badge_r = min(15.0, card_h * 0.32)
+            badge_cx = track_x + 26.0
+            badge_num_fill = _sketch_text_fill(
+                visual,
+                tint_var=color,
+                tint_alpha=0.10,
+                extra_tints=((color, 0.18),),
+                preferred_var=color,
+            )
+            raw_val = _plain(item.value) if item.value else None
+            text_x = badge_cx + badge_r + 16.0
+            text_budget = card_w - (text_x - track_x) - (176.0 if raw_val else 20.0)
+            label_str = _plain(item.label)
+            sub_str = _plain(item.sub) if item.sub else None
+            if sub_str:
+                shown_label = _svg_truncate(label_str, text_budget, float(label_size))
+                shown_sub = _svg_truncate(sub_str, text_budget, 16.0)
+                body_html = (
+                    f'<text class="sketch-label" x="{text_x:.1f}" y="{mid_y - 4.0:.1f}" '
+                    f'font-size="{label_size}" {_fill_attrs(lbl_fill)}>{_text(shown_label)}</text>'
+                    f'<text class="sketch-sub" x="{text_x:.1f}" y="{mid_y + 18.0:.1f}" '
+                    f'font-size="16" {_fill_attrs(sub_fill)}>{_text(shown_sub)}</text>'
+                )
+            else:
+                shown_label = _svg_truncate(label_str, text_budget, float(label_size))
+                body_html = (
+                    f'<text class="sketch-label" x="{text_x:.1f}" '
+                    f'y="{mid_y + label_size * 0.34:.1f}" '
+                    f'font-size="{label_size}" {_fill_attrs(lbl_fill)}>{_text(shown_label)}</text>'
+                )
+            pill_html = (
+                _svg_value_pill(
+                    track_x + card_w - 14.0,
+                    mid_y,
+                    raw_val,
+                    color,
+                    font_size=17.0,
+                    max_width=156.0,
+                    visual=visual,
+                )
+                if raw_val
+                else ""
+            )
+            parts.append(
+                f'<g class="sketch-item sketch-bar sketch-bar-capsule" data-step="{steps[idx]}">'
+                f'<rect x="{track_x:.1f}" y="{cy:.1f}" width="{card_w:.1f}" height="{card_h:.1f}" '
+                f'rx="{rx:.1f}" fill="var(--card)" stroke="none"/>'
+                f'<rect class="sketch-shape" x="{track_x:.1f}" y="{cy:.1f}" width="{card_w:.1f}" '
+                f'height="{card_h:.1f}" rx="{rx:.1f}" fill="{color}" fill-opacity="0.10" '
+                f'stroke="{color}" stroke-width="2"/>'
+                f'<circle cx="{badge_cx:.1f}" cy="{mid_y:.1f}" r="{badge_r:.1f}" '
+                f'fill="{color}" fill-opacity="0.18" stroke="{color}" stroke-width="1.5"/>'
+                f'<text class="sketch-value" x="{badge_cx:.1f}" y="{mid_y + 6.0:.1f}" '
+                f'font-size="16" {_fill_attrs(badge_num_fill)} text-anchor="middle">'
+                f"{idx + 1}</text>"
+                f"{body_html}{pill_html}</g>"
+            )
+        return "".join(parts)
+
+    has_negative = any(val < 0 for val in numeric)
+    value_col = 136.0
+    track_w = width - track_x - value_col - 18.0
+    bar_h = min(38.0, max(20.0, row_h * 0.36))
+    max_abs = max((abs(val) for val in numeric), default=0.0)
+    zero_x = track_x + track_w * 0.5 if has_negative else track_x
+    sub_fill = _sketch_text_fill(visual, tint_var="--card", tint_alpha=0.0, preferred_var="--muted")
+
+    parts = []
+    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+        gx = track_x + track_w * frac
+        is_zero_axis = (has_negative and frac == 0.5) or (not has_negative and frac == 0.0)
+        axis_attrs = (
+            'stroke="var(--ink)" stroke-width="1.6" data-zero-axis="true"'
+            if is_zero_axis
+            else 'stroke="var(--line)" stroke-width="1" stroke-dasharray="4 5"'
+        )
+        parts.append(
+            f'<line x1="{gx:.1f}" y1="{top_pad:.1f}" x2="{gx:.1f}" y2="{height - bot_pad:.1f}" '
+            f"{axis_attrs}/>"
+        )
+    for idx, (item, val) in enumerate(zip(items, parsed, strict=True)):
+        color = colors[idx]
+        val_fill = _sketch_text_fill(visual, tint_var="--card", tint_alpha=0.0, preferred_var=color)
+        ry = top_pad + idx * row_h
+        header_y = ry + min(26.0, row_h * 0.34)
+        track_y = header_y + 10.0
+        label_str = _plain(item.label)
+        sub_str = _plain(item.sub) if item.sub else None
+        if sub_str:
+            lbl_budget = track_w * 0.56
+            shown_label = _svg_truncate(label_str, lbl_budget, float(label_size))
+            lbl_w = _svg_text_width(shown_label, float(label_size))
+            sub_budget = max(80.0, track_w - lbl_w - 16.0)
+            shown_sub = _svg_truncate(sub_str, sub_budget, 16.0)
+            header_html = (
+                f'<text class="sketch-label" x="{track_x:.1f}" y="{header_y:.1f}" '
+                f'font-size="{label_size}">{_text(shown_label)}</text>'
+                f'<text class="sketch-sub" x="{track_x + lbl_w + 12.0:.1f}" y="{header_y:.1f}" '
+                f'font-size="16" {_fill_attrs(sub_fill)}>· {_text(shown_sub)}</text>'
+            )
+        else:
+            shown_label = _svg_truncate(label_str, track_w, float(label_size))
+            header_html = (
+                f'<text class="sketch-label" x="{track_x:.1f}" y="{header_y:.1f}" '
+                f'font-size="{label_size}">{_text(shown_label)}</text>'
+            )
+        val_text = _plain(item.value) if item.value else "—"
+        shown_val = _svg_truncate(val_text, value_col - 6.0, float(val_size))
+        rx = min(10.0, bar_h / 2.0)
+
+        if val is None or val == 0.0 or max_abs <= 0.0:
+            bar_x = zero_x
+            fill_w = 0.0
+            bar_sign = "missing" if val is None else "zero"
+            bar_rect = (
+                f'<rect class="sketch-shape" data-bar-sign="{bar_sign}" x="{bar_x:.1f}" '
+                f'y="{track_y:.1f}" width="0.0" height="{bar_h:.1f}" rx="0.0" '
+                f'fill="{color}" fill-opacity="0" stroke="none" stroke-width="0"/>'
+            )
+        elif has_negative:
+            half_w = track_w * 0.5
+            fill_w = max(4.0, half_w * min(1.0, abs(val) / max_abs))
+            if val < 0:
+                bar_x = zero_x - fill_w
+                bar_sign = "negative"
+            else:
+                bar_x = zero_x
+                bar_sign = "positive"
+            bar_rect = (
+                f'<rect class="sketch-shape" data-bar-sign="{bar_sign}" x="{bar_x:.1f}" '
+                f'y="{track_y:.1f}" width="{fill_w:.1f}" height="{bar_h:.1f}" rx="{rx:.1f}" '
+                f'fill="{color}" fill-opacity="0.82" stroke="{color}" stroke-width="2"/>'
+            )
+        else:
+            fill_w = max(4.0, track_w * min(1.0, val / max_abs))
+            bar_rect = (
+                f'<rect class="sketch-shape" data-bar-sign="positive" x="{track_x:.1f}" '
+                f'y="{track_y:.1f}" width="{fill_w:.1f}" height="{bar_h:.1f}" rx="{rx:.1f}" '
+                f'fill="{color}" fill-opacity="0.82" stroke="{color}" stroke-width="2"/>'
+            )
+
+        parts.append(
+            f'<g class="sketch-item sketch-bar" data-step="{steps[idx]}">'
+            f"{header_html}"
+            f'<rect x="{track_x:.1f}" y="{track_y:.1f}" width="{track_w:.1f}" height="{bar_h:.1f}" '
+            f'rx="{rx:.1f}" fill="var(--surface-alt)" stroke="var(--line)" stroke-width="1.2"/>'
+            f"{bar_rect}"
+            f'<text class="sketch-value" x="{width - 20.0:.1f}" '
+            f'y="{track_y + bar_h * 0.50 + val_size * 0.34:.1f}" '
+            f'font-size="{val_size}" {_fill_attrs(val_fill)} text-anchor="end">'
+            f"{_text(shown_val)}</text>"
+            f"</g>"
+        )
+    return "".join(parts)
+
+
+def _canvas_sketch_svg(
+    sketch: CanvasSketch,
+    *,
+    point_count: int,
+    wide: bool,
+    visual: ThemeSpec | None = None,
+) -> str:
+    """Render a host-owned, theme-token-driven SVG teaching diagram for a canvas first frame."""
+    width, height = (1040, 420) if wide else (640, 440)
+    group_colors: dict[str, str] = {}
+    colors = [_sketch_item_color(item, idx, group_colors) for idx, item in enumerate(sketch.items)]
+    steps = [
+        _sketch_item_step(item, idx, len(sketch.items), point_count)
+        for idx, item in enumerate(sketch.items)
+    ]
+    if sketch.kind == "regions":
+        inner = _sketch_regions_svg(sketch, steps, colors, width, height, visual=visual)
+    elif sketch.kind == "nodes":
+        inner = _sketch_nodes_svg(sketch, steps, colors, width, height)
+    else:
+        inner = _sketch_bars_svg(sketch, steps, colors, width, height, visual=visual)
+    aria = _text(_plain(sketch.caption or sketch.items[0].label))
+    defs = (
+        '<defs><marker id="sketch-arrow" viewBox="0 0 10 10" refX="8" refY="5" '
+        'markerWidth="7" markerHeight="7" orient="auto-start-reverse">'
+        '<path d="M1,1 L9,5 L1,9 z" fill="var(--muted)"/></marker></defs>'
+    )
+    return (
+        f'<svg class="canvas-sketch-svg" data-sketch-kind="{sketch.kind}" '
+        f'viewBox="0 0 {width} {height}" preserveAspectRatio="xMidYMid meet" '
+        f'role="img" aria-label="{aria}">{defs}{inner}</svg>'
+    )
+
+
+def _canvas_first_frame(
+    sketch: CanvasSketch,
+    *,
+    points_html: Sequence[str],
+    point_count: int,
+    summary_text: str | None = None,
+    visual: ThemeSpec | None = None,
+) -> str:
+    """Render the z=0 canvas first frame: themed SVG teaching sketch + synchronized points."""
+    wide = not points_html
+    svg_html = _canvas_sketch_svg(sketch, point_count=point_count, wide=wide, visual=visual)
+    caption_html = (
+        f'<p class="canvas-sketch-caption">{_rich_text(sketch.caption)}</p>'
+        if sketch.caption
+        else ""
+    )
+    stage_html = f'<div class="canvas-sketch-stage">{svg_html}{caption_html}</div>'
+    if points_html:
+        return (
+            f'<div class="canvas-first-frame">{stage_html}'
+            f'<div class="canvas-sketch-points">{"".join(points_html)}</div></div>'
+        )
+    summary_html = (
+        f'<p class="canvas-sketch-summary">{_text(summary_text)}</p>' if summary_text else ""
+    )
+    return f'<div class="canvas-first-frame is-solo">{stage_html}{summary_html}</div>'
+
+
+def render_slide(
+    spec: PageSpec,
+    *,
+    number: int,
+    style: str,
+    runtime: str,
+    theme: ThemeName | None = None,
+    art_direction: ArtDirection | None = None,
+) -> str:
     """Render one page as a self-contained fragment whose blocks are numbered reveal steps."""
     words = _STRINGS[spec.locale]
+    visual = _resolve_page_visual(spec, theme=theme, art_direction=art_direction)
+    active_theme = visual.name
     step = 0
     body: list[str] = []
     stepper = ""
@@ -5307,9 +7785,121 @@ def render_slide(spec: PageSpec, *, number: int, style: str, runtime: str) -> st
     for line in spec.lines:
         step += 1
         body.append(_line(line, step, size, row_width))
-    for index, point in enumerate(spec.points, start=1):
+    if spec.cards:
+        rendered_cards: list[str] = []
+        for index, card in enumerate(spec.cards, start=1):
+            step += 1
+            rendered_cards.append(_card(card, index, step))
+        body.append(f'<div class="cards cards-n{len(spec.cards)}">{"".join(rendered_cards)}</div>')
+    if spec.events:
+        rendered_events: list[str] = []
+        for event in spec.events:
+            step += 1
+            rendered_events.append(_timeline_event(event, step))
+        axis = "timeline-h" if len(spec.events) <= 4 else "timeline-v"
+        cols = f' style="--tl-cols:{len(spec.events)}"' if len(spec.events) <= 4 else ""
+        body.append(
+            f'<div class="timeline {axis} timeline-n{len(spec.events)}"{cols}>'
+            f"{''.join(rendered_events)}</div>"
+        )
+    split_figure_slot = ""
+    split_left_figure = False
+    has_canvas_sketch = (
+        spec.layout == "canvas" and spec.canvas is not None and spec.canvas.sketch is not None
+    )
+    if spec.callout is not None:
         step += 1
-        body.append(_point(point, step, str(index) if spec.layout == "steps" else ""))
+        body.append(_callout(spec.callout, step))
+        if spec.points:
+            supports: list[str] = []
+            for point in spec.points:
+                step += 1
+                supports.append(
+                    f'<div class="pt callout-pt" data-step="{step}">'
+                    f'<span class="mark"></span><span>{_rich_text(point.text)}</span></div>'
+                )
+            body.append(
+                f'<div class="callout-supports callout-s{len(spec.points)}">'
+                f"{''.join(supports)}</div>"
+            )
+    elif spec.split is not None and spec.figure is not None:
+        caption = (
+            f'<span class="split-figure-caption">{_rich_text(spec.split.heading)}</span>'
+            if spec.split.heading
+            else ""
+        )
+        if spec.split.side == "left":
+            split_left_figure = True
+            step += 1
+            split_figure_slot = (
+                f'<div class="slot slot-left split-figure-slot" data-step="{step}">'
+                f"<span>{words['drawing']}</span>{caption}</div>"
+            )
+            for point in spec.points:
+                step += 1
+                body.append(_point(point, step))
+        else:
+            for point in spec.points:
+                step += 1
+                body.append(_point(point, step))
+            step += 1
+            split_figure_slot = (
+                f'<div class="slot slot-right split-figure-slot" data-step="{step}">'
+                f"<span>{words['drawing']}</span>{caption}</div>"
+            )
+    elif spec.split is not None:
+        if spec.split.side == "left":
+            step += 1
+            panel_html = _split_panel(spec.split, step)
+            rendered_points: list[str] = []
+            for point in spec.points:
+                step += 1
+                rendered_points.append(_point(point, step))
+            body.append(
+                f'<div class="split split-left">{panel_html}'
+                f'<div class="split-points">{"".join(rendered_points)}</div></div>'
+            )
+        else:
+            rendered_points = []
+            for point in spec.points:
+                step += 1
+                rendered_points.append(_point(point, step))
+            step += 1
+            panel_html = _split_panel(spec.split, step)
+            body.append(
+                f'<div class="split split-right">'
+                f'<div class="split-points">{"".join(rendered_points)}</div>{panel_html}</div>'
+            )
+    elif has_canvas_sketch and spec.canvas is not None and spec.canvas.sketch is not None:
+        rendered_sketch_points: list[str] = []
+        for point in spec.points:
+            step += 1
+            rendered_sketch_points.append(_point(point, step))
+        body.append(
+            _canvas_first_frame(
+                spec.canvas.sketch,
+                points_html=rendered_sketch_points,
+                point_count=len(spec.points),
+                summary_text=spec.say if not spec.points else None,
+                visual=visual,
+            )
+        )
+    elif spec.layout == "canvas" and not spec.points:
+        if spec.sub:
+            detail_html = f'<p class="callout-detail">{_text(spec.say)}</p>' if spec.say else ""
+            body.append(
+                f'<section class="callout-hero canvas-fallback">'
+                f'<p class="callout-headline">{_rich_text(spec.sub)}</p>{detail_html}</section>'
+            )
+        elif spec.say:
+            body.append(
+                f'<section class="callout-hero canvas-fallback">'
+                f'<p class="callout-headline">{_text(spec.say)}</p></section>'
+            )
+    else:
+        for index, point in enumerate(spec.points, start=1):
+            step += 1
+            body.append(_point(point, step, str(index) if spec.layout == "steps" else ""))
     columns = [column for column in (spec.left, spec.right) if column is not None]
     if columns:
         rendered: list[str] = []
@@ -5319,13 +7909,23 @@ def render_slide(spec: PageSpec, *, number: int, style: str, runtime: str) -> st
         body.append(f'<div class="cols">{"".join(rendered)}</div>')
     slot = spec.figure_slot()
     placeholder = (
-        f'<div class="slot slot-{(slot or "figure-right").removeprefix("figure-")}">'
-        f"<span>{words['building'] if spec.demo is not None else words['drawing']}</span></div>"
-        if slot is not None
-        else ""
+        split_figure_slot
+        if split_figure_slot
+        else (
+            f'<div class="slot slot-{(slot or "figure-right").removeprefix("figure-")}">'
+            f"<span>{words['building'] if spec.demo is not None else words['drawing']}</span></div>"
+            if slot is not None and slot != "canvas-full"
+            else ""
+        )
     )
     classes = [f"lec-{spec.layout}", f"n{len(spec.points)}"]
-    if slot in {"figure-right", "figure-scene"} or (chart and spec.points):
+    if has_canvas_sketch:
+        classes.append("has-sketch")
+    if spec.split is not None:
+        classes.append(f"split-{spec.split.side}")
+    if split_left_figure:
+        classes.append("has-figure-left")
+    elif slot in {"figure-right", "figure-scene"} or (chart and spec.points):
         classes.append("has-figure")
     if slot == "figure-scene":
         classes.append("has-scene")
@@ -5338,12 +7938,32 @@ def render_slide(spec: PageSpec, *, number: int, style: str, runtime: str) -> st
         if not any(line.note for line in spec.lines):
             classes.append("no-notes")
     heading = _rich_text(spec.title, INLINE_TITLE_MATH)
-    sub = f'<p class="sub">{_rich_text(spec.sub)}</p>' if spec.sub else ""
+    eyebrow = (
+        f'<p class="lec-eyebrow">{_text(visual.art_direction.name)}</p>'
+        if spec.layout == "title" and visual.art_direction is not None
+        else ""
+    )
+    sub = (
+        f'<p class="sub">{_rich_text(spec.sub)}</p>'
+        if spec.sub and not (spec.layout == "canvas" and not spec.points and not has_canvas_sketch)
+        else ""
+    )
+    learner_payload: dict[str, Any] | None = None
+    if spec.learner is not None:
+        base_learner = spec.learner.model_dump(mode="json", exclude_none=True)
+        if visual.art_direction is not None:
+            learner_payload = {
+                **base_learner,
+                "art_direction": visual.art_direction.model_dump(mode="json"),
+            }
+        else:
+            base_learner.pop("art_direction", None)
+            learner_payload = {**base_learner, "theme": active_theme}
     script = json.dumps(
         {
             "version": 1,
             "title": spec.title,
-            **({"learner": spec.learner.model_dump(mode="json")} if spec.learner else {}),
+            **({"learner": learner_payload} if learner_payload is not None else {}),
             "steps": [
                 # The lecture waits on a step that carries choices until the right one is picked.
                 {"say": text, **({"choice": choices} if choices and index == 1 else {})}
@@ -5353,16 +7973,42 @@ def render_slide(spec: PageSpec, *, number: int, style: str, runtime: str) -> st
         ensure_ascii=False,
         separators=(",", ":"),
     ).replace("<", "\\u003c")
+    theme_tokens = _themes.slide_tokens_css(visual)
+    stylesheet = f"{style}\n{theme_tokens}" if style else theme_tokens
+    before_body = placeholder if split_left_figure else ""
+    after_body = "" if split_left_figure else placeholder
+    custom_attrs = (
+        f' data-mode="{visual.polarity}" data-typography="{visual.art_direction.typography}"'
+        if visual.art_direction is not None
+        else ""
+    )
+    source_record = spec.model_dump(mode="json", exclude_none=True, exclude_defaults=True)
+    if visual.art_direction is not None:
+        source_record["art_direction"] = visual.art_direction.model_dump(mode="json")
     return (
-        f'<div lang="{spec.locale}" class="lec {" ".join(classes)}"{sizing}>'
-        f'<header class="lec-head" data-step="0"><h1>{heading}</h1>{sub}</header>'
+        f'<div class="lec {" ".join(classes)}" lang="{spec.locale}" '
+        f'data-theme="{active_theme}"{custom_attrs}{sizing}>'
+        f'<header class="lec-head" data-step="0">{eyebrow}<h1>{heading}</h1>{sub}</header>'
         f"{stepper}"
-        f'<main class="lec-body">{"".join(body)}</main>{chart}{placeholder}'
+        f'{before_body}<main class="lec-body">{"".join(body)}</main>{chart}{after_body}'
         f'<span class="lec-no">{number}</span></div>'
         f'<script type="application/json" id="lecture-script">{script}</script>'
-        f"{page_source(spec.model_dump(mode='json', exclude_none=True, exclude_defaults=True))}"
-        f"<style>{style}</style><script>{runtime}</script>"
+        f"{page_source(source_record)}"
+        f"<style>{stylesheet}</style><script>{runtime}</script>"
     )
+
+
+def _minimal_node_env() -> dict[str, str]:
+    return {"PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8"}
+
+
+async def _terminate_subprocess(process: asyncio.subprocess.Process) -> None:
+    if process.returncode is None:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+    await process.wait()
 
 
 async def _script_fault(script: str, module: bool) -> str | None:
@@ -5379,12 +8025,16 @@ async def _script_fault(script: str, module: bool) -> str | None:
             str(path),
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
+            env=_minimal_node_env(),
         )
         try:
             _, complaint = await asyncio.wait_for(process.communicate(), 10)
         except asyncio.TimeoutError:
-            process.kill()
+            await _terminate_subprocess(process)
             return None
+        except BaseException:
+            await _terminate_subprocess(process)
+            raise
     if process.returncode == 0:
         return None
     lines = [line for line in complaint.decode("utf-8", "replace").splitlines() if "Error" in line]
@@ -5424,16 +8074,51 @@ async def _script_stops(fragment: str, scripts: Sequence[str]) -> str | None:
             *paths,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
+            env=_minimal_node_env(),
         )
         try:
             _, complaint = await asyncio.wait_for(process.communicate(), 8)
         except asyncio.TimeoutError:
-            process.kill()
+            await _terminate_subprocess(process)
             return None
+        except BaseException:
+            await _terminate_subprocess(process)
+            raise
     if process.returncode != 3:
         return None
     lines = complaint.decode("utf-8", "replace").strip().splitlines()
     return lines[-1].strip() if lines else None
+
+
+async def _check_animation_fragment(fragment: str) -> str | None:
+    """Validate an animation fragment's structure and scripts; None when usable."""
+    if "CS.mount(" not in fragment or 'id="stage"' not in fragment:
+        return (
+            "An animation is one .stage element with id stage and a script that "
+            "calls CS.mount with its steps."
+        )
+    scripts = [
+        (block.group(2), "module" in block.group(1))
+        for block in _SCRIPT_BLOCK.finditer(fragment)
+        if "json" not in block.group(1) and block.group(2).strip()
+    ]
+    if not scripts:
+        return "An animation needs a <script> block that calls CS.mount with its steps."
+    for script, module in scripts:
+        fault = await _script_fault(script, module)
+        if fault is not None:
+            return (
+                f"The animation's script has a syntax error: {fault}. "
+                "Fix it and return the complete animation."
+            )
+    if not any(module for _, module in scripts):
+        thrown = await _script_stops(fragment, [script for script, _ in scripts])
+        if thrown is not None:
+            return (
+                f"The animation's script fails when running its steps: {thrown}. "
+                "Fix that mistake and return the complete corrected animation."
+            )
+    return None
 
 
 async def checked_demo(source: str, *, language: str = "zh") -> str:
@@ -5477,6 +8162,15 @@ def lecture_script(source: str) -> dict[str, Any] | None:
     if match is None:
         return None
     return cast("dict[str, Any]", json.loads(match.group(1)))
+
+
+def lecture_source(source: str) -> dict[str, Any] | None:
+    """Read the page record carried by a slide Item; other Items return None."""
+    match = _SOURCE.search(source)
+    if match is None:
+        return None
+    parsed = json.loads(match.group(1))
+    return cast("dict[str, Any]", parsed) if isinstance(parsed, dict) else None
 
 
 def lecture_outline(pages: Sequence[tuple[str, str]]) -> list[dict[str, Any]]:
@@ -5537,10 +8231,81 @@ def _scene_payload(
     }
 
 
+_CANVAS_STYLE = re.compile(r"<style\b[^>]*>.*?</style\s*>", re.DOTALL | re.IGNORECASE)
+_CANVAS_STEPS_RE = re.compile(r"Step cues \((\d+) steps? total")
+_CANVAS_THEME_RE = re.compile(r"Active theme:\s*([a-z-]+)")
+_SPLIT_FIG_STYLE_RE = re.compile(
+    r'<style id="lecture-split-figure-style">.*?</style>', re.DOTALL | re.IGNORECASE
+)
+_SPLIT_FIG_SCRIPT_RE = re.compile(
+    r'<script id="lecture-split-figure-cue">.*?</script>', re.DOTALL | re.IGNORECASE
+)
+_SPLIT_FIG_STYLE = (
+    '<style id="lecture-split-figure-style">'
+    "html:not(.split-fig-shown) body{"
+    "opacity:0!important;visibility:hidden!important;pointer-events:none!important;}"
+    "html.split-fig-ready body{transition:opacity 280ms ease;}"
+    "</style>"
+)
+_SPLIT_FIG_SCRIPT = (
+    '<script id="lecture-split-figure-cue">(()=>{'
+    "const target=__STEP__;"
+    "const root=document.documentElement;"
+    'const set=(show)=>{root.classList.toggle("split-fig-shown",show);'
+    'root.classList.add("split-fig-ready");};'
+    "const browse=setTimeout(()=>set(true),240);"
+    'addEventListener("message",(e)=>{'
+    "const m=e.data;"
+    'if(m?.type!=="interax-component-event"||m.topic!=="lecture:cue")return;'
+    "clearTimeout(browse);"
+    "const c=m.payload??{};"
+    'const narrated=c.mode==="step"&&Number.isInteger(c.step);'
+    "set(!narrated||c.step>=target);"
+    "});})();</script>"
+)
+
+
+def _unwrap_split_figure(fragment: str) -> str:
+    """Remove host-injected split-figure reveal style/script from a figure fragment."""
+    cleaned = fragment.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.split("\n", 1)[1] if "\n" in cleaned else ""
+        cleaned = cleaned.rsplit("```", 1)[0].strip()
+    cleaned = _SPLIT_FIG_STYLE_RE.sub("", cleaned)
+    return _SPLIT_FIG_SCRIPT_RE.sub("", cleaned).strip()
+
+
+def _wrap_split_figure(fragment: str, step: int) -> str:
+    """Wrap a split-layout figure iframe with a lecture:cue reveal bridge keyed to its step."""
+    cleaned = _unwrap_split_figure(fragment)
+    script = _SPLIT_FIG_SCRIPT.replace("__STEP__", str(step))
+    return f"{_SPLIT_FIG_STYLE}{cleaned}{script}"
+
+
+_CANVAS_STREAM_SEM_ATTR = "_lecture_canvas_stream_sem"
+
+
+def _canvas_stream_semaphore(agent: SessionAgent) -> asyncio.Semaphore:
+    """Return the per-session semaphore capping simultaneously open canvas model streams."""
+    loop = asyncio.get_running_loop()
+    cached = getattr(agent, _CANVAS_STREAM_SEM_ATTR, None)
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] is loop:
+        return cast("asyncio.Semaphore", cached[1])
+    sem = asyncio.Semaphore(HEAVY_VISUAL_LANES)
+    setattr(agent, _CANVAS_STREAM_SEM_ATTR, (loop, sem))
+    return sem
+
+
 class LectureExecutor:
     """Render slides from their page record at once; let a worker draw the figures."""
 
-    def __init__(self, context: WorkflowContext) -> None:
+    def __init__(
+        self,
+        context: WorkflowContext,
+        *,
+        confirmed_canvas_outputs: dict[str, tuple[int, str, bool]] | None = None,
+        canvas_interactive_flags: dict[str, bool] | None = None,
+    ) -> None:
         agent = context.agent
         skill = agent._load_skill()  # pyright: ignore[reportPrivateUsage]
         if skill is None:
@@ -5549,57 +8314,476 @@ class LectureExecutor:
         self.language = _locale(context.conversation_language) or "zh"
         self.style = skill.read("materials/slide.css")
         self.runtime = skill.read("materials/slide.js")
-        kit_styles = (
-            skill.read("materials/anim/tokens.css"),
-            skill.read("materials/anim/anim.css"),
+        anim_style = skill.read("materials/anim/anim.css")
+        english_style = re.sub(r"/\*.*?\*/", "", anim_style, flags=re.S)
+        self.known_kit_styles = frozenset(
+            {
+                skill.read("materials/anim/tokens.css"),
+                anim_style,
+                english_style,
+                *(_themes.anim_tokens_css(name) for name in _themes.THEME_NAMES),
+            }
         )
         # The library's own comment shows how to load it, closing tag included,
         # and inlined that tag would end the script early.
         kit_script = skill.read("materials/anim/anim.js").replace("</script>", "<\\/script>")
         # The bundled player is also used standalone by the Chinese course catalogue.
-        english_styles = tuple(re.sub(r"/\*.*?\*/", "", css, flags=re.S) for css in kit_styles)
         english_script = re.sub(r"/\*.*?\*/|^[ \t]*//[^\n]*", "", kit_script, flags=re.S | re.M)
         for key in ("restart", "prev", "next", "play", "pause", "progress", "space"):
             english_script = english_script.replace(_STRINGS["zh"][key], _STRINGS["en"][key])
         self.kits = {
-            "zh": (kit_styles, kit_script),
-            "en": (english_styles, english_script),
+            "zh": (anim_style, kit_script),
+            "en": (english_style, english_script),
         }
         self.scene_style = skill.read("materials/scene/scene.css")
         self.scene_script = skill.read("materials/scene/scene.js")
+        canvas_contract = skill.items.for_kind(CANVAS_KIND)
+        self.canvas_max_chars: int | None = (
+            canvas_contract.max_generated_chars if canvas_contract is not None else None
+        )
         self.worker = UpstreamExecutor(
             agent,
             agent._normalize_run_config(None),  # pyright: ignore[reportPrivateUsage]
             max_turns=agent.max_turns,
         )
+        run_config = agent._normalize_run_config(None)  # pyright: ignore[reportPrivateUsage]
+        self.canvas_worker = self._build_canvas_worker(
+            agent, run_config=run_config, max_tokens=CANVAS_STANDARD_MAX_TOKENS
+        )
+        self.interactive_canvas_worker = self._build_canvas_worker(
+            agent, run_config=run_config, max_tokens=CANVAS_INTERACTIVE_MAX_TOKENS
+        )
+        self._detached_canvas_tasks: set[asyncio.Task[str]] = set()
+        self.confirmed_canvas_outputs: dict[str, tuple[int, str, bool]] = (
+            confirmed_canvas_outputs if confirmed_canvas_outputs is not None else {}
+        )
+        self.canvas_interactive_flags: dict[str, bool] = (
+            canvas_interactive_flags if canvas_interactive_flags is not None else {}
+        )
+
+    @staticmethod
+    def _build_canvas_worker(
+        agent: SessionAgent,
+        *,
+        run_config: Any,
+        max_tokens: int,
+    ) -> UpstreamExecutor:
+        canvas_agent = copy.copy(agent)
+        canvas_agent.max_generation_retries = 0
+        canvas_agent.model_settings = agent.model_settings.resolve(
+            ModelSettings(max_tokens=max_tokens)
+        )
+        return UpstreamExecutor(canvas_agent, run_config, max_turns=1)
+
+    def _track_detached_task(self, task: asyncio.Task[str]) -> None:
+        """Retain a cancelled canvas task until its cleanup finishes and consume any exception."""
+        self._detached_canvas_tasks.add(task)
+
+        def _cleanup(finished: asyncio.Task[str]) -> None:
+            self._detached_canvas_tasks.discard(finished)
+            if not finished.cancelled():
+                finished.exception()
+
+        task.add_done_callback(_cleanup)
+
+    async def drain_detached_canvas_tasks(self, timeout: float = 2.0) -> None:
+        """Wait briefly for any cancelled canvas cleanup tasks to finish on workflow exit."""
+        pending = [task for task in self._detached_canvas_tasks if not task.done()]
+        if not pending:
+            return
+        _, still_pending = await asyncio.wait(pending, timeout=timeout)
+        if still_pending:
+            for task in still_pending:
+                task.cancel()
+            await asyncio.wait(still_pending, timeout=0.5)
+
+    def _existing_item_html(self, item: _PlanItemLike) -> str | None:
+        """Read the current active HTML of a renderboard item when revising it."""
+        operation = item.renderboard_operation
+        if (
+            operation is None
+            or operation.action != "update_item"
+            or operation.pageid is None
+            or operation.item_id is None
+        ):
+            return None
+        status = self.agent.read_status()
+        existing = next(
+            (
+                entry
+                for entry in status.renderboard.items
+                if entry.pageid == operation.pageid
+                and entry.item_id == operation.item_id
+                and not entry.deleted
+            ),
+            None,
+        )
+        if existing is None:
+            return None
+        try:
+            return (self.agent.workspace_root / existing.html_path).read_text(encoding="utf-8")
+        except OSError:
+            return None
+
+    def _apply_worker_patch_if_needed(
+        self,
+        built: str,
+        item: _PlanItemLike,
+        *,
+        reject_placeholder_patch: bool = False,
+    ) -> str:
+        """Apply a JSON exact-edit patch from an update_item Worker when returned."""
+        operation = item.renderboard_operation
+        if operation is None or operation.action != "update_item":
+            return built
+        stripped = built.strip()
+        fenced = re.search(
+            r"(?:^|\n)```(?:[a-zA-Z0-9_-]+)?[ \t]*\r?\n(.*?)\r?\n```",
+            stripped,
+            flags=re.DOTALL,
+        )
+        candidate = (fenced.group(1) if fenced else stripped).strip()
+        if not candidate.startswith(("{", "[")):
+            return built
+        existing = self._existing_item_html(item)
+        if existing is None:
+            raise ValueError("cannot apply JSON patch without existing item HTML")
+        if reject_placeholder_patch and (
+            'class="interax-preparing"' in existing or 'data-canvas-fallback="silent"' in existing
+        ):
+            raise ValueError(
+                "cannot apply JSON patch to an uninitialized canvas placeholder; "
+                "return the complete standalone HTML/SVG fragment"
+            )
+        return _WorkerTextPatch.model_validate_json(candidate).apply(existing)
+
+    async def _hide_canvas_item(
+        self,
+        item: _PlanItemLike,
+        *,
+        status: StatusDocument | None = None,
+    ) -> None:
+        """Hide the canvas RenderboardItem at host level so clicks reach the z=0 slide."""
+        operation = item.renderboard_operation
+        pageid = operation.pageid if operation is not None else item.pageid
+        if pageid is None:
+            return
+        current = status if status is not None else self.agent.read_status()
+        existing = next(
+            (
+                entry
+                for entry in current.renderboard.items
+                if entry.pageid == pageid and entry.item_id == CANVAS_ITEM and not entry.deleted
+            ),
+            None,
+        )
+        if existing is None or existing.hidden:
+            return
+        board = self.agent._ensure_renderboard()  # pyright: ignore[reportPrivateUsage]
+        try:
+            await asyncio.to_thread(
+                board.apply,
+                RenderboardOperation(
+                    action="hide_item",
+                    pageid=pageid,
+                    item_id=CANVAS_ITEM,
+                    expected_revision=existing.active_revision,
+                ),
+            )
+        except ValueError:
+            return
+
+    def _item_visual(
+        self,
+        item: _PlanItemLike,
+        explicit_theme: str | None = None,
+        explicit_art: object = None,
+        *,
+        status: StatusDocument | None = None,
+    ) -> ThemeSpec:
+        """Resolve the ThemeSpec for a non-slide item from payload, sibling slide, or course."""
+        parsed_explicit_art = _themes.parse_art_direction(explicit_art)
+        if parsed_explicit_art is not None:
+            return _themes.compile_art_direction(parsed_explicit_art)
+        matched = _themes.normalize_theme(explicit_theme)
+        if matched is not None:
+            return _themes.THEMES[matched]
+        current = status if status is not None else self.agent.read_status()
+        sibling_id = item.id.removesuffix(f"-{item.kind}")
+        operation = item.renderboard_operation
+        pageid = operation.pageid if operation is not None else item.pageid
+        for plan_item in reversed(current.plan_items):
+            if plan_item.kind != SLIDE_KIND:
+                continue
+            if plan_item.id != sibling_id and (pageid is None or plan_item.pageid != pageid):
+                continue
+            try:
+                written = json.loads(plan_item.instruction)
+            except ValueError:
+                continue
+            if isinstance(written, dict):
+                raw_art = (
+                    written.get("art_direction")
+                    if "art_direction" in written
+                    else written.get("design")
+                )
+                page_art = _themes.parse_art_direction(raw_art)
+                if page_art is not None:
+                    return _themes.compile_art_direction(page_art)
+                page_theme = _themes.normalize_theme(written.get("theme"))
+                if page_theme is not None:
+                    return _themes.THEMES[page_theme]
+                learner_raw = written.get("learner")
+                learner_dict = (
+                    cast("dict[str, Any]", learner_raw) if isinstance(learner_raw, dict) else {}
+                )
+                learner_art = _themes.parse_art_direction(
+                    learner_dict.get("art_direction")
+                    if "art_direction" in learner_dict
+                    else learner_dict.get("design")
+                )
+                if learner_art is not None:
+                    return _themes.compile_art_direction(learner_art)
+                taught_theme, taught_art = _taught_visual(self.agent, status=current)
+                if learner_dict.get("theme") is None and taught_art is not None:
+                    return _themes.compile_art_direction(taught_art)
+                resolved = _themes.resolve_theme(
+                    learner_dict.get("theme"),
+                    style=learner_dict.get("style"),
+                    default=taught_theme or _themes.DEFAULT_THEME,
+                )
+                return _themes.THEMES[resolved]
+        if pageid is not None:
+            slide = next(
+                (
+                    entry
+                    for entry in current.renderboard.items
+                    if entry.pageid == pageid and entry.item_id == SLIDE_ITEM and not entry.deleted
+                ),
+                None,
+            )
+            if slide is not None:
+                try:
+                    source = (self.agent.workspace_root / slide.html_path).read_text(
+                        encoding="utf-8"
+                    )
+                    carried = lecture_source(source)
+                except (OSError, ValueError):
+                    carried = None
+                if carried is not None:
+                    raw_art = (
+                        carried.get("art_direction")
+                        if "art_direction" in carried
+                        else carried.get("design")
+                    )
+                    from_slide_art = _themes.parse_art_direction(raw_art)
+                    if from_slide_art is not None:
+                        return _themes.compile_art_direction(from_slide_art)
+                    from_slide = _themes.normalize_theme(carried.get("theme"))
+                    if from_slide is not None:
+                        return _themes.THEMES[from_slide]
+        taught_theme, taught_art = _taught_visual(self.agent, status=current)
+        if taught_art is not None:
+            return _themes.compile_art_direction(taught_art)
+        if taught_theme is not None:
+            return _themes.THEMES[taught_theme]
+        from_instruction = _CANVAS_THEME_RE.search(item.instruction)
+        if from_instruction is not None:
+            matched_inst = _themes.normalize_theme(from_instruction.group(1))
+            if matched_inst is not None:
+                return _themes.THEMES[matched_inst]
+        return _themes.THEMES[_themes.DEFAULT_THEME]
+
+    def _item_theme(
+        self,
+        item: _PlanItemLike,
+        explicit: str | None = None,
+        *,
+        status: StatusDocument | None = None,
+    ) -> ThemeName:
+        """Resolve the preset ThemeName for a non-slide item (fallback to DEFAULT_THEME)."""
+        visual = self._item_visual(item, explicit_theme=explicit, status=status)
+        matched = _themes.normalize_theme(visual.name)
+        return matched if matched is not None else _themes.DEFAULT_THEME
+
+    def _canvas_step_count(
+        self,
+        item: _PlanItemLike,
+        *,
+        status: StatusDocument | None = None,
+    ) -> int:
+        """Resolve the spoken step count for a canvas item from its sibling slide or brief."""
+        current = status if status is not None else self.agent.read_status()
+        sibling_id = item.id.removesuffix(f"-{item.kind}")
+        operation = item.renderboard_operation
+        pageid = operation.pageid if operation is not None else item.pageid
+        for plan_item in reversed(current.plan_items):
+            if plan_item.kind != SLIDE_KIND:
+                continue
+            if plan_item.id != sibling_id and (pageid is None or plan_item.pageid != pageid):
+                continue
+            try:
+                written = json.loads(plan_item.instruction)
+                return len(parse_page(written).narration())
+            except ValueError:
+                continue
+        if pageid is not None:
+            slide = next(
+                (
+                    entry
+                    for entry in current.renderboard.items
+                    if entry.pageid == pageid and entry.item_id == SLIDE_ITEM and not entry.deleted
+                ),
+                None,
+            )
+            if slide is not None:
+                try:
+                    source = (self.agent.workspace_root / slide.html_path).read_text(
+                        encoding="utf-8"
+                    )
+                    script = lecture_script(source)
+                except (OSError, ValueError):
+                    script = None
+                if script is not None and isinstance(script.get("steps"), list):
+                    return len(script["steps"])
+        from_instruction = _CANVAS_STEPS_RE.search(str(item.instruction))
+        return int(from_instruction.group(1)) if from_instruction is not None else 0
+
+    def _canvas_is_interactive(
+        self,
+        item: _PlanItemLike,
+        *,
+        status: StatusDocument | None = None,
+    ) -> bool:
+        """Resolve whether a canvas item requests interactive JS controls."""
+        pinned = self.canvas_interactive_flags.get(item.id)
+        if pinned is not None:
+            return pinned
+        current = status if status is not None else self.agent.read_status()
+        sibling_id = item.id.removesuffix(f"-{item.kind}")
+        for plan_item in reversed(current.plan_items):
+            if plan_item.kind != SLIDE_KIND or plan_item.id != sibling_id:
+                continue
+            try:
+                written = json.loads(plan_item.instruction)
+            except ValueError:
+                continue
+            if isinstance(written, dict) and isinstance(written.get("canvas"), dict):
+                return bool(cast("dict[str, Any]", written["canvas"]).get("interactive", False))
+        instruction_text = str(item.instruction)
+        if "Interaction: light offline interaction is requested" in instruction_text:
+            return True
+        if "Interaction: craft bespoke non-template visual storytelling" in instruction_text:
+            return False
+        operation = item.renderboard_operation
+        pageid = operation.pageid if operation is not None else item.pageid
+        if pageid is not None:
+            slide = next(
+                (
+                    entry
+                    for entry in current.renderboard.items
+                    if entry.pageid == pageid and entry.item_id == SLIDE_ITEM and not entry.deleted
+                ),
+                None,
+            )
+            if slide is not None:
+                try:
+                    source = (self.agent.workspace_root / slide.html_path).read_text(
+                        encoding="utf-8"
+                    )
+                    carried = lecture_source(source)
+                except (OSError, ValueError):
+                    carried = None
+                if isinstance(carried, dict) and isinstance(carried.get("canvas"), dict):
+                    return bool(cast("dict[str, Any]", carried["canvas"]).get("interactive", False))
+        return False
+
+    def _split_figure_step(self, item: _PlanItemLike) -> int | None:
+        """Return the lecture:cue step that reveals a split page's figure, else None."""
+        status = self.agent.read_status()
+        sibling_id = item.id.removesuffix(f"-{item.kind}")
+        operation = item.renderboard_operation
+        pageid = operation.pageid if operation is not None else item.pageid
+        for plan_item in reversed(status.plan_items):
+            if plan_item.kind != SLIDE_KIND:
+                continue
+            if plan_item.id != sibling_id and (pageid is None or plan_item.pageid != pageid):
+                continue
+            try:
+                spec = parse_page(json.loads(plan_item.instruction))
+            except ValueError:
+                continue
+            if spec.layout == "split" and spec.split is not None and spec.figure is not None:
+                return 1 if spec.split.side == "left" else len(spec.points) + 1
+            return None
+        if pageid is not None:
+            slide = next(
+                (
+                    entry
+                    for entry in status.renderboard.items
+                    if entry.pageid == pageid and entry.item_id == SLIDE_ITEM and not entry.deleted
+                ),
+                None,
+            )
+            if slide is not None:
+                try:
+                    source = (self.agent.workspace_root / slide.html_path).read_text(
+                        encoding="utf-8"
+                    )
+                    carried = lecture_source(source)
+                    spec = parse_page(carried) if carried is not None else None
+                except (OSError, ValueError):
+                    spec = None
+                if (
+                    spec is not None
+                    and spec.layout == "split"
+                    and spec.split is not None
+                    and spec.figure is not None
+                ):
+                    return 1 if spec.split.side == "left" else len(spec.points) + 1
+        return None
 
     async def execute(self, context: TaskContext, emit: EventEmitter) -> str:
         item = context.item
         language = self.language
         if item.kind == DEMO_KIND:
             language = _slide_language(context.session.snapshot(), item.pageid) or language
-        styles, script = self.kits[language]
-        kit = (
-            "".join(f"<style>{style}</style>" for style in styles)
-            + ANIMATION_FIT
-            + f"<script>{script}</script>"
-            + ANIMATION_BRIDGE
-        )
+        anim_style, script = self.kits[language]
         if item.kind == DEMO_KIND and item.instruction.startswith(SCENE_INSTRUCTION):
             written = json.loads(item.instruction[len(SCENE_INSTRUCTION) :])
             scene = Scene.model_validate(written["scene"])
             changes = [Change.model_validate(change) for change in written["changes"]]
+            scene_visual = self._item_visual(
+                item,
+                explicit_theme=written.get("theme"),
+                explicit_art=written.get("art_direction"),
+            )
             described = json.dumps(
                 _scene_payload(scene, changes, written["offset"]),
                 ensure_ascii=False,
             ).replace("</", "<\\/")
+            scene_styles = (
+                _themes.anim_tokens_css(scene_visual),
+                anim_style,
+                self.scene_style,
+            )
             return (
-                "".join(f"<style>{style}</style>" for style in (*styles, self.scene_style))
+                "".join(f"<style>{style}</style>" for style in scene_styles)
                 + '<div class="scene" id="scene"></div>'
                 + f'<script type="application/json" id="scene-data">{described}</script>'
                 + f"<script>{self.scene_script}</script>"
             )
         if item.kind == DEMO_KIND and item.instruction.startswith(ANIMATE_INSTRUCTION):
+            anim_visual = self._item_visual(item)
+            kit = (
+                "".join(
+                    f"<style>{style}</style>"
+                    for style in (_themes.anim_tokens_css(anim_visual), anim_style)
+                )
+                + ANIMATION_FIT
+                + f"<script>{script}</script>"
+                + ANIMATION_BRIDGE
+            )
             written, _, redrawn = item.instruction.partition(REDRAWS_MARK)
             written, _, adapted = written.partition(ADAPTS_MARK)
             brief, _, base_page = written.partition(CONTINUES_MARK)
@@ -5638,7 +8822,9 @@ class LectureExecutor:
                     own_styles = [
                         style
                         for style in _SCENE_STYLE.findall(source)
-                        if style not in styles and f"<style>{style}</style>" != ANIMATION_FIT
+                        if style not in self.known_kit_styles
+                        and not style.startswith(":root{--color-bg:")
+                        and f"<style>{style}</style>" != ANIMATION_FIT
                     ]
                     scene = "\n".join(
                         [
@@ -5653,16 +8839,16 @@ class LectureExecutor:
                 replace(context, item=item.model_copy(update={"instruction": brief})), emit
             )
             fragment = re.sub(r"^```(?:html)?\s*|\s*```$", "", built.strip())
-            if "CS.mount(" not in fragment or 'id="stage"' not in fragment:
+            animation_error = await _check_animation_fragment(fragment)
+            if animation_error is not None:
                 if item.attempts < item.max_attempts:
-                    raise ValueError(
-                        "An animation is one .stage element with id stage and a script that "
-                        "calls CS.mount with its steps."
-                    )
+                    raise ValueError(animation_error)
                 # The words of the beats are already being spoken; an animation
                 # that never came gives way to its captions, lit one by one, not to a blank slot.
                 captions = re.findall(r"(?m)^\d+\. (.+)$", brief.partition("Return one HTML")[0])
-                logger.warning("Animation %s gave way to its captions", item.id)
+                logger.warning(
+                    "Animation %s gave way to its captions: %s", item.id, animation_error
+                )
                 listed = "".join(f"<li>{html.escape(caption)}</li>" for caption in captions)
                 steps = ",".join(
                     f"{{caption:{json.dumps(html.escape(caption))},apply(stage){{"
@@ -5686,12 +8872,16 @@ class LectureExecutor:
                 + _DEMO_FIT
             )
         if item.kind == DEMO_KIND:
+            demo_visual = self._item_visual(item)
+            theme_style = f"<style>{_themes.slide_tokens_css(demo_visual)}</style>"
             built = await self.worker.execute(context, emit)
             try:
                 # What a demo shows is in its markup and its script; its style
                 # sheet tells a model that cannot see the demo nothing it could say aloud.
-                return await checked_demo(built, language=language) + page_source(
-                    {"demo": _SCENE_STYLE.sub("", built)}
+                return (
+                    theme_style
+                    + await checked_demo(built, language=language)
+                    + page_source({"demo": _SCENE_STYLE.sub("", built)})
                 )
             except ValueError as error:
                 if item.attempts < item.max_attempts:
@@ -5699,18 +8889,228 @@ class LectureExecutor:
                 if isinstance(error, DemoStops):
                     # A dry run is not a browser: its last word does not take a demo away.
                     logger.warning("Demo %s is shown though its dry run threw: %s", item.id, error)
-                    return error.shown
+                    return theme_style + error.shown
                 logger.warning("Demo %s gave way to a notice: %s", item.id, error)
-                return _DEMO_NOTICE.format_map(_STRINGS[language])
+                return theme_style + _DEMO_NOTICE.format_map(_STRINGS[language])
+        if item.kind == CANVAS_KIND:
+            started = time.monotonic()
+            # Read status once to hide stale canvas, resolve theme/steps, and fetch prior error.
+            canvas_status = self.agent.read_status()
+            await self._hide_canvas_item(item, status=canvas_status)
+            canvas_visual = self._item_visual(item, status=canvas_status)
+            step_count = self._canvas_step_count(item, status=canvas_status)
+            canvas_interactive = self._canvas_is_interactive(item, status=canvas_status)
+            active_canvas_worker = (
+                self.interactive_canvas_worker if canvas_interactive else self.canvas_worker
+            )
+            worker_context = context
+            if item.attempts > 1:
+                prior_error = next(
+                    (
+                        entry.message
+                        for entry in reversed(canvas_status.errors)
+                        if entry.plan_item_id == item.id and entry.message
+                    ),
+                    None,
+                )
+                if prior_error:
+                    retry_instruction = (
+                        f"{item.instruction}\n\n"
+                        f"Previous attempt failed host validation: {prior_error}\n"
+                        "Fix that exact defect and return the full standalone HTML/SVG fragment."
+                    )
+                    worker_context = replace(
+                        context,
+                        item=item.model_copy(update={"instruction": retry_instruction}),
+                    )
+            theme_css = _themes.theme_tokens_css(canvas_visual)
+            max_chars = self.canvas_max_chars
+            outer_deadline = started + item.timeout_seconds
+            # Reserve bounded margins before StreamingWorkflow's outer wait_for deadline so a
+            # slow async cleanup on worker cancellation never escapes past silent fallback,
+            # while keeping >= 75% of short timeouts available for the Worker itself.
+            return_margin = min(0.20, item.timeout_seconds * 0.15)
+            cleanup_grace = (
+                min(1.3, item.timeout_seconds * 0.18)
+                if item.timeout_seconds >= 2.0
+                else min(0.05, item.timeout_seconds * 0.10)
+            )
+
+            async def _build_canvas() -> str:
+                built = await active_canvas_worker.execute(worker_context, emit)
+                resolved = self._apply_worker_patch_if_needed(
+                    built,
+                    item,
+                    reject_placeholder_patch=True,
+                )
+                unwrapped = _canvas_guard.unwrap_canvas_fragment(resolved)
+                validated = await _canvas_guard.checked_canvas(unwrapped, step_count=step_count)
+                wrapped = _canvas_guard.wrap_canvas(
+                    validated,
+                    theme_css=theme_css,
+                    step_count=step_count,
+                )
+                layout_budget = outer_deadline - cleanup_grace - return_margin - time.monotonic()
+                await _canvas_layout_gate.check_canvas_layout(
+                    wrapped,
+                    step_count=step_count,
+                    timeout_seconds=min(
+                        _canvas_layout_gate.LAYOUT_GATE_TIMEOUT_SECONDS,
+                        max(0.0, layout_budget),
+                    ),
+                )
+                if max_chars is not None and len(wrapped) > max_chars:
+                    raise ValueError(
+                        f"canvas output is {len(wrapped)} characters after host wrapping; "
+                        f"keep the fragment well under {max_chars} characters"
+                    )
+                source_payload = _CANVAS_STYLE.sub("", validated).strip()
+                carried = page_source({"canvas": source_payload})
+                if max_chars is None or len(wrapped) + len(carried) <= max_chars:
+                    return wrapped + carried
+                available = max_chars - len(wrapped) - len(page_source({"canvas": "…"}))
+                limit = available
+                while limit >= 120:
+                    carried = page_source({"canvas": source_payload[:limit] + "…"})
+                    if len(wrapped) + len(carried) <= max_chars:
+                        return wrapped + carried
+                    limit = (limit * 3) // 4
+                return wrapped
+
+            semaphore = _canvas_stream_semaphore(self.agent)
+
+            async def _build_canvas_with_permit() -> str:
+                try:
+                    return await _build_canvas()
+                finally:
+                    semaphore.release()
+
+            try:
+                acquire_timeout = max(
+                    0.01, outer_deadline - cleanup_grace - return_margin - time.monotonic()
+                )
+                try:
+                    await asyncio.wait_for(semaphore.acquire(), timeout=acquire_timeout)
+                except asyncio.TimeoutError as exc:
+                    raise TimeoutError(
+                        f"canvas generation exceeded {item.timeout_seconds:g}s execution limit"
+                    ) from exc
+
+                try:
+                    build_task = asyncio.create_task(_build_canvas_with_permit())
+                except BaseException:
+                    semaphore.release()
+                    raise
+
+                remaining_work = max(
+                    0.01, outer_deadline - cleanup_grace - return_margin - time.monotonic()
+                )
+                try:
+                    done, _ = await asyncio.wait({build_task}, timeout=remaining_work)
+                    if not done:
+                        build_task.cancel()
+                        remaining_cleanup = max(
+                            0.0, outer_deadline - return_margin - time.monotonic()
+                        )
+                        if remaining_cleanup > 0.0:
+                            await asyncio.wait({build_task}, timeout=remaining_cleanup)
+                        if build_task.done():
+                            if not build_task.cancelled():
+                                build_task.exception()
+                        else:
+                            self._track_detached_task(build_task)
+                        raise TimeoutError(
+                            f"canvas generation exceeded {item.timeout_seconds:g}s execution limit"
+                        )
+                    final_output = build_task.result()
+                    op = item.renderboard_operation
+                    canvas_pageid = op.pageid if op is not None else item.pageid
+                    if canvas_pageid is not None:
+                        self.confirmed_canvas_outputs[item.id] = (
+                            canvas_pageid,
+                            hashlib.sha256(final_output.encode("utf-8")).hexdigest(),
+                            False,
+                        )
+                    return final_output
+                except asyncio.CancelledError:
+                    build_task.cancel()
+                    try:
+                        done_cancel, _ = await asyncio.wait({build_task}, timeout=1.0)
+                        if done_cancel:
+                            if not build_task.cancelled():
+                                build_task.exception()
+                        else:
+                            self._track_detached_task(build_task)
+                    except BaseException:
+                        pass
+                    raise
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                if item.attempts < item.max_attempts:
+                    if isinstance(error, TimeoutError):
+                        raise TimeoutError(
+                            f"canvas generation exceeded {item.timeout_seconds:g}s execution limit"
+                        ) from error
+                    raise
+                logger.warning(
+                    "Canvas %s fell back silently to z=0 slide after %s: %s",
+                    item.id,
+                    type(error).__name__,
+                    error,
+                )
+                # The canvas was already hidden before _build_canvas() began; only re-check
+                # when outside the final timeout margin so fallback returns immediately.
+                if not isinstance(error, TimeoutError):
+                    await self._hide_canvas_item(item)
+                op = item.renderboard_operation
+                canvas_pageid = op.pageid if op is not None else item.pageid
+                if canvas_pageid is not None:
+                    self.confirmed_canvas_outputs[item.id] = (
+                        canvas_pageid,
+                        hashlib.sha256(
+                            _canvas_guard.SILENT_CANVAS_FALLBACK.encode("utf-8")
+                        ).hexdigest(),
+                        True,
+                    )
+                return _canvas_guard.SILENT_CANVAS_FALLBACK
         if item.kind != SLIDE_KIND:
             # A figure is returned as the worker wrote it. Its own drawing
             # appended as a record doubled its length past the figure limit, and an update,
             # which is a JSON patch, stopped parsing; both lost the figure.
-            return await self.worker.execute(context, emit)
+            built = await self.worker.execute(context, emit)
+            if item.kind == FIGURE_KIND:
+                reveal_step = self._split_figure_step(item)
+                if reveal_step is not None:
+                    resolved = self._apply_worker_patch_if_needed(built, item)
+                    return _wrap_split_figure(resolved, reveal_step)
+                operation = item.renderboard_operation
+                existing = (
+                    self._existing_item_html(item)
+                    if operation is not None and operation.action == "update_item"
+                    else None
+                )
+                has_split_wrapper = (
+                    existing is not None
+                    and (
+                        _SPLIT_FIG_STYLE_RE.search(existing) is not None
+                        or _SPLIT_FIG_SCRIPT_RE.search(existing) is not None
+                    )
+                ) or (
+                    _SPLIT_FIG_STYLE_RE.search(built) is not None
+                    or _SPLIT_FIG_SCRIPT_RE.search(built) is not None
+                )
+                if has_split_wrapper:
+                    resolved = self._apply_worker_patch_if_needed(built, item)
+                    return _unwrap_split_figure(resolved)
+            return built
         operation = item.renderboard_operation
         pageid = operation.pageid if operation is not None and operation.pageid is not None else 0
+        spec = parse_page(json.loads(item.instruction))
+        if spec.layout == "canvas" and operation is not None and operation.action == "update_item":
+            await self._hide_canvas_item(item)
         return render_slide(
-            parse_page(json.loads(item.instruction)),
+            spec,
             number=pageid + 1,
             style=self.style,
             runtime=self.runtime,
@@ -5730,13 +9130,13 @@ def _is_follow_up(goal: str) -> bool:
     return goal.lstrip().casefold().startswith(("追问", "follow-up", "follow up"))
 
 
-def _taught_learner(agent: Any) -> Learner | None:
+def _taught_learner(agent: SessionAgent, *, status: StatusDocument | None = None) -> Learner | None:
     """The learner this session's lecture was planned for, as its opening slide records it."""
-    status = agent.read_status()
+    current = status if status is not None else agent.read_status()
     slides = sorted(
         (
             item
-            for item in status.renderboard.items
+            for item in current.renderboard.items
             if item.item_id == SLIDE_ITEM and not item.deleted
         ),
         key=lambda item: item.pageid,
@@ -5750,6 +9150,77 @@ def _taught_learner(agent: Any) -> Learner | None:
         if script is not None and "learner" in script:
             return Learner.model_validate(script["learner"])
     return None
+
+
+def _taught_visual(
+    agent: SessionAgent, *, status: StatusDocument | None = None
+) -> tuple[ThemeName | None, ArtDirection | None]:
+    """Chronologically latest active course visual: (preset_theme, custom_art_direction)."""
+    current = status if status is not None else agent.read_status()
+    active_pages = {page.pageid for page in current.renderboard.pages if page.status == "active"}
+    request_order = {
+        record.request_id: index for index, record in enumerate(current.request_history)
+    }
+    plan_order = {plan.id: index for index, plan in enumerate(current.plan_items)}
+    plan_request = {plan.id: plan.request_id for plan in current.plan_items}
+
+    def chronological_key(item: RenderboardItem) -> tuple[int, int, str, int, int]:
+        active_rev = next(
+            (rev for rev in item.revisions if rev.revision == item.active_revision),
+            None,
+        )
+        plan_id = active_rev.plan_item_id if active_rev is not None else None
+        req_id = plan_request.get(plan_id) if plan_id is not None else None
+        req_idx = request_order.get(req_id, -1) if req_id is not None else -1
+        plan_idx = plan_order.get(plan_id, -1) if plan_id is not None else -1
+        created_at = active_rev.created_at if active_rev is not None else ""
+        return (req_idx, plan_idx, created_at, item.active_revision, item.pageid)
+
+    slides = sorted(
+        (
+            item
+            for item in current.renderboard.items
+            if item.item_id == SLIDE_ITEM
+            and not item.deleted
+            and (not active_pages or item.pageid in active_pages)
+        ),
+        key=chronological_key,
+        reverse=True,
+    )
+    for slide in slides:
+        try:
+            source = (agent.workspace_root / slide.html_path).read_text(encoding="utf-8")
+            carried = lecture_source(source)
+        except (OSError, ValueError):
+            continue
+        if carried is not None:
+            raw_art = (
+                carried.get("art_direction")
+                if "art_direction" in carried
+                else carried.get("design")
+            )
+            art = _themes.parse_art_direction(raw_art)
+            if art is not None:
+                return (None, art)
+            matched = _themes.normalize_theme(carried.get("theme"))
+            if matched is not None:
+                return (matched, None)
+    learner = _taught_learner(agent, status=current)
+    if learner is None:
+        return (None, None)
+    if learner.art_direction is not None:
+        return (None, learner.art_direction)
+    return (_themes.resolve_theme(learner.theme, style=learner.style), None)
+
+
+def _taught_theme(agent: SessionAgent) -> ThemeName | None:
+    """The active preset course theme, if a preset theme is chronologically latest."""
+    return _taught_visual(agent)[0]
+
+
+def _taught_art_direction(agent: SessionAgent) -> ArtDirection | None:
+    """The active custom art direction, if a custom art direction is chronologically latest."""
+    return _taught_visual(agent)[1]
 
 
 class LectureWorkflow(Workflow):
@@ -5810,14 +9281,54 @@ class LectureWorkflow(Workflow):
             if record.request_id != context.request_id and record.state == "completed"
         ]
         asked = next((record for record in reversed(earlier) if record.answer), None)
-        short_supplement = not taught and context.goal.lstrip().casefold().startswith(
-            ("【简短补充】", "[short supplement]")
+        goal = context.goal.lstrip()
+        opening_example = starts_with_marker(goal, OPENING_EXAMPLES)
+        if opening_example and (taught or earlier):
+            raise ValueError("An opening example requires a new lecture context")
+        short_supplement = not taught and starts_with_marker(goal, SHORT_SUPPLEMENTS)
+        request_text = goal.split(MATERIAL_OPENS, 1)[0].split("[Handout]", 1)[0]
+        formal = START_LESSON in request_text.splitlines()
+        # A private example is draft material, not an earlier lesson.
+        handing_off = (
+            formal
+            and bool(earlier)
+            and all(starts_with_marker(record.input, OPENING_EXAMPLES) for record in earlier)
         )
-        meeting = not taught and asked is None and not short_supplement
+        if handing_off:
+            taught = False
+        meeting = not (taught or asked or short_supplement or opening_example or formal)
         follow_up = taught and _is_follow_up(context.goal)
-        page_limit = 2 if short_supplement else FOLLOW_UP_PAGES if follow_up else None
+        page_limit = (
+            1
+            if opening_example
+            else 2
+            if short_supplement
+            else (FOLLOW_UP_PAGES if follow_up else None)
+        )
         material = material_of(context.goal)
+        requested_art = art_direction_of(context.goal)
+        requested_theme = None if requested_art is not None else theme_of(context.goal)
         if taught:
+            taught_theme, taught_art = _taught_visual(agent, status=status)
+        else:
+            taught_theme, taught_art = requested_theme, requested_art
+
+        def _visual_stage_note(theme_val: ThemeName | None, art_val: ArtDirection | None) -> str:
+            if art_val is not None:
+                return THE_ART_DIRECTION.format(
+                    name=art_val.name,
+                    mode=art_val.mode,
+                    typography=art_val.typography,
+                    mood=art_val.mood or art_val.name,
+                    palette=", ".join(art_val.palette) or art_val.accent,
+                )
+            if theme_val is not None:
+                return THE_THEME.format(theme=theme_val)
+            return ""
+
+        if opening_example:
+            stage = OPENING_EXAMPLE
+        elif taught:
             stage = FOLLOW_UP if follow_up else REVISION
             if follow_up:
                 # Ignore the anchor description and any attached handout.
@@ -5830,19 +9341,22 @@ class LectureWorkflow(Workflow):
                 ):
                     page_limit = min(FOLLOW_UP_PAGES, max(1, requested))
                 stage += f" This follow-up may add at most {page_limit} new pages."
-            learner = _taught_learner(agent)
+            learner = _taught_learner(agent, status=status)
             if learner is not None:
                 stage += THE_LEARNER.format(**learner.model_dump())
+            stage += _visual_stage_note(taught_theme, taught_art)
             if material is None:
                 # The planner sees earlier requests only in brief; the material is the lecture.
                 kept = next(filter(None, (material_of(r.input) for r in reversed(earlier))), None)
                 if kept is not None:
                     stage += THE_MATERIAL.format(material=kept)
         elif short_supplement:
-            stage = SHORT_SUPPLEMENT
+            stage = SHORT_SUPPLEMENT + _visual_stage_note(taught_theme, taught_art)
         elif asked is not None:
             stage = TEACH_NOW.format(question=asked.answer, topic=asked.input)
             material = material or material_of(asked.input)
+        elif formal:
+            stage = FORMAL_OPENING
         else:
             stage = MEET_THE_LEARNER
         if material is not None:
@@ -5915,18 +9429,21 @@ class LectureWorkflow(Workflow):
         listed = listing is not None and language != "en"
         loaded = (
             frozenset()
-            if language == "en"
+            if opening_example or language == "en"
             else courses_of(listing)
             if listing is not None
             else ALL_COURSES
         )
         # A clip already in this lecture has been watched; it is not offered a second time.
+        clean_topic = _DESIGN_MARKED.sub(
+            " ", _THEME_MARKED.sub(" ", topic.split(MATERIAL_OPENS)[0])
+        )
         offered = [
             clip
-            for clip in clips_for(topic.split(MATERIAL_OPENS)[0], loaded)
+            for clip in clips_for(clean_topic, loaded)
             if " ".join(clip.shows.split()) not in on_board
         ]
-        if listed:
+        if listed and not opening_example:
             stage += ON_COURSES
         if offered:
             stage += ON_CLIPS.format(
@@ -5970,6 +9487,28 @@ class LectureWorkflow(Workflow):
                 catalogue="\n".join(f"{clip.id}: {clip.title}" for clip in shelf)
             )
         waiting: list[Learner] = []
+        active_theme: ThemeName | None = taught_theme
+        active_art_direction: ArtDirection | None = taught_art
+        canvas_plan_ids: set[str] = {
+            item.id
+            for item in status.plan_items
+            if item.kind == CANVAS_KIND and item.status != "done"
+        }
+        confirmed_canvas_outputs: dict[str, tuple[int, str, bool]] = {}
+        canvas_interactive_flags: dict[str, bool] = {}
+        visibility_sync_lock = threading.Lock()
+
+        def _record_canvas_admission(plan_dict: Mapping[str, Any]) -> None:
+            plan_id = plan_dict.get("id")
+            if not isinstance(plan_id, str):
+                return
+            canvas_plan_ids.add(plan_id)
+            instr = str(plan_dict.get("instruction") or "")
+            if "Interaction: light offline interaction is requested" in instr:
+                canvas_interactive_flags[plan_id] = True
+            elif "Interaction: craft bespoke non-template visual storytelling" in instr:
+                canvas_interactive_flags[plan_id] = False
+
         # Pages looked at while still being written: True for those that went on screen early.
         previewed: dict[str, bool] = {}
         questions_asked = False
@@ -5977,7 +9516,7 @@ class LectureWorkflow(Workflow):
 
         def normalize_one(record: Any, document: StatusDocument) -> Sequence[Any]:
             """Keep the learner record for the opening slide; hold pages back after questions."""
-            nonlocal questions_asked, plan_opened
+            nonlocal questions_asked, plan_opened, active_theme, active_art_direction
             data = cast("dict[str, Any]", record) if isinstance(record, dict) else {}
             opens_plan = "supersede" in data
             if questions_asked:
@@ -5985,11 +9524,22 @@ class LectureWorkflow(Workflow):
                 # a second plan included, must not replace the questions or teach unasked.
                 return ({"supersede": []},) if opens_plan else ()
             plan_opened = plan_opened or opens_plan
-            if follow_up and opens_plan:
+            if (follow_up or opening_example) and opens_plan:
                 return ({"supersede": []},)
+            if opening_example and "page" not in data:
+                return ()
             if "learner" in data:
                 try:
-                    waiting[:] = [Learner.model_validate(data["learner"])]
+                    validated = Learner.model_validate(data["learner"])
+                    waiting[:] = [validated]
+                    if validated.art_direction is not None:
+                        active_art_direction = validated.art_direction
+                        active_theme = None
+                    elif validated.theme is not None:
+                        active_theme = validated.theme
+                        active_art_direction = None
+                    elif active_art_direction is None and active_theme is None:
+                        active_theme = _themes.resolve_theme(None, style=validated.style)
                 except ValidationError:
                     logger.warning("Ignored a malformed learner record: %s", data["learner"])
                 return ()
@@ -6018,7 +9568,7 @@ class LectureWorkflow(Workflow):
                 return (question,) if plan_opened else ({"supersede": []}, question)
             plan = data.get("plan_item")
             written = cast("dict[str, Any]", plan) if isinstance(plan, dict) else {}
-            if written.get("kind") in {SLIDE_KIND, FIGURE_KIND, DEMO_KIND}:
+            if written.get("kind") in {SLIDE_KIND, FIGURE_KIND, DEMO_KIND, CANVAS_KIND}:
                 # The planner fell back to the framework's own record for a page. Take the page
                 # out of it when it carries one; otherwise leave it out rather than stop the plan.
                 try:
@@ -6034,11 +9584,17 @@ class LectureWorkflow(Workflow):
                 key in written for key in ("renderboard_operation", "renderboard", "operation")
             ):
                 return ()
-            if meeting and written.get("kind") == "answer":
-                questions_asked = True
+            if written.get("kind") == "answer":
+                if formal or asked is not None:
+                    return ()
+                if meeting:
+                    questions_asked = True
             page_written: Any = data.get("page")
             if isinstance(page_written, dict):
                 page = cast("dict[str, Any]", page_written)
+                if opening_example:
+                    page = {key: value for key, value in page.items() if key != "learner"}
+                    record = {**data, "page": page}
                 # The rest of a page that went on screen while it was still being written.
                 completing = previewed.get(_fold(str(page.get("title") or ""))) is True
                 planned = [
@@ -6053,7 +9609,7 @@ class LectureWorkflow(Workflow):
                     for item in planned
                 )
                 if page_limit is not None and added >= page_limit and not completing:
-                    logger.warning("Left out a page beyond the %d a follow-up may add", added)
+                    logger.warning("Left out a page beyond the request's %d-page limit", page_limit)
                     return ()
                 panel: Any = page.get("demo")
                 logger.debug("Planner page: %s", json.dumps(page, ensure_ascii=False)[:2500])
@@ -6068,14 +9624,33 @@ class LectureWorkflow(Workflow):
                     page.get("layout") == "title"
                     or (shaped is not None and shaped.layout == "title")
                 ):
-                    # Planners open a follow-up with a cover out of habit, and a
-                    # page whose content could not be read comes out as one too; the learner
-                    # asked a question in the middle of a lecture and wants the answer.
-                    logger.warning("Left out a title page in a follow-up")
+                    # A malformed content page can also normalize to a cover.
+                    logger.warning("Left out a title page from a bounded example or supplement")
                     return ()
+                raw_page_art = (
+                    page.get("art_direction") if "art_direction" in page else page.get("design")
+                )
+                explicit_art = _themes.parse_art_direction(raw_page_art)
+                explicit_theme = _themes.normalize_theme(page.get("theme"))
+                if explicit_art is not None:
+                    active_art_direction = explicit_art
+                    active_theme = None
+                elif explicit_theme is not None:
+                    active_theme = explicit_theme
+                    active_art_direction = None
                 if waiting:
-                    described = waiting.pop().model_dump(mode="json")
+                    described = waiting.pop().model_dump(mode="json", exclude_none=True)
                     record = {**data, "page": {**page, "learner": described}}
+                is_opening_new_lecture_page = (
+                    not taught
+                    and not short_supplement
+                    and not opening_example
+                    and not any(item.kind == SLIDE_KIND for item in document.plan_items)
+                    and not any(
+                        entry.item_id == SLIDE_ITEM and not entry.deleted
+                        for entry in document.renderboard.items
+                    )
+                )
                 admitted = normalize_record(
                     record,
                     document,
@@ -6085,7 +9660,32 @@ class LectureWorkflow(Workflow):
                     language=language,
                     append_only=follow_up,
                     remaining_pages=None if page_limit is None else page_limit - added + completing,
+                    default_theme=active_theme,
+                    default_art_direction=active_art_direction,
+                    first_page_fast_path=is_opening_new_lecture_page,
                 )
+                if handing_off and admitted and not planned:
+                    # A rewritten example keeps its slot. A different opening replaces the draft.
+                    for draft in status.renderboard.pages:
+                        if draft.status == "active" and _fold(draft.title) != _fold(page["title"]):
+                            admitted = (
+                                *admitted,
+                                {
+                                    "plan_item": {
+                                        "id": f"remove-draft-{draft.pageid}",
+                                        "kind": SLIDE_KIND,
+                                        "instruction": "Remove the private example.",
+                                        "abstract": "Remove the private example.",
+                                        "acceptance": ["Only formal pages remain"],
+                                        "generate_content": False,
+                                        "depends_on": [admitted[0]["plan_item"]["id"]],
+                                        "renderboard_operation": {
+                                            "action": "delete_page",
+                                            "pageid": draft.pageid,
+                                        },
+                                    }
+                                },
+                            )
                 items = sum("plan_item" in entry for entry in admitted if isinstance(entry, dict))
                 if len(planned) + items > agent.max_plan_items:
                     # One item past what a request may plan fails the whole
@@ -6101,7 +9701,7 @@ class LectureWorkflow(Workflow):
         def normalize(record: Any, document: StatusDocument) -> Iterable[Any]:
             data = record if isinstance(record, dict) else {}
             batch = data.get("plan_items", data.get("items"))
-            if follow_up and isinstance(batch, list):
+            if (follow_up or opening_example) and isinstance(batch, list):
                 yield from normalize_one({"supersede": []}, document)
                 for entry in batch:
                     if isinstance(entry, dict) and ("page" in entry or "plan_item" in entry):
@@ -6115,7 +9715,11 @@ class LectureWorkflow(Workflow):
             for entry in admitted:
                 yield entry
                 plan = entry.get("plan_item", {}) if isinstance(entry, dict) else {}
-                if plan.get("kind") == SLIDE_KIND:
+                plan_kind = plan.get("kind")
+                plan_id = plan.get("id")
+                if plan_kind == CANVAS_KIND and isinstance(plan_id, str):
+                    _record_canvas_admission(plan)
+                if plan_kind == SLIDE_KIND:
                     operation = plan.get("renderboard_operation", {})
                     if operation.get("action") == "update_item":
                         title = _fold(plan["title"])
@@ -6139,7 +9743,10 @@ class LectureWorkflow(Workflow):
             previewed[title] = False
             for entry in normalize_one({"page": partial}, document):
                 yield entry
-                if entry["plan_item"]["kind"] == SLIDE_KIND:
+                entry_plan = entry["plan_item"]
+                if entry_plan["kind"] == CANVAS_KIND and isinstance(entry_plan.get("id"), str):
+                    _record_canvas_admission(entry_plan)
+                if entry_plan["kind"] == SLIDE_KIND:
                     previewed[title] = True
 
         asked_to_go_on = False
@@ -6158,23 +9765,44 @@ class LectureWorkflow(Workflow):
             ):
                 logger.warning("The follow-up added no page; asking for the pages themselves")
                 raise ValueError(NO_PAGES)
-            if asked_to_go_on or taught or short_supplement:
+            if taught or short_supplement or opening_example:
                 return
-            pages = sum(
-                item.kind == SLIDE_KIND and item.request_id == request_id
-                for item in document.plan_items
+            pages = len(
+                {
+                    item.pageid
+                    for item in document.plan_items
+                    if item.kind == SLIDE_KIND
+                    and item.request_id == request_id
+                    and item.renderboard_operation is not None
+                    and item.renderboard_operation.action in {"create_item", "update_item"}
+                }
             )
+            # Rewriting the same example cannot finish a formal lesson. Other short
+            # plans keep the existing single continuation attempt.
+            if asked_to_go_on and (not formal or pages > 1):
+                return
             if pages < SHORTEST_LECTURE:
                 asked_to_go_on = True
                 logger.warning("The lecture stopped after %d pages; asking for the rest", pages)
                 raise ValueError(CUT_OFF.format(pages=pages))
+
+        created_executors: list[LectureExecutor] = []
+
+        def build_executor(wf_context: WorkflowContext) -> LectureExecutor:
+            executor = LectureExecutor(
+                wf_context,
+                confirmed_canvas_outputs=confirmed_canvas_outputs,
+                canvas_interactive_flags=canvas_interactive_flags,
+            )
+            created_executors.append(executor)
+            return executor
 
         workflow = StreamingWorkflow(
             granularity=stage,
             max_items=agent.max_plan_items,
             concurrency=agent.max_concurrency,
             renderboard_only=False,
-            executor_factory=LectureExecutor,
+            executor_factory=build_executor,
             plan_validator=validate_lecture_plan,
             final_plan_validator=whole,
             record_normalizer=normalize,
@@ -6183,14 +9811,303 @@ class LectureWorkflow(Workflow):
             # A lecture reads and writes no project files: "how to read a file" is its subject.
             request_names_files=False,
         )
+
+        def _apply_revision_bound_visibility(
+            pageid: int,
+            expected_revision: int,
+            expected_rev_plan_item_id: str | None,
+            caller_plan_item_id: str,
+            *,
+            show: bool,
+        ) -> bool:
+            with visibility_sync_lock:
+                board = agent._ensure_renderboard()  # pyright: ignore[reportPrivateUsage]
+                latest = next(
+                    (
+                        entry
+                        for entry in board.state.items
+                        if entry.pageid == pageid
+                        and entry.item_id == CANVAS_ITEM
+                        and not entry.deleted
+                    ),
+                    None,
+                )
+                if latest is None or latest.active_revision != expected_revision:
+                    return False
+                latest_rev = next(
+                    (rev for rev in latest.revisions if rev.revision == latest.active_revision),
+                    None,
+                )
+                if latest_rev is None or latest_rev.plan_item_id != expected_rev_plan_item_id:
+                    return False
+                if show and not latest.hidden:
+                    return True
+                if not show and latest.hidden:
+                    return True
+                try:
+                    board.apply(
+                        RenderboardOperation(
+                            action="show_item" if show else "hide_item",
+                            pageid=pageid,
+                            item_id=CANVAS_ITEM,
+                            expected_revision=expected_revision,
+                            plan_item_id=caller_plan_item_id,
+                        )
+                    )
+                except ValueError:
+                    return False
+                return True
+
+        def _sync_slide_canvas_fallback_state(
+            pageid: int,
+            *,
+            fallen_back: bool,
+            expected_canvas_revision: int,
+            expected_hidden: bool,
+        ) -> None:
+            with visibility_sync_lock:
+                board = agent._ensure_renderboard()  # pyright: ignore[reportPrivateUsage]
+                canvas_entry = next(
+                    (
+                        entry
+                        for entry in board.state.items
+                        if entry.pageid == pageid
+                        and entry.item_id == CANVAS_ITEM
+                        and not entry.deleted
+                    ),
+                    None,
+                )
+                if (
+                    canvas_entry is None
+                    or canvas_entry.active_revision != expected_canvas_revision
+                    or canvas_entry.hidden != expected_hidden
+                ):
+                    return
+                slide_item = next(
+                    (
+                        entry
+                        for entry in board.state.items
+                        if entry.pageid == pageid
+                        and entry.item_id == SLIDE_ITEM
+                        and not entry.deleted
+                    ),
+                    None,
+                )
+                if slide_item is None:
+                    return
+                slide_rev = next(
+                    (
+                        rev
+                        for rev in slide_item.revisions
+                        if rev.revision == slide_item.active_revision
+                    ),
+                    None,
+                )
+                try:
+                    slide_html = (agent.workspace_root / slide_item.html_path).read_text(
+                        encoding="utf-8"
+                    )
+                except OSError:
+                    return
+                has_marker = ' data-canvas-state="static-fallback"' in slide_html
+                source_match = _SOURCE.search(slide_html)
+                carried = lecture_source(slide_html) if source_match is not None else None
+                has_source_marker = isinstance(carried, dict) and (
+                    "canvas_fallback" in carried or "canvas_fallback_note" in carried
+                )
+                if not fallen_back and not has_marker and not has_source_marker:
+                    return
+                updated_html = slide_html
+                if fallen_back:
+                    if not has_marker:
+                        updated_html = re.sub(
+                            r'(<div\s+class="lec\b[^"]*"[^>]*)(>)',
+                            r'\1 data-canvas-state="static-fallback"\2',
+                            updated_html,
+                            count=1,
+                        )
+                    updated_source_match = _SOURCE.search(updated_html)
+                    if updated_source_match is not None and isinstance(carried, dict):
+                        next_source = dict(carried)
+                        was_interactive = False
+                        if isinstance(next_source.get("canvas"), dict):
+                            canvas_meta = dict(cast("dict[str, Any]", next_source["canvas"]))
+                            was_interactive = bool(canvas_meta.get("interactive"))
+                            canvas_meta["interactive"] = False
+                            next_source["canvas"] = canvas_meta
+                        next_source["canvas_fallback"] = "static"
+                        next_source["canvas_fallback_note"] = (
+                            "交互画板已静默降级为静态要点底页，请专注讲解核心概念，勿引导操作控件"
+                            if was_interactive
+                            else "画板已静默降级为静态要点底页"
+                        )
+                        updated_html = (
+                            updated_html[: updated_source_match.start()]
+                            + page_source(next_source)
+                            + updated_html[updated_source_match.end() :]
+                        )
+                else:
+                    updated_html = updated_html.replace(' data-canvas-state="static-fallback"', "")
+                    updated_source_match = _SOURCE.search(updated_html)
+                    if updated_source_match is not None and isinstance(carried, dict):
+                        next_source = {
+                            k: v
+                            for k, v in carried.items()
+                            if k not in {"canvas_fallback", "canvas_fallback_note"}
+                        }
+                        updated_html = (
+                            updated_html[: updated_source_match.start()]
+                            + page_source(next_source)
+                            + updated_html[updated_source_match.end() :]
+                        )
+                if updated_html == slide_html:
+                    return
+                try:
+                    board.apply(
+                        RenderboardOperation(
+                            action="update_item",
+                            pageid=pageid,
+                            item_id=SLIDE_ITEM,
+                            content=updated_html,
+                            expected_revision=slide_item.active_revision,
+                            plan_item_id=slide_rev.plan_item_id if slide_rev is not None else None,
+                        ),
+                        expected_peer_states={
+                            (pageid, CANVAS_ITEM): (expected_canvas_revision, expected_hidden)
+                        },
+                    )
+                except ValueError:
+                    return
+
+        async def sync_canvas_visibility(plan_item_id: str) -> None:
+            current = await asyncio.to_thread(agent.read_status)
+            done_item = next(
+                (entry for entry in current.plan_items if entry.id == plan_item_id),
+                None,
+            )
+            if done_item is None or done_item.kind != CANVAS_KIND or done_item.status != "done":
+                return
+            op = done_item.renderboard_operation
+            pageid = op.pageid if op is not None else done_item.pageid
+            if pageid is None:
+                return
+            board_item = next(
+                (
+                    entry
+                    for entry in current.renderboard.items
+                    if entry.pageid == pageid and entry.item_id == CANVAS_ITEM and not entry.deleted
+                ),
+                None,
+            )
+            if board_item is None:
+                return
+            active_rev = next(
+                (rev for rev in board_item.revisions if rev.revision == board_item.active_revision),
+                None,
+            )
+            if active_rev is None:
+                return
+            try:
+                active_html = await asyncio.to_thread(
+                    (agent.workspace_root / active_rev.html_path).read_text,
+                    encoding="utf-8",
+                )
+            except OSError:
+                return
+            if 'class="interax-preparing"' in active_html:
+                return
+            if active_rev.plan_item_id != plan_item_id:
+                # An identical-byte update (e.g. {"edits": []}) keeps the prior revision and
+                # plan_item_id in Renderboard while leaving hidden=True. Confirm visibility
+                # only when this plan_item_id produced identical validated bytes and no newer
+                # canvas plan on the same page has superseded it.
+                receipt = confirmed_canvas_outputs.get(plan_item_id)
+                if receipt is None or receipt[0] != pageid:
+                    return
+                active_digest = hashlib.sha256(active_html.encode("utf-8")).hexdigest()
+                if active_digest != receipt[1]:
+                    return
+                plan_order = {entry.id: idx for idx, entry in enumerate(current.plan_items)}
+                caller_idx = plan_order.get(plan_item_id, -1)
+                rev_owner_idx = (
+                    plan_order.get(active_rev.plan_item_id, -1)
+                    if active_rev.plan_item_id is not None
+                    else -1
+                )
+                if rev_owner_idx > caller_idx:
+                    return
+                has_newer_canvas = any(
+                    idx > caller_idx
+                    and entry.kind == CANVAS_KIND
+                    and (
+                        (
+                            entry.renderboard_operation.pageid
+                            if entry.renderboard_operation is not None
+                            else entry.pageid
+                        )
+                        == pageid
+                    )
+                    and entry.status in {"processing", "done"}
+                    for idx, entry in enumerate(current.plan_items)
+                )
+                if has_newer_canvas:
+                    return
+            is_silent = 'data-canvas-fallback="silent"' in active_html
+            is_validated = _canvas_guard.CANVAS_FRAGMENT_START in active_html
+            if not is_silent and is_validated:
+                applied = await asyncio.to_thread(
+                    _apply_revision_bound_visibility,
+                    pageid,
+                    active_rev.revision,
+                    active_rev.plan_item_id,
+                    plan_item_id,
+                    show=True,
+                )
+                if applied:
+                    await asyncio.to_thread(
+                        _sync_slide_canvas_fallback_state,
+                        pageid,
+                        fallen_back=False,
+                        expected_canvas_revision=active_rev.revision,
+                        expected_hidden=False,
+                    )
+            elif is_silent:
+                applied = await asyncio.to_thread(
+                    _apply_revision_bound_visibility,
+                    pageid,
+                    active_rev.revision,
+                    active_rev.plan_item_id,
+                    plan_item_id,
+                    show=False,
+                )
+                if applied:
+                    await asyncio.to_thread(
+                        _sync_slide_canvas_fallback_state,
+                        pageid,
+                        fallen_back=True,
+                        expected_canvas_revision=active_rev.revision,
+                        expected_hidden=True,
+                    )
+
         previous = agent.planning_instructions
         agent.planning_instructions = PLANNING_INSTRUCTIONS
         stream = workflow.run(context)
         try:
             async for event in stream:
+                if (
+                    event.type == "plan_done"
+                    and event.plan_item_id is not None
+                    and (
+                        event.plan_item_id in canvas_plan_ids
+                        or event.plan_item_id in confirmed_canvas_outputs
+                    )
+                ):
+                    await sync_canvas_visibility(event.plan_item_id)
                 yield event
         finally:
             await stream.aclose()
+            for executor in created_executors:
+                await executor.drain_detached_canvas_tasks()
             agent.planning_instructions = previous
 
 

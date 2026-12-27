@@ -22,15 +22,19 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from fastapi import WebSocket
 from loguru import logger
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.audio.turn.smart_turn.base_smart_turn import BaseSmartTurn, SmartTurnParams
 from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
 from pipecat.frames.frames import (
     Frame,
     FunctionCallFromLLM,
     FunctionCallInProgressFrame,
+    FunctionCallResultFrame,
+    FunctionCallResultProperties,
     FunctionCallsStartedFrame,
     InputAudioRawFrame,
     InterruptionFrame,
+    LLMContextFrame,
     LLMFullResponseEndFrame,
     OutputAudioRawFrame,
     OutputTransportMessageFrame,
@@ -51,6 +55,8 @@ from pipecat.pipeline.worker import PipelineParams
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMUserAggregator
 from pipecat.processors.audio.vad_processor import VADProcessor
+from pipecat.processors.filters.identity_filter import IdentityFilter
+from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.processors.frameworks.rtvi import RTVIObserver, RTVIServerMessageFrame
 from pipecat.processors.frameworks.rtvi.frames import (
     RTVIClientMessageFrame,
@@ -84,6 +90,7 @@ from interax_voice.harness.action_tags import ActionTagProcessor
 from interax_voice.harness.character_task.character_task_harness import CHARACTER_TASK_PROMPT
 from interax_voice.harness.prompt.total_prompt import LANGUAGE_PROMPT_EN, build_system_prompt
 from interax_voice.jobs import JobStore
+from interax_voice.jobs.tools import JobTools
 from interax_voice.live import OpenAILiveLLMService
 from interax_voice.pipeline import (
     AUDIO_IN_SAMPLE_RATE,
@@ -193,7 +200,7 @@ class FakeModels:
     def __init__(
         self,
         replies: list[str | tuple[str, dict[str, Any]] | list[tuple[str, dict[str, Any]]]],
-        before_tool_reply: str = "",
+        before_tool_reply: str | list[str] = "",
     ):
         self.replies = replies
         self.before_tool_reply = before_tool_reply
@@ -228,8 +235,12 @@ class FakeModels:
             deltas = [
                 {"role": "assistant", "content": None, "tool_calls": [call]} for call in tool_calls
             ]
-            if self.before_tool_reply:
-                deltas.insert(0, {"role": "assistant", "content": self.before_tool_reply + "\n"})
+            preamble = self.before_tool_reply
+            if isinstance(preamble, list):
+                chunks = preamble[len(self.chat_requests) - 1] + "\n"
+                deltas[0:0] = [{"role": "assistant", "content": char} for char in chunks]
+            elif preamble:
+                deltas.insert(0, {"role": "assistant", "content": preamble + "\n"})
             finish_reason = "tool_calls"
         for delta in deltas:
             await response.write(chunk_event(delta, None))
@@ -462,6 +473,29 @@ def utterance() -> list[Frame]:
     ]
 
 
+@pytest.mark.parametrize(
+    ("page_language", "expected_asr_language"), [("en", "English"), ("zh", "Chinese")]
+)
+async def test_asr_session_uses_page_language(
+    page_language: Literal["en", "zh"], expected_asr_language: str
+) -> None:
+    asr = FakeASR(finals=[], interims={})
+    async with fake_upstreams(asr, FakeModels([])) as config, aiohttp.ClientSession() as http:
+        await run_test(
+            create_pipeline(
+                config,
+                FakeTransport(),
+                http,
+                "client:language",
+                conversation_language=page_language,
+            ),
+            frames_to_send=[SleepFrame(sleep=CONNECT_WAIT)],
+            pipeline_params=PIPELINE_PARAMS,
+        )
+
+    assert asr.session_languages == [expected_asr_language]
+
+
 @pytest.mark.parametrize("tag", ["", "<answer>"])
 async def test_user_turn_runs_llm_and_speaks_reply(tag: str):
     asr = FakeASR(finals=["今天天气怎么样"], interims={})
@@ -588,13 +622,30 @@ async def test_a_recorded_session_keeps_the_text_off_the_pushed_trace(tmp_path: 
     assert "今天" not in pushed and "content" not in pushed
 
 
-async def test_trace_observer_follows_a_real_turn():
+@pytest.mark.parametrize("with_context_note", [False, True], ids=["plain", "with-note"])
+async def test_trace_observer_follows_a_real_turn(with_context_note: bool) -> None:
     asr = FakeASR(finals=["今天天气怎么样"], interims={0: "今天"})
     models = FakeModels(replies=["今天是晴天。"])
     trace = SessionTrace()
+
+    def create_session(_session: VoiceSession) -> SessionExtension:
+        annotate = IdentityFilter()
+
+        async def append_note(_processor: FrameProcessor, frame: Frame) -> None:
+            if isinstance(frame, LLMContextFrame):
+                frame.context.add_message(
+                    {"role": "developer", "content": "Use the saved location."}
+                )
+
+        annotate.add_event_handler("on_before_push_frame", append_note)
+        return SessionExtension(before_llm=(annotate,))
+
+    application = VoiceApplication(create_session=create_session) if with_context_note else None
     async with fake_upstreams(asr, models) as config, aiohttp.ClientSession() as http:
         await run_test(
-            create_pipeline(config, FakeTransport(), http, "client:1", trace=trace),
+            create_pipeline(
+                config, FakeTransport(), http, "client:1", trace=trace, application=application
+            ),
             frames_to_send=[SleepFrame(sleep=CONNECT_WAIT), *utterance(), *silence(2.0)],
             pipeline_params=PipelineParams(
                 audio_in_sample_rate=AUDIO_IN_SAMPLE_RATE,
@@ -1012,6 +1063,346 @@ async def test_mixed_delegation_and_search_do_not_insert_a_language_specific_fil
         "I will prepare the slides.",
         "今天上海多云。",
     ]
+
+
+async def test_clarification_blocks_task_tools_until_next_user_turn(monkeypatch):
+    asr = FakeASR(finals=["Make a chart", "For beginners"], interims={})
+    models = FakeModels(
+        replies=[
+            [
+                ("send_message", {"agent": "interax", "message": "Premature request"}),
+                ("get_task", {"agent": "interax", "task_id": "prepared"}),
+            ],
+            ("send_message", {"agent": "interax", "message": "Prepare a chart for beginners"}),
+        ],
+        before_tool_reply=[
+            "<needs_clarification>Who is it for?",
+            "<send_requirement>I will prepare it.",
+        ],
+    )
+    backend = FakeInterax()
+    backend.completed = False
+
+    async def run_operation(_method, _args, call, **_kwargs):
+        await call()
+
+    observe_operation = AsyncMock(side_effect=run_operation)
+    monkeypatch.setattr(pipeline.VoiceIntent, "main_operation", observe_operation)
+
+    async with fake_upstreams(asr, models, backend) as config, aiohttp.ClientSession() as http:
+        config.intent = IntentConfig(enabled=True)
+        intent_model = AsyncMock(return_value=Decision())
+        intent_model.set_agents = Mock()
+        intent_model.close = AsyncMock()
+        monkeypatch.setattr(pipeline, "IntentModel", lambda config, **kwargs: intent_model)
+        transport = FakeTransport()
+        await run_test(
+            create_pipeline(config, transport, http, "client:1"),
+            frames_to_send=[
+                RTVIConfigureObserverFrame(function_call_report_level=FUNCTION_CALL_REPORT_LEVEL),
+                SleepFrame(sleep=CONNECT_WAIT),
+                *utterance(),
+                *silence(2.8),
+                *utterance(),
+                *silence(2.8),
+            ],
+            pipeline_params=PIPELINE_PARAMS,
+            enable_rtvi=True,
+        )
+
+    assert models.speech_inputs == ["Who is it for?", "I will prepare it."]
+    assert backend.calls == [
+        (
+            "SendMessage",
+            {
+                "agent": "interax",
+                "message": "Prepare a chart for beginners",
+                "metadata": {"conversation_language": "en"},
+            },
+        ),
+    ]
+    observe_operation.assert_awaited_once()
+    assert len(models.chat_requests) == 2
+    assert models.chat_requests[1]["messages"][-1] == {
+        "role": "user",
+        "content": "For beginners",
+    }
+    tool_results = [
+        json.loads(m["content"]) for m in models.chat_requests[1]["messages"] if m["role"] == "tool"
+    ]
+    assert [r["status"] for r in tool_results] == [
+        "blocked_by_clarification",
+        "blocked_by_clarification",
+    ]
+
+
+@pytest.mark.parametrize("job_finishes_first", [True, False])
+async def test_clarification_survives_mixed_tool_continuation(
+    monkeypatch: pytest.MonkeyPatch,
+    job_finishes_first: bool,
+) -> None:
+    asr = FakeASR(finals=["Make a chart", "For beginners"], interims={})
+    models = FakeModels(
+        replies=[
+            [
+                ("send_message", {"agent": "interax", "message": "Too early"}),
+                ("create_job", {"title": "Chart", "goal": "Record the chart request"}),
+            ],
+            [
+                ("send_message", {"agent": "interax", "message": "Still too early"}),
+                ("get_task", {"agent": "interax", "task_id": "prepared"}),
+            ],
+            ("send_message", {"agent": "interax", "message": "Prepare it for beginners"}),
+        ],
+        before_tool_reply=[
+            "<needs_clarification>Who is it for?",
+            "<create_pending_job>I recorded the request.",
+            "<send_requirement>I will prepare it.",
+        ],
+    )
+    backend = FakeInterax()
+    backend.completed = False
+    transport = FakeTransport()
+    results: list[tuple[str, str]] = []
+    first_result = asyncio.Event()
+
+    async def observe_result(_llm: LLMService, frame: Frame) -> None:
+        if isinstance(frame, FunctionCallResultFrame) and (
+            frame.broadcast_sibling_id is None or frame.id < frame.broadcast_sibling_id
+        ):
+            result = cast(dict[str, str], frame.result)
+            results.append((frame.function_name, result["status"]))
+            first_result.set()
+
+    reject = BackendTaskProcessor.reject_clarification_tool
+    create = JobTools.handle
+
+    async def reject_after_job(processor: BackendTaskProcessor, params: FunctionCallParams) -> bool:
+        if not first_result.is_set():
+            await asyncio.wait_for(first_result.wait(), 2)
+            await asyncio.sleep(0.15)
+        return await reject(processor, params)
+
+    async def job_after_rejection(tools: JobTools, params: FunctionCallParams) -> None:
+        await asyncio.wait_for(first_result.wait(), 2)
+        await asyncio.sleep(0.15)
+        await create(tools, params)
+
+    if job_finishes_first:
+        monkeypatch.setattr(BackendTaskProcessor, "reject_clarification_tool", reject_after_job)
+    else:
+        monkeypatch.setattr(JobTools, "handle", job_after_rejection)
+
+    async with fake_upstreams(asr, models, backend) as config, aiohttp.ClientSession() as http:
+        assembled = create_pipeline(config, transport, http, "client:1")
+        llm = next(
+            processor for processor in assembled.processors if isinstance(processor, LLMService)
+        )
+        llm.add_event_handler("on_before_push_frame", observe_result)
+        await run_test(
+            assembled,
+            frames_to_send=[
+                SleepFrame(sleep=CONNECT_WAIT),
+                *utterance(),
+                *silence(4.0),
+                *utterance(),
+                *silence(3.0),
+            ],
+            pipeline_params=PIPELINE_PARAMS,
+        )
+
+    expected_first = [
+        ("create_job", "result"),
+        ("send_message", "blocked_by_clarification"),
+    ]
+    if not job_finishes_first:
+        expected_first.reverse()
+    assert results == [
+        *expected_first,
+        ("send_message", "blocked_by_clarification"),
+        ("get_task", "blocked_by_clarification"),
+        ("send_message", "accepted"),
+    ]
+    assert backend.calls == [
+        (
+            "SendMessage",
+            {
+                "agent": "interax",
+                "message": "Prepare it for beginners",
+                "metadata": {"conversation_language": "en"},
+            },
+        ),
+    ]
+    assert len(models.chat_requests) == 3
+    assert models.speech_inputs == [
+        "Who is it for?",
+        "I recorded the request.",
+        "I will prepare it.",
+    ]
+
+
+@pytest.mark.parametrize("cancel_finishes_first", [True, False])
+async def test_clarification_reports_cancellation_in_either_result_order(
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_finishes_first: bool,
+) -> None:
+    cancel_args = {"agent": "interax", "task_id": "t1"}
+    models = FakeModels(
+        replies=[
+            [
+                ("cancel_task", cancel_args),
+                ("send_message", {"agent": "interax", "message": "Too early"}),
+            ],
+            "<answer>The previous task was cancelled.",
+        ],
+        before_tool_reply="<needs_clarification>Who is it for?",
+    )
+    results: list[tuple[str, str]] = []
+    first_result = asyncio.Event()
+
+    class CancellingBackend(FakeInterax):
+        async def rpc(self, request: web.Request) -> web.Response:
+            data = await request.json()
+            if data["method"] != "CancelTask":
+                return await super().rpc(request)
+            if not cancel_finishes_first:
+                await asyncio.wait_for(first_result.wait(), 2)
+                await asyncio.sleep(0.15)
+            assert data["params"]["id"] == cancel_args["task_id"]
+            self.calls.append(("CancelTask", cancel_args))
+            return web.json_response(
+                {
+                    "jsonrpc": "2.0",
+                    "id": data["id"],
+                    "result": {
+                        "id": cancel_args["task_id"],
+                        "contextId": self.context_id,
+                        "status": {"state": "TASK_STATE_CANCELED"},
+                    },
+                }
+            )
+
+    async def observe_result(_llm: LLMService, frame: Frame) -> None:
+        if isinstance(frame, FunctionCallResultFrame) and (
+            frame.broadcast_sibling_id is None or frame.id < frame.broadcast_sibling_id
+        ):
+            result = cast(dict[str, str], frame.result)
+            results.append((frame.function_name, result["status"]))
+            first_result.set()
+
+    if cancel_finishes_first:
+        reject = BackendTaskProcessor.reject_clarification_tool
+
+        async def reject_after_cancel(
+            processor: BackendTaskProcessor, params: FunctionCallParams
+        ) -> bool:
+            if params.function_name == "send_message":
+                await asyncio.wait_for(first_result.wait(), 2)
+                await asyncio.sleep(0.15)
+            return await reject(processor, params)
+
+        monkeypatch.setattr(BackendTaskProcessor, "reject_clarification_tool", reject_after_cancel)
+
+    backend = CancellingBackend()
+    async with (
+        fake_upstreams(FakeASR(["Cancel it and make a chart"], {}), models, backend) as config,
+        aiohttp.ClientSession() as http,
+    ):
+        assembled = create_pipeline(config, FakeTransport(), http, "client:1")
+        llm = next(
+            processor for processor in assembled.processors if isinstance(processor, LLMService)
+        )
+        llm.add_event_handler("on_before_push_frame", observe_result)
+        await run_test(
+            assembled,
+            frames_to_send=[SleepFrame(sleep=CONNECT_WAIT), *utterance(), *silence(3.0)],
+            pipeline_params=PIPELINE_PARAMS,
+        )
+
+    expected = [("cancel_task", "result"), ("send_message", "blocked_by_clarification")]
+    assert results == (expected if cancel_finishes_first else expected[::-1])
+    assert backend.calls == [("CancelTask", cancel_args)]
+    assert len(models.chat_requests) == 2
+    assert models.speech_inputs == ["Who is it for?", "The previous task was cancelled."]
+
+
+@pytest.mark.parametrize(
+    ("first", "last", "should_delegate"),
+    [("answer", "needs_clarification", False), ("needs_clarification", "answer", True)],
+)
+async def test_delegation_uses_the_same_leading_tag_as_the_ui(
+    first: str,
+    last: str,
+    should_delegate: bool,
+) -> None:
+    asr = FakeASR(finals=["Prepare a chart for beginners"], interims={})
+    models = FakeModels(
+        replies=[("send_message", {"agent": "interax", "message": "Prepare the chart"})],
+        before_tool_reply=[f" <{first}> <{last}>Let me check."],
+    )
+    backend = FakeInterax()
+    backend.completed = False
+    transport = FakeTransport()
+    async with fake_upstreams(asr, models, backend) as config, aiohttp.ClientSession() as http:
+        await run_test(
+            create_pipeline(config, transport, http, "client:1"),
+            frames_to_send=[SleepFrame(sleep=CONNECT_WAIT), *utterance(), *silence(3.0)],
+            pipeline_params=PIPELINE_PARAMS,
+            enable_rtvi=True,
+        )
+
+    assert [
+        m["data"]["tag"]
+        for m in transport.output_transport.messages
+        if m.get("type") == "server-message" and m["data"].get("type") == "action_tag"
+    ] == [
+        f"<{last}>",
+    ]
+    assert bool(backend.calls) is should_delegate
+    assert models.speech_inputs == ["Let me check."]
+
+
+async def test_clarification_stays_silent_with_an_explicitly_silent_sibling() -> None:
+    tool = FunctionSchema(
+        name="silent_ack",
+        description="Record an acknowledgment.",
+        properties={},
+        required=[],
+    )
+    marked = asyncio.Event()
+
+    def create_session(session: VoiceSession) -> SessionExtension:
+        async def acknowledge(params: FunctionCallParams) -> None:
+            marked.set()
+            await params.result_callback(
+                {"status": "ok"},
+                properties=FunctionCallResultProperties(run_llm=False),
+            )
+
+        session.llm.register_function(tool.name, acknowledge)
+        return SessionExtension()
+
+    asr = FakeASR(finals=["Make a chart"], interims={})
+    models = FakeModels(
+        replies=[
+            [(tool.name, {}), ("send_message", {"agent": "interax", "message": "Too early"})],
+            "An unsolicited follow-up.",
+        ],
+        before_tool_reply="<needs_clarification>Who is it for?",
+    )
+    backend = FakeInterax()
+    backend.completed = False
+    application = VoiceApplication(create_session=create_session, tools=[tool])
+    async with fake_upstreams(asr, models, backend) as config, aiohttp.ClientSession() as http:
+        await run_test(
+            create_pipeline(config, FakeTransport(), http, "client:1", application=application),
+            frames_to_send=[SleepFrame(CONNECT_WAIT), *utterance(), *silence(4.0)],
+            pipeline_params=PIPELINE_PARAMS,
+        )
+
+    assert marked.is_set()
+    assert not backend.calls
+    assert len(models.chat_requests) == 1
 
 
 @pytest.mark.parametrize("fail_first", [False, True])
@@ -1454,7 +1845,10 @@ async def test_speculative_tool_call_delegates_once(monkeypatch: pytest.MonkeyPa
     delegate = ("send_message", {"agent": "interax", "message": "做两页介绍太阳系的幻灯片"})
     models = FakeModels(
         replies=[delegate, delegate, "幻灯片做好了。"],
-        before_tool_reply="I will prepare the slides.",
+        before_tool_reply=[
+            "<needs_clarification>Who is it for?",
+            "<answer>I will prepare the slides.",
+        ],
     )
     interax = FakeInterax()
     transport = FakeTransport()
@@ -2104,7 +2498,9 @@ async def test_providers_register_the_shared_a2a_tool_handlers(is_live, monkeypa
     handle_tool = AsyncMock()
     monkeypatch.setattr(backend, "handle_tool", handle_tool)
     for tool in TOOLS:
-        params = Mock(spec=FunctionCallParams, function_name=tool.name, arguments={})
+        params = Mock(
+            spec=FunctionCallParams, function_name=tool.name, tool_call_id=tool.name, arguments={}
+        )
         handler = llm._functions[tool.name].handler
         assert callable(handler)
         await handler(params)
@@ -2648,7 +3044,7 @@ async def test_gpt_live_intent_observes_final_dialogue_and_reports_without_speec
 
 
 @pytest.mark.parametrize(("language", "name"), [("en", "English"), ("zh", "Chinese")])
-async def test_session_locks_reply_and_synthesis_but_keeps_one_auto_asr_session(language, name):
+async def test_session_locks_reply_asr_and_synthesis_to_page_language(language, name):
     sessions: list[VoiceSession] = []
 
     def create_session(session: VoiceSession) -> SessionExtension:
@@ -2682,6 +3078,6 @@ async def test_session_locks_reply_and_synthesis_but_keeps_one_auto_asr_session(
     assert sessions[0].conversation_language == language
     for request in models.chat_requests:
         assert request["messages"][0]["content"].count(f"locked to {name}") == 1
-    assert asr.session_languages == [None]
+    assert asr.session_languages == [name]
     assert [body["language"] for body in models.speech_requests] == [name, name]
     assert len({body["voice"] for body in models.speech_requests}) == 1

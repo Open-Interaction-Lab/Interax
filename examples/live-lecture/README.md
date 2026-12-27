@@ -19,9 +19,9 @@ When using local GPU speech models instead of cloud endpoints, run ASR (`8000`),
 
 ## Prerequisites
 
-- Linux x86_64, Python 3.12, uv 0.11.7, Node.js 22.18+ with npm, `curl`, `ffmpeg`, `ldconfig` and `libsndfile`.
+- Linux x86_64, Python 3.12, uv 0.11.7 through 0.14.x, Node.js 22.18+ with npm, `curl`, `ffmpeg`, `ldconfig` and `libsndfile`.
 - An LLM provider configured in the root `interax.toml` (for example DeepSeek or OpenAI-compatible endpoints) and corresponding API keys exported in the environment.
-- The installer also sets up local GPU models when it finds `nvidia-smi`. This requires an NVIDIA driver, `sox` and `g++`. See [system packages](../../docs/runtime.md#install-the-framework).
+- The installer also sets up local GPU models when it finds `nvidia-smi`. This requires NVIDIA driver 580 or newer, `sox` and `g++`. See [system packages](../../docs/runtime.md#install-the-framework).
 
 ## Step 1: Install
 
@@ -57,7 +57,7 @@ Key sections for Live Lecture:
 1. **Models & speech (`[providers.*]`, `[llm]`, `[asr]`, `[tts]`, `[turn]`)**:
    - Point `[providers.deepseek]` / `[llm]` at your LLM endpoint and key env var.
    - Choose either local GPU services (`qwen_realtime` ASR + `qwen3_tts` TTS + `voxturn`) or cloud speech providers (Alibaba Cloud Bailian or OpenAI-compatible endpoints). See the [voice models guide](../../docs/voice-models.md).
-   - Verify ASR connectivity before starting:
+   - Run this check before starting if you use external ASR. Skip it for OpenAI Live with `use_external_asr = false`.
 
      ```bash
      .venv/bin/python -m interax_voice --config interax.toml --check-asr
@@ -96,7 +96,7 @@ Key sections for Live Lecture:
 
    - `narration`: enables synchronized step-by-step narration and lecture tools (`lecture_control`, `lecture_answer`, `lecture_board`, `lecture_delete_pages`).
    - `duck`: lowers playback volume when the learner starts speaking while turn detection decides whether to interrupt.
-   - `rejoin`: `"held"` keeps a resumed conversation paused until the learner asks to continue; `"playing"` resumes automatically on reconnect.
+   - With `rejoin = "held"`, the learner asks to continue after a reconnect. With `rejoin = "playing"`, an uninterrupted lesson resumes automatically. Both settings preserve explicit pauses, unanswered quizzes and pending requests for permission to continue.
    - `reader`: optional Unix socket path for extracting text from uploaded PDF handouts (UTF-8 `.txt` and `.md` up to 15 MB work without a reader).
    - `courses` / `clips`: optional pre-made step animation catalogue (see [Course material](#course-material)).
 
@@ -112,6 +112,10 @@ Key sections for Live Lecture:
    preparation = ["examples/live-lecture/guidance/lecture-preparation.md"]
    handoff = ["examples/live-lecture/guidance/lecture-handoff.md"]
    ```
+
+   For a lesson requested now, the tutor asks once for any missing age, grade, or prior knowledge. While waiting, Intent can prepare one private example page. A partial answer is enough to start the full lesson, even when Intent is disabled.
+
+   The tutor starts speaking when the first page and its matching script are ready. Later pages can still be in progress. If the tutor cannot confirm a submission, it tells the learner and avoids sending a duplicate request. A private example cannot play on its own.
 
    The intent model reads `DEEPSEEK_API_KEY` by default (configurable via `[intent].api_key_env`, `base_url`, and `model`).
 
@@ -158,20 +162,24 @@ To bind the A2A backend on a custom port, set `[a2a.agents.interax].url` in `int
 
 ## Classroom capabilities
 
+A lesson can use one of five themes or a custom palette and typography. Try “Teach linear regression with a dark studio theme and a timeline of the main steps.” The planner can mix host-rendered layouts with interactive canvas pages. [See lesson themes and layouts](skills/live-lecture/README.md#page-types-and-layout-fields).
+
 - **Synchronized board and voice**: slides, formulas, step diagrams (`plot`, `flow`, `forces`, `circuit`, `lens`, `light`, `code`, `scene`, `quiz`), and spoken narration progress step by step. See the [Live Lecture Skill guide](skills/live-lecture/README.md) and [voice browser guide](src/interax_live_lecture/web/README.md).
 - **Natural interruptions and navigation**: interrupt at any time to ask questions, pause/resume, repeat a page, jump by page number or title words, or delete slides (“Delete slides 3 and 5” / “Delete this slide”; at least one slide always remains).
 - **Multi-deck switching**: when multiple decks or prepared interludes are on the board, switch between them by voice (“go back to the original lesson”, “switch to deck 2”) or click the deck tabs / **Teach this page** in the browser.
-- **Background preparation and pause offers**: when `[intent].enabled = true`, the assistant can prepare upcoming lessons or short board supplements in the background, hand them off quickly via `get_task`, and gently offer ready supplements during quiet pauses. The top-right status strip stays collapsed by default and shows human-readable progress when expanded.
+- **Background preparation and pause offers**: when `[intent].enabled = true`, the assistant can prepare opening examples, explicitly scheduled lessons, or short board supplements in the background, hand them off quickly via `get_task`, and gently offer ready supplements during quiet pauses. The top-right status strip stays collapsed by default and shows human-readable progress when expanded.
 - **Handout upload**: upload UTF-8 `.txt`, `.md` (up to 15 MB), or PDF (when `[lecture].reader` is set) directly from the Voice UI or Demo workbench.
 
 ## Course material
 
-A lecture can draw on ready-made step animations stored under `skills/live-lecture/clips/`. Each clip has an HTML file, an entry in `index.json` (id, `course`, title, description, aliases, and per-step captions/narration), and an optional `.jpg` thumbnail. The repository ships 63 C++ clips; clips for other courses stay on the deployment host as generated artifacts.
+A lecture can draw on ready-made step animations stored under `skills/live-lecture/clips/`. Each clip has an HTML file, an entry in `index.json` (id, `course`, title, description, aliases, and per-step captions/narration), and an optional `.jpg` thumbnail. The repository ships 63 C++ clips in Chinese and English; clips for other courses stay on the deployment host as generated artifacts.
 
 - Configure `[lecture].clips` and `[lecture].courses` in `interax.toml` to enable the left-edge course rail.
-- Ticked courses are matched page-by-page during planning: exact matches reuse the clip directly, close matches adapt it (at most two pages per lecture), and remaining pages are generated live.
+- In Chinese sessions, the planner can reuse matching clips from selected courses or adapt up to two pages per lecture. English clips are available for browsing and preview. The planner generates new pages for English lessons.
 
 ## Verify
+
+Follow the [browser setup instructions](../../tests/README.md#run) to enable Chromium layout checks and browser tests. Without an available isolated browser, the runtime still performs static validation but cannot check the rendered geometry.
 
 Run CPU-safe verification from the repository root:
 

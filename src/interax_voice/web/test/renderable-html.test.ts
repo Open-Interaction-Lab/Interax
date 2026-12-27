@@ -169,13 +169,38 @@ test("page HTML sent once is found again by its key, across cleared displays", a
   const later = cache.restore(sent([
     { id: "one", title: "one", htmlKey: "k1" },
     { id: "two", title: "two", html: "<h1>two</h1>", htmlKey: "k2" },
-    { id: "lost", title: "lost", htmlKey: "never-sent" },
   ]));
   assert.deepEqual(later.data.pages.map((p) => [p.id, p.html]), [["one", "<h1>one</h1>"], ["two", "<h1>two</h1>"]]);
   // The cache is bounded: the least recently sent HTML goes first.
   cache.restore(sent([{ id: "three", title: "three", html: "<h1>three</h1>", htmlKey: "k3" }]));
-  assert.deepEqual(cache.restore(sent([{ id: "one", title: "one", htmlKey: "k1" }])).data.pages, []);
+  assert.throws(() => cache.restore(sent([{ id: "one", title: "one", htmlKey: "k1" }])), /Missing HTML/);
   // A page without a key still renders, as before.
   assert.equal(cache.restore(sent([{ id: "plain", title: "p", html: "<p>x</p>" }])).data.pages.length, 1);
 });
 
+test("pages without a declared viewport keep the standard canvas available for scaling", async () => {
+  const { fitViewport } = await import("../src/renderable-html.ts");
+  assert.deepEqual(fitViewport(undefined, 800, 500), { width: 1280, height: 720 });
+  assert.deepEqual(fitViewport(undefined, 1600, 900), { width: 1600, height: 900 });
+  assert.deepEqual(fitViewport({ width: 960, height: 540 }, 800, 500), {
+    width: 960,
+    height: 540,
+  });
+});
+
+test("a missing reference preserves the complete display and permits a same-version repair", async () => {
+  const { PageCache } = await import("../src/renderable-html.ts");
+  const cache = new PageCache();
+  const state = new HtmlDisplays();
+  state.update(cache.restore(update(1)));
+  state.selectPage("two");
+  const partial = update(2, ["new", "lost"]);
+  Reflect.deleteProperty(partial.data.pages[1], "html");
+  partial.data.pages[1].htmlKey = "never-sent";
+  assert.throws(() => state.update(cache.restore(partial)), /Missing HTML/);
+  assert.equal(state.currentPage()?.pageId, "two");
+  assert.equal(state.update(cache.restore(update(2, ["new", "lost"]))), true);
+  assert.equal(state.currentPage()?.pageId, "new");
+  assert.equal(state.update(cache.restore(update(3, []))), true);
+  assert.equal(state.currentPage(), null);
+});

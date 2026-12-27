@@ -13,7 +13,9 @@ test("URL values win over stored ones; unset settings are not sent", () => {
 test("an out-of-range URL value is an error, a bad stored one is dropped", () => {
   assert.ok("error" in pickSettings("?vad_stop_secs=0", {}));
   assert.ok("error" in pickSettings("?voxturn_eot_threshold=abc", {}));
+  assert.ok("error" in pickSettings("?voxturn_barge_consecutive=1.5", {}));
   assert.deepEqual(pickSettings("", { voxturn_barge_consecutive: "0" }), { overrides: {} });
+  assert.deepEqual(pickSettings("", { voxturn_barge_consecutive: "1.5" }), { overrides: {} });
 });
 
 test("the session's settings read as one line", () => {

@@ -17,20 +17,20 @@ class SlidesWorkflow(RoutedWorkflow):
     async def select(self, context: WorkflowContext) -> Workflow:
         board = context.agent.read_status().renderboard
         pages = tuple(page for page in board.pages if page.status == "active")
-        if not pages:
-            stage = "Create a first useful slide now. One Page has one subject. Put its heading "
-            "and a concise body or diagram in separate Items so each can be edited later. Do "
-            "not emit later slides before the first Page has a visible Item. When the request "
-            "names several slides, continue the same planning response with the next Page as "
-            "soon as the first Page has its visible heading; do not wait for execution to finish."
-        elif any(
-            term in context.goal.lower() for term in ("new page", "next slide", "新页", "第二页")
-        ):
-            stage = "Add a new Page for the newly requested subject through its first create_item. "
-            "Keep existing Pages and their Item identities unchanged."
+        if not any(not item.deleted for item in board.items) and len(pages) <= 1:
+            stage = (
+                "Start on the empty first Page with a named, visible heading. Deliver the "
+                "requested slides in order in this response. Separate editable blocks."
+            )
         else:
-            stage = "Edit the existing Pages named by the request. Reuse the exact affected Item "
-            "identity for each content change; preserve every unaffected slide and Item."
+            stage = (
+                "Resolve slide numbers against active presentation order and match subjects "
+                "against Page titles. A page number alone never requests creation. "
+                "For a new topic or an additional slide, use create_item with an unused pageid "
+                "and page_title. For a correction use update_item on the exact pageid and "
+                "item_id. Preserve unrelated blocks, positions and Pages. Only delete explicitly "
+                "requested Pages with one delete_page per target and generate_content=false."
+            )
         return StreamingWorkflow(
             granularity=stage
             + " Use heading, body, diagram, formula, exercise, media, or interactive only when "
@@ -59,30 +59,30 @@ def validate_slide_plan(proposal: PlanProposal, document: StatusDocument) -> Non
             for item in board.items
         )
     }
-    proposed_pages: set[int] = set()
+    named_pages = set(populated)
     for item in proposal.items:
         operation = item.renderboard_operation
         if operation is None:
             continue
         if (
             operation.action == "create_item"
-            and operation.pageid == 0
-            and item.kind == "heading"
+            and operation.pageid is not None
+            and operation.pageid not in named_pages
             and not operation.page_title
-            and 0 not in populated
         ):
             raise ValueError(
-                f"Plan item {item.id} opens the first slide without a page_title. "
+                f"Plan item {item.id} opens a slide without a page_title. "
                 "Set page_title to the slide subject shown by this heading."
             )
-        if operation.action == "create_page" and operation.pageid is not None:
-            proposed_pages.add(operation.pageid)
+        if operation.pageid is None:
+            continue
+        if operation.action == "create_page" and operation.title:
+            named_pages.add(operation.pageid)
+            page_titles.setdefault(operation.pageid, operation.title)
         if (
-            operation.action == "create_item"
+            operation.action in {"create_item", "update_item"}
             and operation.page_title
-            and operation.pageid is not None
-            and operation.pageid in populated
-            and operation.pageid not in proposed_pages
+            and operation.pageid in named_pages
             and " ".join(operation.page_title.split()).casefold()
             != " ".join(page_titles.get(operation.pageid, "").split()).casefold()
         ):
@@ -92,6 +92,10 @@ def validate_slide_plan(proposal: PlanProposal, document: StatusDocument) -> Non
                 "pageid; publish its first create_item there with page_title. Existing Pages "
                 "keep their title and Item identities."
             )
+
+        if operation.action == "create_item" and operation.page_title:
+            named_pages.add(operation.pageid)
+            page_titles[operation.pageid] = operation.page_title
 
 
 class Example(SkillExample):

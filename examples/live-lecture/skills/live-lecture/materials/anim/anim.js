@@ -31,6 +31,10 @@
       this.playing = false;
       this._timer = null;
       this._build();
+      this._ensureVisibleSvgs();
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => this._ensureVisibleSvgs());
+      }
       // 支持 ?step=N 深链到指定步（从1开始，便于截图/分享），?autoplay=1 自动播放
       let start = 0;
       try {
@@ -85,6 +89,23 @@
         else if (e.key === 'ArrowRight') { this.pause(); this.next(); }
         else if (e.key === ' ') { e.preventDefault(); this.toggle(); }
         else if (e.key.toLowerCase() === 'r') { this.pause(); this.go(0); }
+      });
+    }
+
+    _ensureVisibleSvgs() {
+      if (!this.stage) return;
+      this.stage.querySelectorAll('svg:not(.links)').forEach((svg) => {
+        const rect = svg.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height >= 20) return;
+        const vb = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+        const ratio = vb.length === 4 && vb[2] > 0 && vb[3] > 0 ? vb[2] / vb[3] : 16 / 9;
+        const targetHeight = Math.max(280, Math.min(460, Math.round(rect.width / ratio)));
+        const parent = svg.parentElement;
+        if (parent && parent !== this.stage && parent.getBoundingClientRect().height < 20) {
+          parent.style.height = `${targetHeight}px`;
+        } else {
+          svg.style.height = `${targetHeight}px`;
+        }
       });
     }
 

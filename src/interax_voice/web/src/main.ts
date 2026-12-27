@@ -40,7 +40,7 @@ import { BARGE_IN_SCHEMES, EOT_SCHEMES, pickSchemes, schemesLabel } from "./turn
 import { mountLatencyPanel } from "./latency-panel";
 import { mountSettingsPanel } from "./settings-panel";
 import type { Settings } from "./turn-settings";
-import { stateView } from "./task-view";
+import { type A2ASubmission, stateView, TaskStates } from "./task-view";
 import { mountVoiceShell } from "./shell/shell-view";
 import {
   INITIAL_VOICE_STATE,
@@ -85,7 +85,7 @@ const shell = mountVoiceShell(element("app"), {
     void hangUp().catch((error) => showError(`挂断失败：${describeError(error)}`));
   },
   onStateChange: (state) => {
-    const showHistory = state.drawerTab === "history";
+    const showHistory = state.drawerTab === "history" && (!state.boardEnabled || state.drawer !== "closed");
     if (showHistory && !historySelected) void refreshHistory();
     historySelected = showHistory;
   },
@@ -106,7 +106,7 @@ const setLanguageBusy = mountLanguage(
 );
 
 interface CardView {
-  outcome: "submitted" | "failed" | "cancelled";
+  outcome: "submitted" | "cancelled";
   goal: string;
   agent?: string;
   taskId?: string;
@@ -145,22 +145,17 @@ let userSpeaking = false;
 let waitingForBot = false;
 const botSegments = new Map<number, { line: BotLine; index: number }>();
 const cards = new Map<string, CardView>();
-const a2aStates = new Map<string, string>();
-interface A2ASubmission {
-  status?: string;
-  agent?: string;
-  task_id?: string;
-  task_state?: string;
-}
+const a2aStates = new TaskStates();
 const a2aSubmissions = new Map<string, A2ASubmission>();
 
 function applySubmission(card: CardView, result: A2ASubmission): void {
+  card.outcome = "submitted";
   card.agent = result.agent;
   card.taskId = result.task_id;
-  const reportedState = result.task_state && normalizeTaskState(result.task_state);
-  card.taskState = result.task_id
-    ? a2aStates.get(JSON.stringify([card.agent, card.taskId])) ?? reportedState
-    : result.status === "result" ? "completed" : undefined;
+  card.taskState = a2aStates.submission(result);
+  const message = card.taskState === "failed" ? result.message : undefined;
+  card.message.textContent = message ?? "";
+  card.message.hidden = !message;
   renderCard(card);
 }
 
@@ -232,18 +227,21 @@ export function onServerMessage(data: unknown): void {
     const callId = String(message.toolCallId);
     const result = message.result as A2ASubmission | undefined;
     if (result) {
-      // The backend may report acceptance before buffered speech releases the tool frame.
-      a2aSubmissions.set(callId, result);
       const card = cards.get(callId);
-      if (card) applySubmission(card, result);
+      if (card) {
+        applySubmission(card, result);
+      } else {
+        // Remember terminal states even before buffered speech releases the tool frame.
+        a2aStates.submission(result);
+        a2aSubmissions.set(callId, result);
+      }
     }
     return;
   }
   if (message?.type === "a2a_task" && typeof message.agent === "string") {
     const task = message.task as {id?: string; status?: {state?: string}} | undefined;
     if (typeof task?.id === "string" && typeof task.status?.state === "string") {
-      const state = normalizeTaskState(task.status.state);
-      a2aStates.set(JSON.stringify([message.agent, task.id]), state);
+      const state = a2aStates.update(message.agent, task.id, task.status.state);
       for (const card of cards.values()) {
         if (card.agent === message.agent && card.taskId === task.id) {
           card.taskState = state;
@@ -253,10 +251,6 @@ export function onServerMessage(data: unknown): void {
     }
     return;
   }
-}
-
-function normalizeTaskState(state: string): string {
-  return state.toLowerCase().replace(/^task_state_/, "");
 }
 
 function dispatch(event: VoiceEvent): void {
@@ -871,9 +865,12 @@ function newVoiceSession() {
         addSearchCard(data.tool_call_id, String(data.arguments?.query ?? ""));
       } else if (data.function_name === "send_message") {
         addCard(data.tool_call_id, String(data.arguments?.message ?? data.arguments?.request ?? ""));
-        const accepted = a2aSubmissions.get(data.tool_call_id);
+        const receipt = a2aSubmissions.get(data.tool_call_id);
         const card = cards.get(data.tool_call_id);
-        if (card && accepted) applySubmission(card, accepted);
+        if (card && receipt) {
+          a2aSubmissions.delete(data.tool_call_id);
+          applySubmission(card, receipt);
+        }
       }
     }),
     onLLMFunctionCallStopped: guard((data: LLMFunctionCallStoppedData) => {
@@ -886,18 +883,12 @@ function newVoiceSession() {
       }
       const card = cards.get(data.tool_call_id);
       if (!card) return;
-      const result = data.result as { status?: string; message?: string; agent?: string; task_id?: string; task_state?: string };
+      const result = data.result as A2ASubmission | undefined;
       if (data.cancelled) {
-        card.outcome = "cancelled";
-      } else if (result?.status === "accepted") {
+        if (!card.taskState) card.outcome = "cancelled";
+      } else if (result?.status === "accepted" || result?.status === "error" || result?.status === "result") {
         applySubmission(card, result);
         return;
-      } else if (result?.status === "result") {
-        card.taskState = "completed";
-      } else if (result?.status === "error") {
-        card.outcome = "failed";
-        card.message.textContent = result.message ?? "";
-        card.message.hidden = !result.message;
       }
       renderCard(card);
     }),

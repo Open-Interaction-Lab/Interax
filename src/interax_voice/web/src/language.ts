@@ -161,6 +161,7 @@ const COPY: Record<string, string> = {
   "需要重试": "Retry needed",
   "已取消": "Canceled",
   "已拒绝": "Rejected",
+  "未确认": "Unconfirmed",
   "历史记录": "Historical",
   "已提交": "Submitted",
   "已接收": "Received",
@@ -296,6 +297,7 @@ export function mountLanguage(hasContent: () => boolean, options?: LanguageOptio
     language = language === "en" ? "zh" : "en";
     localStorage.setItem("interax-ui-language-v2", language);
     apply();
+    document.dispatchEvent(new CustomEvent("interax-language-change", { detail: language }));
   });
   apply();
   return (nextBusy) => {

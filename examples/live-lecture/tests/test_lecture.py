@@ -693,3 +693,89 @@ async def test_english_workflow_uses_session_language_and_skips_chinese_clips(
     assert all(clip.shows not in prompt for clip in module.CLIPS.values())
     assert 'lang="en"' in item_source(agent, 0, "slide")
     model.assert_complete()
+
+
+def test_usable_page_keeps_and_truncates_long_figure_and_demo_prompts() -> None:
+    module = lecture_module()
+    medium_draw = (
+        "画一幅枫桥夜泊全景图，远景西沉寒月与寒山寺，中景江岸枫树与点点渔火，近景孤舟愁客。"
+    ) * 10
+    assert 400 < len(medium_draw) < 800
+    page = module.usable_page(
+        {
+            "title": "黑板全景：枫桥夜泊图",
+            "layout": "figure",
+            "say": "这幅图把诗里的远中近景一次铺在黑板上。",
+            "figure": {"draw": medium_draw},
+        }
+    )
+    assert page is not None
+    assert page.figure is not None
+    assert page.figure.draw == medium_draw
+
+    oversized = "细节层次分明的水墨构图，冷暖对比清晰。" * 60
+    assert len(oversized) > 800
+    trimmed_fig = module.usable_page(
+        {
+            "title": "超长图示说明",
+            "layout": "figure",
+            "say": "即使图示说明写长了也不会把整页丢掉。",
+            "figure": {"draw": oversized},
+        }
+    )
+    assert trimmed_fig is not None and trimmed_fig.figure is not None
+    assert len(trimmed_fig.figure.draw) == 800
+
+    trimmed_demo = module.usable_page(
+        {
+            "title": "超长演示说明",
+            "layout": "demo",
+            "say": "交互演示说明超长时同样安全截断。",
+            "demo": {"build": oversized},
+        }
+    )
+    assert trimmed_demo is not None and trimmed_demo.demo is not None
+    assert trimmed_demo.demo.build is not None and len(trimmed_demo.demo.build) == 800
+
+
+@pytest.mark.asyncio
+async def test_check_animation_fragment_catches_step_runtime_error() -> None:
+    module = lecture_module()
+    broken = (
+        '<main class="anim-card"><div class="stage" id="stage"><div id="sky"></div></div></main>'
+        "<script>"
+        "function lerp(a,b,t){return a+(b-a)*t;}"
+        "function rgb(c){return c.map(function(v){return Math.round(v);}).join(',');}"
+        "CS.mount({stage:'#stage',steps:[{caption:'step 1',"
+        "apply(){rgb(lerp([92,107,115],[14,24,30],0.3));}}]});"
+        "</script>"
+    )
+    error = await module._check_animation_fragment(broken)
+    assert error is not None
+    assert "TypeError" in error
+
+    valid = (
+        '<main class="anim-card"><div class="stage" id="stage">'
+        '<svg viewBox="0 0 800 320"><circle id="moon" cx="100" cy="80" r="24"/></svg>'
+        "</div></main>"
+        "<script>"
+        "var moon=document.getElementById('moon');"
+        "CS.mount({stage:'#stage',steps:[{caption:'step 1',"
+        "apply(stage){CS.setClass(stage,'s1',true);moon.style.opacity='0.8';}}]});"
+        "</script>"
+    )
+    assert await module._check_animation_fragment(valid) is None
+
+
+def test_animate_brief_template_formats_cleanly() -> None:
+    module = lecture_module()
+    rendered = module.ANIMATE_BRIEF.format(
+        animate="展示月落乌啼到夜半钟声的画面层次",
+        captions="1. 月轮西沉\n2. 寒山寺钟声",
+        count=2,
+        width=920,
+        height=380,
+    )
+    assert "CS.mount(" in rendered
+    assert "under 16000 characters" in rendered
+    assert ".layer { opacity: 0 }" in rendered

@@ -4,16 +4,24 @@ import asyncio
 import json
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from inspect import signature
 from typing import Any, Literal, cast
 
+from a2a.utils.errors import (
+    ContentTypeNotSupportedError,
+    InvalidParamsError,
+    TaskNotCancelableError,
+    TaskNotFoundError,
+    UnsupportedOperationError,
+)
 from loguru import logger
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
     CancelFrame,
+    EagerEndOfTurnCancelFrame,
     EndFrame,
     Frame,
     FunctionCallCancelFrame,
@@ -25,6 +33,8 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMMessagesAppendFrame,
+    LLMTextFrame,
+    ProposedUserStartedSpeakingFrame,
     StartFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
@@ -38,10 +48,15 @@ from a2a_adapters import METADATA_LANGUAGE
 from interax_voice.application import DelegationAttachment, TargetedAttachment
 from interax_voice.backend.events import Subscription
 from interax_voice.backend.interface import BackendEvent, BackendInterface, TaskUpdated
-from interax_voice.backend.protocol import SendMessageTimeoutError
+from interax_voice.backend.protocol import operation_error, task_result
 from interax_voice.backend.renderable_html import RenderableHtml
 from interax_voice.backend.state import REQUIRES_PROCESSING, TERMINAL, TaskView, state_name
 from interax_voice.backend.timeline import NotificationTimeline, TimelineUpdated
+from interax_voice.harness.action_tags import (
+    CLARIFICATION_BLOCKED_TOOLS,
+    CLARIFICATION_TAG,
+    ActionTagParser,
+)
 from interax_voice.harness.prompt.backend import PROCESS_PROMPT, PROCESS_PROMPT_EN
 from interax_voice.model_work import LocalWork
 from interax_voice.trace import SessionTrace
@@ -49,7 +64,16 @@ from interax_voice.trace import SessionTrace
 QUIET_S = 3.0
 ANNOUNCE_GAP_S = 20.0
 RESPONSE_WAIT_S = 10.0
-_SILENT_TOOLS = {"send_message", "get_task"}
+_DEFINITE_REJECTIONS = (
+    ValueError,
+    InvalidParamsError,
+    UnsupportedOperationError,
+    TaskNotFoundError,
+    TaskNotCancelableError,
+    ContentTypeNotSupportedError,
+)
+_SILENT_TOOLS = CLARIFICATION_BLOCKED_TOOLS
+BLOCKED_BY_CLARIFICATION = "blocked_by_clarification"
 
 SEND_TOOL = FunctionSchema(
     name="send_message",
@@ -117,6 +141,9 @@ TOOLS = [SEND_TOOL, GET_TOOL, CANCEL_TOOL]
 @dataclass
 class _CallGroup:
     needs_reply: bool = False
+    blocks_delegation: bool = False
+    remaining_calls: set[str] = field(default_factory=set)
+    owes_reply: bool = False
 
 
 class BackendTaskProcessor(FrameProcessor):
@@ -142,6 +169,9 @@ class BackendTaskProcessor(FrameProcessor):
         user_aggregator: FrameProcessor,
         context: LLMContext,
         trace: SessionTrace | None = None,
+        control_prefixes: tuple[str, ...] = (),
+        user_start_frame: type[UserStartedSpeakingFrame]
+        | type[ProposedUserStartedSpeakingFrame] = (UserStartedSpeakingFrame),
         local_work: Callable[[], LocalWork] | None = None,
         acknowledge_local: Callable[[list[str]], Awaitable[None]] | None = None,
         attachment: DelegationAttachment | None = None,
@@ -180,6 +210,10 @@ class BackendTaskProcessor(FrameProcessor):
         self._info: list[dict[str, Any]] = []
         self._references: dict[tuple[str, str], LLMContextMessage] = {}
         self._groups: dict[str, _CallGroup] = {}
+        self._control_prefixes = control_prefixes
+        self._user_start_frame = user_start_frame
+        self._response_tags: ActionTagParser | None = None
+        self._awaiting_clarification = False
         self._operations: set[asyncio.Task] = set()
         self._tick: asyncio.Task | None = None
         self._closing = False
@@ -298,6 +332,24 @@ class BackendTaskProcessor(FrameProcessor):
             finished=state_name(task) in TERMINAL,
         )
 
+    async def reject_clarification_tool(self, params: FunctionCallParams) -> bool:
+        """Settle a blocked call before the main model can claim or submit backend work."""
+        group = self._groups.get(params.tool_call_id)
+        if (
+            params.function_name not in CLARIFICATION_BLOCKED_TOOLS
+            or group is None
+            or not group.blocks_delegation
+        ):
+            return False
+        await params.result_callback(
+            {
+                "status": BLOCKED_BY_CLARIFICATION,
+                "message": "Wait for the user's answer before requesting backend work.",
+            },
+            properties=FunctionCallResultProperties(run_llm=False),
+        )
+        return True
+
     async def handle_tool(
         self,
         params: FunctionCallParams,
@@ -328,7 +380,7 @@ class BackendTaskProcessor(FrameProcessor):
         except asyncio.CancelledError:
             # The operation still updates tracking and conversation references.
             raise
-        group = self._groups.pop(params.tool_call_id, _CallGroup(needs_reply=method != "get_task"))
+        group = self._groups.get(params.tool_call_id, _CallGroup(needs_reply=method != "get_task"))
         status, task_id = result.get("status"), result.get("task_id")
         if method == "get_task":
             is_spoken = False
@@ -414,13 +466,7 @@ class BackendTaskProcessor(FrameProcessor):
                 result = {"status": "result", "agent": args["agent"], "message": reply["message"]}
             else:
                 task = reply["task"]
-                result = {
-                    "status": "accepted" if method == "send_message" else "result",
-                    "agent": args["agent"],
-                    "context_id": task["contextId"],
-                    "task_id": task["id"],
-                    "task_state": state_name(task),
-                }
+                result = task_result(args["agent"], task, submission=method == "send_message")
                 if method != "send_message":
                     view = self.views[(args["agent"], task["id"])]
                     result["result"] = view.reference
@@ -439,19 +485,15 @@ class BackendTaskProcessor(FrameProcessor):
                 await self._call_event_handler("on_a2a_message", dict(args), dict(result))
         except Exception as error:
             logger.warning("A2A {} failed: {}", method, type(error).__name__)
-            # Transport exceptions can embed URLs or authorization details. Keep the
-            # model-facing error independent of the configured credential material.
-            result = {
-                "status": "error",
-                "agent": args.get("agent"),
-                "message": (
-                    "The A2A call could not be confirmed. Do not assume the Task failed "
-                    "or resend automatically; use get_task when its ID is known."
-                ),
-                "error_type": type(error).__name__,
-            }
-            if isinstance(error, SendMessageTimeoutError):
-                result["request_id"] = error.message_id
+            result = operation_error(args.get("agent"), args, error)
+            if isinstance(error, _DEFINITE_REJECTIONS):
+                reason = str(error).strip() or type(error).__name__
+                result["message"] = (
+                    f"The A2A request was rejected ({type(error).__name__}): {reason}"
+                )
+        outcome = "accepted"
+        if result["status"] == "error":
+            outcome = result.get("acceptance", "failed")
         self._trace.record(
             "delegation",
             "submit",
@@ -459,7 +501,7 @@ class BackendTaskProcessor(FrameProcessor):
             time.time(),
             turn=turn,
             content={"method": method, "arguments": args, "result": result},
-            outcome="failed" if result["status"] == "error" else "accepted",
+            outcome=outcome,
         )
         return result
 
@@ -662,17 +704,74 @@ class BackendTaskProcessor(FrameProcessor):
         await self._close()
         await super().cleanup()
 
-    async def on_llm_frame(self, service: FrameProcessor, frame: Frame) -> None:
-        """Capture tool groups before the LLM broadcasts frames and invokes callbacks."""
-        if isinstance(frame, FunctionCallsStartedFrame):
-            if any(c.tool_call_id in self._groups for c in frame.function_calls):
+    async def on_llm_frame(self, _service: FrameProcessor, frame: Frame) -> None:
+        """Track committed speech and settle group continuation before results are queued."""
+        if isinstance(frame, self._user_start_frame):
+            self._awaiting_clarification = False
+            self._response_tags = None
+        elif isinstance(frame, LLMFullResponseStartFrame):
+            self._response_tags = ActionTagParser(self._control_prefixes)
+        elif isinstance(frame, (InterruptionFrame, EagerEndOfTurnCancelFrame)):
+            self._response_tags = None
+        elif isinstance(frame, LLMTextFrame) and self._response_tags is not None:
+            self._response_tags.feed(frame.text)
+            if self._response_tags.first_tag == CLARIFICATION_TAG:
+                self._awaiting_clarification = True
+        elif isinstance(frame, (LLMFullResponseEndFrame, FunctionCallsStartedFrame)):
+            if self._response_tags is not None:
+                tags = self._response_tags
+                self._awaiting_clarification |= (tags.first_tag or tags.tag) == CLARIFICATION_TAG
+            if isinstance(frame, LLMFullResponseEndFrame):
+                self._response_tags = None
+                return
+            calls = frame.function_calls
+            if any(call.tool_call_id in self._groups for call in calls):
                 return
             group = _CallGroup(
-                needs_reply=any(c.function_name not in _SILENT_TOOLS for c in frame.function_calls)
+                needs_reply=any(call.function_name not in _SILENT_TOOLS for call in calls),
+                blocks_delegation=self._awaiting_clarification,
             )
-            for call in frame.function_calls:
-                if call.function_name in _SILENT_TOOLS:
+            if group.blocks_delegation and any(
+                call.function_name in CLARIFICATION_BLOCKED_TOOLS for call in calls
+            ):
+                group.remaining_calls.update(call.tool_call_id for call in calls)
+            for call in calls:
+                if group.remaining_calls or call.function_name in _SILENT_TOOLS:
                     self._groups[call.tool_call_id] = group
+        elif isinstance(frame, (FunctionCallResultFrame, FunctionCallCancelFrame)):
+            self._settle_call(frame)
+
+    def _settle_call(self, frame: FunctionCallResultFrame | FunctionCallCancelFrame) -> None:
+        # Pipecat broadcasts a pair of frames with shared properties. Set the
+        # downstream result only, where the assistant aggregator runs inference.
+        if frame.broadcast_sibling_id is not None and frame.id > frame.broadcast_sibling_id:
+            return
+        group = self._groups.get(frame.tool_call_id)
+        if group is None:
+            return
+        if isinstance(frame, FunctionCallCancelFrame):
+            self._groups.pop(frame.tool_call_id)
+            if group.remaining_calls:
+                group.remaining_calls.discard(frame.tool_call_id)
+                # A barge-in cancellation has run_llm=False and must stay silent.
+                group.owes_reply |= frame.run_llm
+                frame.run_llm = frame.run_llm and not group.remaining_calls
+            return
+
+        properties = frame.properties or FunctionCallResultProperties()
+        if not properties.is_final:
+            return
+        self._groups.pop(frame.tool_call_id)
+        if not group.remaining_calls:
+            return
+        group.remaining_calls.discard(frame.tool_call_id)
+        # The aggregator's default uses the last result in the group. Keep each
+        # tool's actual preference until all the final results have arrived.
+        should_run = properties.run_llm if properties.run_llm is not None else frame.run_llm
+        group.owes_reply |= bool(frame.result) and should_run is not False
+        frame.properties = replace(
+            properties, run_llm=group.owes_reply and not group.remaining_calls
+        )
 
     async def on_pipeline_frame(self, pipeline: FrameProcessor, frame: Frame) -> None:
         """Stop injecting context as soon as shutdown enters the pipeline."""
@@ -713,8 +812,6 @@ class BackendTaskProcessor(FrameProcessor):
                     if identity in self.views[key].pending and (key, identity) not in self._inflight
                 )
                 self._response_deadline = time.monotonic() + RESPONSE_WAIT_S
-        elif isinstance(frame, FunctionCallCancelFrame):
-            self._groups.pop(frame.tool_call_id, None)
         elif isinstance(frame, (EndFrame, CancelFrame)):
             await self._close()
         elif isinstance(frame, BotStartedSpeakingFrame):

@@ -110,12 +110,111 @@ def test_only_well_formed_preparation_messages_are_parsed(invalid: object) -> No
         ("「失败重试」两页图解和配套讲稿均已交付", True),
         ("任务状态为“已取消”，没有生成任何页面。", False),
         ("封面图生成失败，但两页板书和配套讲稿已完成，均可独立使用。", True),
+        (
+            "贝叶斯定理预备课（状态 working）：前 3 页课件与讲稿均已就绪，可独立使用；"
+            "整份课件尚未完成，其余页面仍在生成中。",
+            True,
+        ),
+        (
+            "【贝叶斯定理】Task t1 状态 working，前 3 页已就绪可立即开讲，整份任务未完成。",
+            True,
+        ),
+        (
+            "首页与第 1-2 页已就绪，可直接开讲，整份课件尚未就绪，后续页面仍在流式生成。",
+            True,
+        ),
+        ("Task working (not ready as a whole yet), pages 1-3 ready to start", True),
+        ("整份课件尚未完成，尚无可用页面。", False),
+        ("整份课件尚未完成，请继续等待。", False),
+        ("大纲规划已完成，但整份课件尚未就绪。", False),
+        ("全部未完成，无可开讲页面。", False),
+        ("该任务尚未完成，没有页面可用。", False),
+        ("整份课件尚未完成，第 1 页不可立即开讲。", False),
+        ("整份课件尚未完成，第 1 页尚未就绪，不可独立使用。", False),
+        ("Task working, page 1 not ready yet", False),
+        ("第 1 页已就绪，其余页面暂不可用。", True),
+        ("前 2 页已就绪，可立即开讲；后续页面暂不可用。", True),
+        ("Page 1 ready to start; remaining pages unavailable.", True),
+        ("第 1 页和其余页面均不可用", False),
+        ("首页及后续页面均未完成", False),
+        ("前 2 页和后续页面均未就绪", False),
+        ("Page 1 and remaining pages are unavailable", False),
     ],
 )
 def test_only_usable_preparations_can_be_invited(text: str, usable: bool) -> None:
     report = parse_prepared_report(message(text))
     assert report is not None
     assert is_usable_prepared_report(report) is usable
+
+
+def test_prepared_report_prioritizes_structured_prefix_readiness_signal() -> None:
+    def structured_message(payload_extra: dict[str, object], text: str) -> dict[str, str]:
+        return {
+            "role": "user",
+            "content": PREPARATION_REPORT_PREFIX
+            + json.dumps(
+                {
+                    "agent": "interax",
+                    "context_id": "ctx",
+                    "task_id": "task",
+                    "text": text,
+                    "report_id": "r-struct",
+                    **payload_extra,
+                },
+                ensure_ascii=False,
+            ),
+        }
+
+    # Explicit structured false overrides affirmative phrasing.
+    blocked = parse_prepared_report(
+        structured_message({"can_start_now": False}, "前 1 页已就绪，可立即开讲。")
+    )
+    assert blocked is not None
+    assert is_usable_prepared_report(blocked) is False
+
+    # Explicit structured true allows non-terminal working report even with remainder caveats.
+    ready = parse_prepared_report(
+        structured_message({"can_start_now": True}, "状态 working，其余页面暂不可用。")
+    )
+    assert ready is not None
+    assert is_usable_prepared_report(ready) is True
+
+    # Terminal failure/cancellation still blocks even if a stale flag says true.
+    canceled = parse_prepared_report(
+        structured_message({"can_start_now": True}, "任务已取消（canceled）。")
+    )
+    assert canceled is not None
+    assert is_usable_prepared_report(canceled) is False
+
+    # Text-level structured key/value is also honored.
+    text_false = parse_prepared_report(message("前 1 页已就绪，can_start_now=false"))
+    assert text_false is not None
+    assert is_usable_prepared_report(text_false) is False
+    text_zero = parse_prepared_report(message("ready_prefix_count=0，请继续等待"))
+    assert text_zero is not None
+    assert is_usable_prepared_report(text_zero) is False
+
+
+def test_parse_prepared_report_preserves_artifact_ids() -> None:
+    raw = {
+        "role": "user",
+        "content": PREPARATION_REPORT_PREFIX
+        + json.dumps(
+            {
+                "agent": "interax",
+                "context_id": "ctx",
+                "task_id": "task",
+                "text": "前 2 页已就绪，整份课件尚未完成。",
+                "report_id": "r1",
+                "artifact_ids": ["presentation", "narration"],
+            },
+            ensure_ascii=False,
+        ),
+    }
+    report = parse_prepared_report(raw)
+    assert report is not None
+    assert report.artifact_ids == ("presentation", "narration")
+    assert is_usable_prepared_report(report) is True
 
 
 @pytest.mark.parametrize(
@@ -236,3 +335,21 @@ def test_english_preparation_and_handoff() -> None:
     assert prepared_offer_response("No thanks.") == "decline"
     assert prepared_offer_response("Continue the lecture.") == "resume"
     assert prepared_offer_response("Yes, but why?") is None
+
+
+@pytest.mark.parametrize(
+    ("language", "text"),
+    [
+        ("zh", "【开课例子】《冰淇淋销量》已就绪。"),
+        ("en", '[Opening example] Page 1 is ready. Slide "Ice cream sales".'),
+    ],
+)
+def test_private_opening_example_is_not_a_playable_preparation(language: str, text: str) -> None:
+    example = parse_prepared_report(message(text))
+    course = parse_prepared_report(message('Slides "Linear regression" are ready.', task_id="full"))
+    assert example and course
+    assert not is_usable_prepared_report(example)
+    assert format_prepared_note([example], active_lecture=True, language=language) is None
+    note = format_prepared_note([example, course], active_lecture=False, language=language)
+    assert note and f"task_id={course.task_id}" in note and "get_task" in note
+    assert f"task_id={example.task_id}" not in note

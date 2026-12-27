@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from openai import AsyncStream
 from openai.types.chat import ChatCompletionChunk
@@ -21,6 +21,7 @@ from openai.types.responses import (
     ResponseCreatedEvent,
     ResponseFunctionCallArgumentsDeltaEvent,
     ResponseFunctionToolCall,
+    ResponseIncompleteEvent,
     ResponseOutputItem,
     ResponseOutputItemAddedEvent,
     ResponseOutputItemDoneEvent,
@@ -35,6 +36,7 @@ from openai.types.responses import (
     ResponseTextDeltaEvent,
     ResponseUsage,
 )
+from openai.types.responses.response import IncompleteDetails
 from openai.types.responses.response_reasoning_item import Content, Summary
 from openai.types.responses.response_reasoning_summary_part_added_event import (
     Part as AddedEventPart,
@@ -489,6 +491,9 @@ class ChatCmplStreamHandler:
             "name": function_call.name,
             "type": "function_call",
         }
+
+        if function_call.status is not None:
+            function_call_kwargs["status"] = function_call.status
 
         if merged_provider_data := cls._merged_provider_data(state, function_call):
             function_call_kwargs["provider_data"] = merged_provider_data
@@ -1137,12 +1142,14 @@ class ChatCmplStreamHandler:
         # the completed response carries a ResponseOutputRefusal rather than an
         # empty turn. Only when nothing else was produced (text / refusal / tool
         # calls) — a content_filter that still emitted content is left as-is.
+        synthesized_content_filter_refusal = False
         if (
             saw_content_filter
             and state.text_content_index_and_output is None
             and state.refusal_content_index_and_output is None
             and not state.function_calls
         ):
+            synthesized_content_filter_refusal = True
             # A content-filtered turn (e.g. Bedrock) can terminate with no
             # emitted output. Its leading empty "" content delta is suppressed
             # above so no text part opens, so we announce a fresh assistant
@@ -1255,7 +1262,21 @@ class ChatCmplStreamHandler:
                 sequence_number=sequence_number.get_and_increment(),
             )
 
+        incomplete_reason: Literal["max_output_tokens", "content_filter"] | None = (
+            "max_output_tokens"
+            if saw_length
+            else (
+                "content_filter"
+                if saw_content_filter and not synthesized_content_filter_refusal
+                else None
+            )
+        )
+
         # Send completion events for function calls
+        if incomplete_reason is not None:
+            for function_call in state.function_calls.values():
+                function_call.status = "incomplete"
+
         for index, function_call in state.function_calls.items():
             if state.function_call_streaming.get(index, False):
                 # Function call was streamed, just send the completion event
@@ -1319,7 +1340,7 @@ class ChatCmplStreamHandler:
                 content=[],
                 role="assistant",
                 type="message",
-                status="completed",
+                status="incomplete" if incomplete_reason is not None else "completed",
             )
             if state.provider_data:
                 assistant_msg.provider_data = state.provider_data.copy()  # type: ignore[attr-defined]
@@ -1358,6 +1379,17 @@ class ChatCmplStreamHandler:
             # the raw usage snapshot stays absent and tokens are not reported as real zeros.
             _mark_request_completed_without_usage(final_response)
 
+        if incomplete_reason is not None:
+            final_response.status = "incomplete"
+            final_response.incomplete_details = IncompleteDetails(reason=incomplete_reason)
+            yield ResponseIncompleteEvent(
+                response=final_response,
+                type="response.incomplete",
+                sequence_number=sequence_number.get_and_increment(),
+            )
+            return
+
+        final_response.status = "completed"
         yield ResponseCompletedEvent(
             response=final_response,
             type="response.completed",
