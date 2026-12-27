@@ -1065,10 +1065,10 @@ async def test_syntax_and_dry_run_kill_and_wait_subprocess_on_cancellation(
             self.returncode: int | None = None
             self.kill_calls = 0
             self.wait_calls = 0
-            self.started = asyncio.Event()
+            self.started: asyncio.Future[None] = asyncio.get_running_loop().create_future()
 
         async def communicate(self) -> tuple[bytes, bytes]:
-            self.started.set()
+            self.started.set_result(None)
             await asyncio.sleep(60)
             return b"", b""
 
@@ -1095,10 +1095,17 @@ async def test_syntax_and_dry_run_kill_and_wait_subprocess_on_cancellation(
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
         task = asyncio.create_task(coro_factory())
-        await proc.started.wait()
+        # A sandbox startup error can finish the task before communicate() is called.
+        done, _ = await asyncio.wait(
+            {task, proc.started}, timeout=5, return_when=asyncio.FIRST_COMPLETED
+        )
+        if task in done:
+            await task
+            pytest.fail(f"{label} returned before the subprocess started")
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+        assert proc.started in done, f"{label} timed out starting the subprocess"
         assert proc.kill_calls == 1, f"{label} did not kill subprocess on cancel"
         assert proc.wait_calls == 1, f"{label} did not await subprocess on cancel"
 
