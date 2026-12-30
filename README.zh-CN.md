@@ -1,6 +1,6 @@
 # Interax
 
-[English](README.md) | 中文 | [文档索引](docs/README.zh-CN.md) | [Pull Request 指南](docs/pull-requests.zh-CN.md)
+[English](README.md) | 中文 | [博客](https://open-interaction-lab.github.io/blog/interax/) | [在线演示](https://interax.sii.edu.cn/welcome) | [文档索引](docs/README.zh-CN.md) | [Pull Request 指南](docs/pull-requests.zh-CN.md)
 
 用 Interax 构建实时应用，让用户一边与 Agent 语音交流，一边看到它生成的交互式 HTML、画板和文件。
 
@@ -94,3 +94,19 @@ uv lock --check
 ## 许可证
 
 框架与文档采用 [MIT 许可证](LICENSE)。仓库内第三方代码、模型和媒体遵循[各自的许可条款](licenses/README.zh-CN.md)。
+
+## 引用
+
+如果你在研究或项目中使用了 Interax，或觉得它对你有帮助，欢迎引用本项目。
+
+```bibtex
+@misc{interax,
+    title = {Interax: An open-source agent harness for real-time interaction},
+    url = {https://github.com/Open-Interaction-Lab/Interax},
+    author = {Zixuan Jiang and Wenming Tu and Ruiyang Xu and Haohui Xie and
+              Tianrui Wang and Zhifei Xie and Zhaoyang Ye and Lanxue Zhang and
+              Bokai Xu and Tianyu Xie and Shaolei Zhang and
+              Zilong Zheng and Ziyang Ma and Xie Chen},
+    year = {2026}
+}
+```

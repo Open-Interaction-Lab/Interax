@@ -1,6 +1,6 @@
 # Interax
 
-English | [中文](README.zh-CN.md) | [Documentation](docs/README.md) | [Pull request guide](docs/pull-requests.md)
+English | [中文](README.zh-CN.md) | [Blog](https://open-interaction-lab.github.io/blog/interax/) | [Live Demo](https://interax.sii.edu.cn/welcome) | [Documentation](docs/README.md) | [Pull request guide](docs/pull-requests.md)
 
 Build real-time apps where users can speak to an agent and watch it create interactive HTML, boards and files.
 
@@ -95,7 +95,7 @@ Import `from interax_work import Agent` or run `python -m interax_work.harness`.
 
 [MIT](LICENSE) covers the framework and documentation. [Third-party terms](licenses/README.md) apply to bundled code, models and media.
 
-## Cite
+## Citation
 
 If you use Interax in your work or find it helpful, please consider citing the project.
 
