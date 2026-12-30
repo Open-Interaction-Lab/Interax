@@ -98,18 +98,24 @@ export class PageRenderer {
     this.timeoutMs = timeoutMs;
     this.identity = "";
     this.signature = "";
-    this.loading = Promise.resolve();
+    this.loading = null;
+    this.cancelLoad = null;
+    this.cancelUpdate = null;
     this.sequence = 0;
     this.assetBase = null;
     this.download = this.download.bind(this);
-    globalThis.window?.addEventListener?.("message", this.download);
   }
 
   clear() {
     this.sequence += 1;
+    this.cancelLoad?.();
+    this.cancelUpdate?.();
+    this.cancelLoad = null;
+    this.assetBase = null;
+    globalThis.window?.removeEventListener?.("message", this.download);
     this.identity = "";
     this.signature = "";
-    this.loading = Promise.resolve();
+    this.loading = null;
     this.frame.onload = null;
     this.frame.onerror = null;
     this.frame.removeAttribute("srcdoc");
@@ -136,7 +142,6 @@ export class PageRenderer {
   }
 
   async render({ identity, html, preview, assetBase }) {
-    const sequence = ++this.sequence;
     let source = String(html);
     let resolvedAssetBase = null;
     if (assetBase) {
@@ -148,38 +153,60 @@ export class PageRenderer {
         ? source.replace("<head>", `<head>${tag}`)
         : tag + source;
     }
-    this.assetBase = resolvedAssetBase;
     const page = preparePageUpdate(source, preview);
-    if (sequence !== this.sequence) return;
-    if (identity !== this.identity || page.signature !== this.signature) {
+    const sequence = ++this.sequence;
+    this.cancelUpdate?.();
+    this.assetBase = resolvedAssetBase;
+    globalThis.window?.addEventListener?.("message", this.download);
+    if (!this.loading || identity !== this.identity || page.signature !== this.signature) {
+      // Same-shell updates share the load. Only a new document replaces its handlers.
+      this.cancelLoad?.();
       this.identity = identity;
       this.signature = page.signature;
       this.loading = new Promise((resolve, reject) => {
+        this.cancelLoad = resolve;
         this.frame.onload = resolve;
         this.frame.onerror = () => reject(new Error("Page frame failed to load"));
+        this.frame.srcdoc = source;
       });
-      this.frame.srcdoc = source;
     }
-    await this.loading;
+    try {
+      await this.loading;
+    } catch (error) {
+      if (sequence !== this.sequence) return;
+      this.clear();
+      throw error;
+    }
     if (sequence !== this.sequence) return;
+    this.cancelLoad = null;
+    this.frame.onload = null;
+    this.frame.onerror = null;
     const token = crypto.randomUUID();
     await new Promise((resolve, reject) => {
-      const cleanup = () => {
+      const finish = (error) => {
         clearTimeout(timeout);
         window.removeEventListener("message", receive);
+        this.cancelUpdate = null;
+        if (error) reject(error);
+        else resolve();
       };
       const receive = (event) => {
         if (event.source === this.frame.contentWindow
             && event.data?.type === "interax-page-updated"
-            && event.data.token === token) { cleanup(); resolve(); }
+            && event.data.token === token) finish();
       };
       const timeout = setTimeout(() => {
-        cleanup(); reject(new Error("Page component update timed out"));
+        finish(new Error("Page component update timed out"));
       }, this.timeoutMs);
+      this.cancelUpdate = () => finish();
       window.addEventListener("message", receive);
-      this.frame.contentWindow.postMessage({
-        ...page, type: "interax-page-update", token, assetBase: resolvedAssetBase,
-      }, "*");
+      try {
+        this.frame.contentWindow.postMessage({
+          ...page, type: "interax-page-update", token, assetBase: resolvedAssetBase,
+        }, "*");
+      } catch (error) {
+        finish(error);
+      }
     });
   }
 }
