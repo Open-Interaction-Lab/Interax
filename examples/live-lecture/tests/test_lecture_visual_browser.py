@@ -1649,6 +1649,12 @@ async def test_chromium_canvas_layout_gate_catches_collisions_and_overflow() -> 
             "An overview that wraps onto several lines and is intentionally shortened.</p>",
             True,
         ),
+        (
+            "<style>.summary{display:-webkit-box;-webkit-box-orient:vertical;"
+            "-webkit-line-clamp:2;overflow:hidden;line-height:24px}</style>"
+            '<p class="summary">First<br><br><span>Hidden</span><br>Also hidden</p>',
+            True,
+        ),
         ('<p style="white-space:nowrap">A long directly clipped label</p>', False),
         (
             '<p style="width:110px;white-space:nowrap;text-overflow:ellipsis">'
@@ -1665,6 +1671,7 @@ async def test_chromium_canvas_layout_gate_catches_collisions_and_overflow() -> 
         "ellipsis-unbreakable",
         "scroll",
         "line-clamp",
+        "line-clamp-inline",
         "direct",
         "visible-ellipsis",
     ],
@@ -1762,6 +1769,18 @@ async def test_chromium_canvas_layout_gate_respects_nested_clipping(
             "display:flow-root;-webkit-box-orient:vertical;-webkit-line-clamp:2",
             "A paragraph that extends below the container because the line clamp is inactive "
             "and the overflow is clipped before the end of the text.",
+            "vertically",
+        ),
+        (
+            "div",
+            "display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;line-height:25px",
+            "First <small>detail</small><br>Second<br>Third<br>Fourth",
+            "vertically",
+        ),
+        (
+            "div",
+            "display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-height:25px",
+            'First<br>Next<span style="position:relative;top:95px">Lost</span><br>Third',
             "vertically",
         ),
     ],
