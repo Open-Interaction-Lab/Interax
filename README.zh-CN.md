@@ -1,8 +1,20 @@
-# Interax
+<h1 align="center">Interax</h1>
 
-[English](README.md) | 中文 | [博客](https://open-interaction-lab.github.io/blog/interax/) | [在线演示](https://interax.sii.edu.cn/welcome) | [文档索引](docs/README.zh-CN.md) | [Pull Request 指南](docs/pull-requests.zh-CN.md)
+<p align="center">
+  用 Interax 构建实时应用，让用户一边与 Agent 语音交流，一边看到它生成的交互式 HTML、画板和文件。
+</p>
 
-用 Interax 构建实时应用，让用户一边与 Agent 语音交流，一边看到它生成的交互式 HTML、画板和文件。
+<p align="center">
+  <a href="https://interax.sii.edu.cn/welcome"><img src="https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%E6%BC%94%E7%A4%BA-2563EB?style=flat-square" alt="在线演示" height="24"></a>
+  <a href="https://open-interaction-lab.github.io/blog/interax/"><img src="https://img.shields.io/badge/%E5%8D%9A%E5%AE%A2-7C3AED?style=flat-square" alt="博客" height="24"></a>
+  <a href="docs/README.zh-CN.md"><img src="https://img.shields.io/badge/%E6%96%87%E6%A1%A3-0F766E?style=flat-square" alt="文档" height="24"></a>
+  <a href="docs/pull-requests.zh-CN.md"><img src="https://img.shields.io/badge/%E8%B4%A1%E7%8C%AE%E6%8C%87%E5%8D%97-475569?style=flat-square" alt="贡献指南" height="24"></a>
+</p>
+
+<p align="center">
+  <a href="README.md"><img src="https://img.shields.io/badge/English-E5E7EB?style=flat-square" alt="English" height="20"></a>
+  <img src="https://img.shields.io/badge/%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-111827?style=flat-square" alt="简体中文 (current)" height="20">
+</p>
 
 **Voice** 处理对话和打断，**Work** 通过 A2A 接收任务并持续返回进度和结果，**浏览器 SDK** 将自己的界面接入 Work。[Live Lecture](examples/live-lecture/README.zh-CN.md) 展示了三者如何协作。
 
