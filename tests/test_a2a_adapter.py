@@ -1022,6 +1022,52 @@ async def test_restart_fails_interrupted_tasks_and_preserves_history(tmp_path: P
         await runtime.close()
 
 
+async def test_list_tasks_limits_each_history_without_changing_stored_tasks(tmp_path: Path) -> None:
+    async with runtime_fixture(tmp_path) as (runtime, backend):
+        handler = InteraxRequestHandler(runtime)
+        context = ServerCallContext()
+        originals: dict[str, Task] = {}
+        for goal in ("First task", "Second task"):
+            task = await runtime.submit(message(goal))
+            backend.finish(backend.submissions[-1][0])
+            originals[task.id] = await terminal(runtime, task.id)
+
+        listed = await handler.on_list_tasks(ListTasksRequest(history_length=1), context)
+        assert {task.id for task in listed.tasks} == set(originals)
+        for task in listed.tasks:
+            assert list(task.history) == [originals[task.id].history[-1]]
+            assert not task.artifacts
+
+        first = await handler.on_list_tasks(
+            ListTasksRequest(page_size=1, history_length=0, include_artifacts=True), context
+        )
+        assert first.total_size == 2 and first.next_page_token
+        assert len(first.tasks) == 1
+        assert not first.tasks[0].history and first.tasks[0].artifacts
+        second = await handler.on_list_tasks(
+            ListTasksRequest(page_token=first.next_page_token, include_artifacts=True), context
+        )
+        assert len(second.tasks) == 1 and not second.next_page_token
+        assert second.tasks[0].id != first.tasks[0].id
+        assert second.tasks[0] == originals[second.tasks[0].id]
+        for task_id, original in originals.items():
+            assert await runtime.get(task_id) == original
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        ListTasksRequest(history_length=-1),
+        ListTasksRequest(page_size=0),
+        ListTasksRequest(page_size=101),
+    ],
+)
+async def test_list_tasks_rejects_invalid_limits(tmp_path: Path, params: ListTasksRequest) -> None:
+    async with runtime_fixture(tmp_path) as (runtime, _):
+        with pytest.raises(InvalidParamsError):
+            await InteraxRequestHandler(runtime).on_list_tasks(params, ServerCallContext())
+
+
 async def test_subscribers_are_independent_and_ordered(tmp_path: Path) -> None:
     async with runtime_fixture(tmp_path) as (runtime, backend):
         task = await runtime.submit(message())
@@ -1177,8 +1223,11 @@ async def test_official_client_and_actual_sse_disconnect(tmp_path: Path) -> None
                 assert events[-1].status_update.status.state == TaskState.TASK_STATE_COMPLETED
                 fetched = await client.get_task(GetTaskRequest(id=task_id, history_length=0))
                 assert not fetched.history and fetched.artifacts
-                listed = await client.list_tasks(ListTasksRequest(context_id=context_id))
+                listed = await client.list_tasks(
+                    ListTasksRequest(context_id=context_id, history_length=0)
+                )
                 assert [task.id for task in listed.tasks] == [task_id]
+                assert not listed.tasks[0].history
                 assert not listed.tasks[0].artifacts
             finally:
                 await client.close()

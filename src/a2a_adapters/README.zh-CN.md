@@ -142,6 +142,8 @@ Task 以**最新一次委托**判断是否完成：旧委托被替代时 Task �
 | `GetTask` / `ListTasks` | 查询单个 Task 快照（含已结束的）/ 列举 Task |
 | `CancelTask` | 停止执行并清空待执行的委托，保留工作空间和已有产物 |
 
+`ListTasks` 的 `pageSize` 取值为 1 到 100，默认值为 50。需要同时获取产物时，将 `includeArtifacts` 设为 `true`。`ListTasks` 和 `GetTask` 都支持通过 `historyLength` 限定每个 Task 返回最近多少条消息。设为 `0` 时不返回历史消息，省略时返回完整历史。
+
 **执行和连接互不影响**：断开 SSE 只是结束订阅，后台照常执行，只有 `CancelTask` 会停止工作。断线期间的中间事件不会逐条重放，重新 `GetTask` 或订阅就能拿到当前完整快照。消费过慢的订阅会被服务端关闭。
 
 ### 一次性问答：`quick-answer`
