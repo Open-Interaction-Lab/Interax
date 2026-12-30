@@ -94,3 +94,19 @@ Import `from interax_work import Agent` or run `python -m interax_work.harness`.
 ## License
 
 [MIT](LICENSE) covers the framework and documentation. [Third-party terms](licenses/README.md) apply to bundled code, models and media.
+
+## Cite
+
+If you use Interax in your work or find it helpful, please consider citing the project.
+
+```bibtex
+@misc{interax,
+    title = {Interax: An open-source agent harness for real-time interaction},
+    url = {https://github.com/Open-Interaction-Lab/Interax},
+    author = {Zixuan Jiang and Wenming Tu and Ruiyang Xu and Haohui Xie and
+              Tianrui Wang and Zhifei Xie and Zhaoyang Ye and Lanxue Zhang and
+              Bokai Xu and Tianyu Xie and Shaolei Zhang and
+              Zilong Zheng and Ziyang Ma and Xie Chen},
+    year = {2026}
+}
+```
