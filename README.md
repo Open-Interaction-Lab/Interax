@@ -1,8 +1,20 @@
-# Interax
+<h1 align="center">Interax</h1>
 
-English | [中文](README.zh-CN.md) | [Blog](https://open-interaction-lab.github.io/blog/interax/) | [Live Demo](https://interax.sii.edu.cn/welcome) | [Documentation](docs/README.md) | [Pull request guide](docs/pull-requests.md)
+<p align="center">
+  Build real-time apps where users can speak to an agent and watch it create interactive HTML, boards and files.
+</p>
 
-Build real-time apps where users can speak to an agent and watch it create interactive HTML, boards and files.
+<p align="center">
+  <a href="https://interax.sii.edu.cn/welcome"><img src="https://img.shields.io/badge/Live_Demo-1685F8?style=for-the-badge&amp;logo=webrtc&amp;logoColor=white" alt="Live Demo"></a>&nbsp;
+  <a href="https://open-interaction-lab.github.io/blog/interax/"><img src="https://img.shields.io/badge/Blog-F28C28?style=for-the-badge&amp;logo=rss&amp;logoColor=white" alt="Blog"></a>&nbsp;
+  <a href="docs/README.md"><img src="https://img.shields.io/badge/Documentation-159A80?style=for-the-badge&amp;logo=readthedocs&amp;logoColor=white" alt="Documentation"></a>&nbsp;
+  <a href="docs/pull-requests.md"><img src="https://img.shields.io/badge/PR_Guide-24292F?style=for-the-badge&amp;logo=github&amp;logoColor=white" alt="PR Guide"></a>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Language-English-1685F8?style=flat" alt="English (current)">&nbsp;
+  <a href="README.zh-CN.md"><img src="https://img.shields.io/badge/Language-%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-6E7781?style=flat" alt="简体中文"></a>
+</p>
 
 **Voice** handles conversation and interruptions. **Work** executes tasks over A2A and streams progress and results. The **Browser SDK** connects your own UI to Work. [Live Lecture](examples/live-lecture/) shows how these pieces fit together.
 
