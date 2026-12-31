@@ -135,6 +135,10 @@ class DriverPipe(PipeTransport):
                         os.killpg(group, 0)
                     except ProcessLookupError:
                         groups.remove(group)
+                    except PermissionError:
+                        # macOS can report EPERM while the last member exits.
+                        # Keep polling within the existing shutdown deadline.
+                        continue
                 if groups:
                     await asyncio.sleep(0.01)
 
