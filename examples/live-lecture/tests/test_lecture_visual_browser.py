@@ -1649,6 +1649,12 @@ async def test_chromium_canvas_layout_gate_catches_collisions_and_overflow() -> 
             "An overview that wraps onto several lines and is intentionally shortened.</p>",
             True,
         ),
+        (
+            "<style>.summary{display:-webkit-box;-webkit-box-orient:vertical;"
+            "-webkit-line-clamp:2;overflow:hidden;line-height:24px}</style>"
+            '<p class="summary">First<br><br><span>Hidden</span><br>Also hidden</p>',
+            True,
+        ),
         ('<p style="white-space:nowrap">A long directly clipped label</p>', False),
         (
             '<p style="width:110px;white-space:nowrap;text-overflow:ellipsis">'
@@ -1665,6 +1671,7 @@ async def test_chromium_canvas_layout_gate_catches_collisions_and_overflow() -> 
         "ellipsis-unbreakable",
         "scroll",
         "line-clamp",
+        "line-clamp-inline",
         "direct",
         "visible-ellipsis",
     ],
@@ -1762,6 +1769,18 @@ async def test_chromium_canvas_layout_gate_respects_nested_clipping(
             "display:flow-root;-webkit-box-orient:vertical;-webkit-line-clamp:2",
             "A paragraph that extends below the container because the line clamp is inactive "
             "and the overflow is clipped before the end of the text.",
+            "vertically",
+        ),
+        (
+            "div",
+            "display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;line-height:25px",
+            "First <small>detail</small><br>Second<br>Third<br>Fourth",
+            "vertically",
+        ),
+        (
+            "div",
+            "display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-height:25px",
+            'First<br>Next<span style="position:relative;top:95px">Lost</span><br>Third',
             "vertically",
         ),
     ],
@@ -1905,11 +1924,7 @@ async def test_layout_gate_refuses_bare_unsandboxed_linux_fallback(
         await pool.close()
 
 
-async def test_pool_closes_a_stopped_driver_and_its_chromium_processes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    manager = canvas_driver.CanvasPlaywright()
-    monkeypatch.setattr(canvas_driver, "CanvasPlaywright", lambda: manager)
+async def test_pool_closes_a_stopped_driver_and_its_chromium_processes() -> None:
     pool = canvas_layout_gate._LoopBrowserPool(asyncio.get_running_loop())
     closing = None
     driver_pid = None
@@ -1925,7 +1940,8 @@ async def test_pool_closes_a_stopped_driver_and_its_chromium_processes(
         assert handle is not None and handle.browser is not None
         page = await handle.browser.new_page()
         await page.set_content("<p>Keep a renderer open during shutdown</p>")
-        process = manager.pipe.process
+        # Each launch attempt owns a driver. Stop the one that started Chromium.
+        process = handle.pw_manager.pipe.process
         assert process is not None
         driver_pid = process.pid
         # Chromium and its zygotes can use process groups distinct from the driver.
