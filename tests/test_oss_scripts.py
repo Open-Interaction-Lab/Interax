@@ -3,12 +3,15 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -23,29 +26,56 @@ def _load_bench_module() -> Any:
     return module
 
 
-def test_install_gpu_driver_preflight_rejects_old_driver(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("system", "machine", "driver", "expected"),
+    [
+        ("Linux", "x86_64", "550.90.07", ("NVIDIA driver >= 580", "550.90.07")),
+        ("Linux", "x86_64", "", ("NVIDIA driver >= 580", "unknown")),
+        ("Linux", "x86_64", "580.00", ("libsndfile is missing",)),
+        ("Linux", "aarch64", "580.00", ("requires Linux x86_64",)),
+        ("Darwin", "x86_64", "580.00", ("requires Linux x86_64",)),
+    ],
+    ids=["old-driver", "empty-version", "minimum-driver", "unsupported-arch", "unsupported-os"],
+)
+def test_install_gpu_preflight(
+    tmp_path: Path, system: str, machine: str, driver: str, expected: tuple[str, ...]
+) -> None:
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copyfile(ROOT / "scripts/install-gpu.sh", scripts / "install-gpu.sh")
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
-    for tool in ("uv", "ffmpeg", "sox", "g++"):
-        script = fake_bin / tool
-        script.write_text("#!/usr/bin/env bash\nexit 0\n")
+    # A supported driver reaches the next check. Stop there even on a GPU host.
+    commands = {
+        "uname": 'case "$1" in -s) echo "$TEST_SYSTEM" ;; -m) echo "$TEST_MACHINE" ;; esac',
+        "nvidia-smi": 'echo "$TEST_DRIVER"',
+        "ldconfig": "exit 1",
+        "uv": "exit 1",
+        "ffmpeg": "exit 1",
+        "sox": "exit 1",
+        "g++": "exit 1",
+    }
+    for name, command in commands.items():
+        script = fake_bin / name
+        script.write_text(f"#!/bin/sh\n{command}\n")
         script.chmod(0o755)
-    fake_nvidia = fake_bin / "nvidia-smi"
-    fake_nvidia.write_text("#!/usr/bin/env bash\necho '550.90.07'\n")
-    fake_nvidia.chmod(0o755)
 
-    env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
     res = subprocess.run(
         ["bash", "scripts/install-gpu.sh", "asr"],
-        cwd=ROOT,
-        env=env,
+        cwd=tmp_path,
+        env={
+            "PATH": f"{fake_bin}{os.pathsep}{os.defpath}",
+            "TEST_SYSTEM": system,
+            "TEST_MACHINE": machine,
+            "TEST_DRIVER": driver,
+        },
         capture_output=True,
         text=True,
         check=False,
     )
     assert res.returncode == 1
-    assert "NVIDIA driver >= 580" in res.stderr
-    assert "550.90.07" in res.stderr
+    for message in expected:
+        assert message in res.stderr
 
 
 def test_gpu_helper_scripts_expose_help_and_validate_args() -> None:
