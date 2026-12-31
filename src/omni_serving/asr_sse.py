@@ -6,7 +6,7 @@ import asyncio
 import base64
 import json
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -70,29 +70,33 @@ def create_app(backend_url: str) -> FastAPI:
             body = await request.json()
             language = body.get("language")
             websocket = await websockets.connect(backend_url, open_timeout=10)
-            created = json.loads(await asyncio.wait_for(websocket.recv(), timeout=10))
-            if created.get("type") != "session.created":
-                await websocket.close()
-                raise RuntimeError(f"unexpected initial event: {created!r}")
-            await websocket.send(
-                json.dumps(
-                    {
-                        "type": "session.update",
-                        "session": {"language": language, "turn_detection": None},
-                    }
+            async with AsyncExitStack() as opening:
+                opening.push_async_callback(websocket.close)
+                created = json.loads(await asyncio.wait_for(websocket.recv(), timeout=10))
+                if created.get("type") != "session.created":
+                    raise RuntimeError(f"unexpected initial event: {created!r}")
+                await websocket.send(
+                    json.dumps(
+                        {
+                            "type": "session.update",
+                            "session": {"language": language, "turn_detection": None},
+                        }
+                    )
                 )
-            )
+                session_id = await register_session(RealtimeSession(websocket))
+                opening.pop_all()
         except Exception as error:
             raise HTTPException(
                 status_code=502, detail=f"Could not open ASR session: {error}"
             ) from error
+        return {"session_id": session_id, "session": created.get("session", {})}
 
+    async def register_session(session: RealtimeSession) -> str:
         session_id = uuid.uuid4().hex
-        session = RealtimeSession(websocket)
 
         async def receive_events() -> None:
             try:
-                async for message in websocket:
+                async for message in session.websocket:
                     await session.events.put(str(message))
             except Exception as error:
                 await session.events.put(
@@ -109,10 +113,10 @@ def create_app(backend_url: str) -> FastAPI:
                         sessions.pop(session_id, None)
                 await session.events.put(None)
 
-        session.reader = asyncio.create_task(receive_events())
         async with sessions_lock:
+            session.reader = asyncio.create_task(receive_events())
             sessions[session_id] = session
-        return {"session_id": session_id, "session": created.get("session", {})}
+        return session_id
 
     def get_session(session_id: str) -> RealtimeSession:
         session = sessions.get(session_id)
