@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { test } from "node:test";
 import {
   InteraxClient, PageRenderer, StatusFormatError, parsePageHtml, parseStatus,
@@ -253,6 +254,98 @@ test("PageRenderer rejects non-iframe elements and supports an iframe receiver",
     if (previousWindow === undefined) delete globalThis.window;
     else globalThis.window = previousWindow;
   }
+});
+
+function controlledRenderer(t, timeoutMs = 500) {
+  const previousWindow = globalThis.window;
+  globalThis.window = new EventTarget();
+  const updates = [];
+  const frame = {
+    loads: 0,
+    contentWindow: { postMessage: (update) => updates.push(update) },
+    set srcdoc(html) { this.source = html; this.loads += 1; },
+    removeAttribute() {},
+  };
+  const renderer = new PageRenderer(frame, { timeoutMs });
+  t.after(() => {
+    renderer.clear();
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  });
+  const confirm = ({ token }) => window.dispatchEvent(Object.assign(new Event("message"), {
+    source: frame.contentWindow, data: { type: "interax-page-updated", token },
+  }));
+  const render = (identity) => renderer.render({
+    identity, html: pageDocument(), assetBase: "https://host/files/",
+  });
+  return { renderer, frame, updates, confirm, render };
+}
+
+test("PageRenderer settles replaced and cleared frame loads", async (t) => {
+  const { renderer, frame, updates, render } = controlledRenderer(t);
+  const first = render("first");
+  const next = render("next");
+  await first;
+  renderer.clear();
+  await next;
+  assert.equal(renderer.assetBase, null);
+  assert.equal(frame.onload, null);
+  assert.equal(frame.onerror, null);
+  assert.deepEqual(updates, []);
+});
+
+test("PageRenderer shares a pending document and only waits for the latest token", async (t) => {
+  const { frame, updates, confirm, render } = controlledRenderer(t);
+  const first = render("same");
+  const second = render("same");
+  assert.equal(frame.loads, 1);
+  frame.onload();
+  await first;
+  assert.equal(updates.length, 1);
+  let done = false;
+  const third = render("same").then(() => { done = true; });
+  await second;
+  assert.equal(updates.length, 2);
+  confirm(updates[0]);
+  await new Promise(setImmediate);
+  assert.equal(done, false);
+  confirm(updates[1]);
+  await third;
+  assert.equal(frame.loads, 1);
+});
+
+test("PageRenderer releases a pending acknowledgement and download listener on clear", async (t) => {
+  const { renderer, frame, updates, render } = controlledRenderer(t);
+  const pending = render("page");
+  frame.onload();
+  await new Promise(setImmediate);
+  assert.equal(updates.length, 1);
+  renderer.clear();
+  await pending;
+  assert.equal(getEventListeners(window, "message").length, 0);
+});
+
+test("PageRenderer retries a failed load and still rejects an active update timeout", async (t) => {
+  const { frame, render } = controlledRenderer(t, 10);
+  const failed = render("same");
+  frame.onerror();
+  await assert.rejects(failed, /failed to load/);
+  const retry = render("same");
+  assert.equal(frame.loads, 2);
+  frame.onload();
+  await assert.rejects(retry, /update timed out/);
+});
+
+test("PageRenderer keeps the current page when a replacement is invalid", async (t) => {
+  const { renderer, frame, updates, confirm, render } = controlledRenderer(t);
+  const pending = render("current");
+  await assert.rejects(renderer.render({ identity: "bad", html: "" }), StatusFormatError);
+  frame.onload();
+  await new Promise(setImmediate);
+  assert.equal(renderer.assetBase, "https://host/files/");
+  assert.equal(updates.length, 1);
+  confirm(updates[0]);
+  await pending;
 });
 
 test("PageRenderer forwards the asset base to nested Item frames", async () => {

@@ -290,17 +290,19 @@ _LAYOUT_AUDIT_JS = r"""async (stepCount) => {
     const scrollOverflow = new Set(['auto', 'scroll']);
     const hiddenOverflow = new Set(['hidden', 'clip']);
     const singleLine = new Set(['nowrap', 'pre']);
-    const textFlowsFrom = (tb, el, rejectHorizontalOffsets = false) => {
+    const textFlowsFrom = (tb, el, rejectOffset = null) => {
       if (tb.kind !== 'html') return false;
       for (let parent = tb.el; parent && parent !== el; parent = parent.parentElement) {
         const cs = getComputedStyle(parent);
         if (cs.position === 'absolute' || cs.position === 'fixed') return false;
         if (cs.display !== 'inline' && cs.display !== 'contents') return false;
-        if (rejectHorizontalOffsets && (
+        if (rejectOffset && (
           cs.transform !== 'none' || cs.translate !== 'none'
-          || [cs.marginLeft, cs.marginRight].some((value) => Math.abs(parseFloat(value)) > 0)
+          || (rejectOffset === 'x' && [cs.marginLeft, cs.marginRight]
+            .some((value) => Math.abs(parseFloat(value)) > 0))
           || (cs.position !== 'static'
-            && [cs.left, cs.right].some((value) => Math.abs(parseFloat(value)) > 0))
+            && (rejectOffset === 'x' ? [cs.left, cs.right] : [cs.top, cs.bottom])
+              .some((value) => Math.abs(parseFloat(value)) > 0))
         )) return false;
       }
       return true;
@@ -320,7 +322,7 @@ _LAYOUT_AUDIT_JS = r"""async (stepCount) => {
       const end = rtl ? -left : right;
       if (inlineStart(tb.r, rtl) < start || inlineEnd(tb.r, rtl) <= end) return false;
       // Text entirely beyond the edge must be a continuation of the inline flow.
-      if (!textFlowsFrom(tb, el, inlineStart(tb.r, rtl) >= end)) return false;
+      if (!textFlowsFrom(tb, el, inlineStart(tb.r, rtl) >= end ? 'x' : null)) return false;
       if (!ellipsisLines.has(el)) {
         const visibleFlow = textBoxes.filter((box) => el.contains(box.el)
           && textFlowsFrom(box, el) && box.r.top >= r.top && box.r.bottom <= r.bottom
@@ -341,18 +343,33 @@ _LAYOUT_AUDIT_JS = r"""async (stepCount) => {
         && box.r.top < tb.r.bottom && box.r.bottom > tb.r.top
       ));
     };
+    const clampHeights = new Map();
+    const measureClamp = (el) => {
+      // Chromium reports flow-root for an active clamp and can fit the ellipsis
+      // without a second Range rect. Compare intrinsic heights to distinguish
+      // an effective clamp from a fixed-height box with an ignored clamp.
+      const style = el.getAttribute('style');
+      try {
+        el.style.setProperty('height', 'max-content', 'important');
+        el.style.setProperty('max-height', 'none', 'important');
+        el.style.setProperty('min-height', '0', 'important');
+        const height = el.getBoundingClientRect().height;
+        el.style.setProperty('-webkit-line-clamp', 'none', 'important');
+        return el.getBoundingClientRect().height > height ? height : null;
+      } finally {
+        if (style === null) el.removeAttribute('style');
+        else el.setAttribute('style', style);
+      }
+    };
     const hasIntentionalOverflowY = (tb, el, cs, r) => {
       if (scrollOverflow.has(cs.overflowY)) return true;
       if (!hiddenOverflow.has(cs.overflowY) || cs.webkitBoxOrient !== 'vertical'
-          || !textFlowsFrom(tb, el) || tb.r.left < r.left || tb.r.left >= r.right) return false;
-      // Chromium may compute an active legacy line clamp as flow-root. An ellipsis
-      // produces a second Range rect on the last visible line, ending before the full text.
-      const lines = [...new Set(tb.lineRects.map((rect) => rect.top))];
-      const lastLine = lines[Number(cs.webkitLineClamp) - 1];
-      if (lastLine === undefined || lines[0] < r.top || tb.r.top <= lastLine) return false;
-      const lastLineRects = tb.lineRects.filter((rect) => rect.top === lastLine);
-      return lastLineRects.some((full) => full.bottom <= r.bottom
-        && lastLineRects.some((short) => short.left === full.left && short.right < full.right));
+          || !(Number(cs.webkitLineClamp) > 0) || !textFlowsFrom(tb, el, 'y')
+          || tb.r.bottom <= r.bottom || tb.r.left < r.left || tb.r.left >= r.right) return false;
+      if (!clampHeights.has(el)) clampHeights.set(el, measureClamp(el));
+      const height = clampHeights.get(el);
+      // Glyphs can extend just above or below their line box.
+      return height !== null && (tb.r.top + tb.r.bottom) / 2 >= r.top + height;
     };
     const textRectWithin = (tb, boundary, intentionalOnly = false) => {
       const { left, right, top, bottom } = tb.r;

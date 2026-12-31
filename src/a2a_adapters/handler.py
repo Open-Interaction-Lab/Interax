@@ -31,7 +31,7 @@ from a2a.utils.errors import (
     PushNotificationNotSupportedError,
 )
 from a2a.utils.proto_utils import validate_proto_required_fields
-from a2a.utils.task import apply_history_length, validate_history_length
+from a2a.utils.task import apply_history_length, validate_history_length, validate_page_size
 
 from .artifacts import HTML_EXTENSION
 from .inputs import parse_input
@@ -54,7 +54,18 @@ class InteraxRequestHandler(RequestHandler):
         self, params: ListTasksRequest, context: ServerCallContext
     ) -> ListTasksResponse:
         validate_proto_required_fields(params)
-        return await self.runtime.store.tasks.list(params, self.runtime.store.context)
+        validate_history_length(params)
+        if params.HasField("page_size"):
+            validate_page_size(params.page_size)
+
+        page = await self.runtime.store.tasks.list(params, self.runtime.store.context)
+        for task in page.tasks:
+            if not params.include_artifacts:
+                task.ClearField("artifacts")
+            limited = apply_history_length(task, params)
+            if limited is not task:
+                task.CopyFrom(limited)
+        return page
 
     async def on_cancel_task(self, params: CancelTaskRequest, context: ServerCallContext) -> Task:
         validate_proto_required_fields(params)

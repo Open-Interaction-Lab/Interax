@@ -68,7 +68,11 @@ For a separate development server at `http://127.0.0.1:5173`, start Work with th
 
 Page HTML includes `interax-page-items` metadata. `parsePageHtml(html)` validates Page and Item identity, revisions, visibility, stacking order, and optional bounds. `preparePageUpdate(html, preview?)` applies an Item preview while preserving the other Items' state. `PageRenderer(frame, { timeoutMs? })` requires an iframe and defaults to a 5000 ms update timeout. Its `render()` reloads `srcdoc` when the Page identity or shell changes, then sends an `interax-page-update` and waits for the matching `interax-page-updated` token. Unchanged components keep their iframe and interactive state.
 
-Pass `session.filesUrl` as `assetBase` to resolve relative assets. The SDK inserts a `<base>` element into the Page and nested Item iframes. Download links are handled by the host and restricted to same-origin files below the current asset base. Await `render()` before showing terminal status. `clear()` releases the current document and pending event wait. `scaleCanvas(frame, canvas)` fits a fixed canvas to its parent while preserving aspect ratio. Page IDs are numeric, while Item identity is `renderboard:<pageid>:<item_id>`. Restore an Item by its own revision, since Pages have no independent revision history.
+Pass `session.filesUrl` as `assetBase` to resolve relative assets. The SDK inserts a `<base>` element into the Page and nested Item iframes. Download links are handled by the host and restricted to same-origin files below the current asset base. `clear()` releases the document, its asset base, and pending event listeners.
+
+Await the latest `render()` before showing terminal status. Replacing the document or calling `clear()` resolves superseded calls without waiting for a load or update acknowledgement. Updates to the same Page shell share a pending load. Only the latest update waits for its matching token. A load failure or update timeout rejects the active call, which you can retry.
+
+`scaleCanvas(frame, canvas)` fits a fixed canvas to its parent while preserving aspect ratio. Page IDs are numeric, while Item identity is `renderboard:<pageid>:<item_id>`. Restore an Item by its own revision, since Pages have no independent revision history.
 
 `revisionPreview(item, revision)` returns a historical Item projection without changing Work state. After user confirmation, call `restoreItem()` to append a new revision.
 
