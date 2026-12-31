@@ -109,7 +109,8 @@ await renderer.render({
 - `PageRenderer(frame, { timeoutMs? })` 校验真实 `HTMLIFrameElement`。`render({ identity, html, preview?, assetBase? })` 在 Page identity 或页面壳签名变化时切换 `srcdoc`，随后发送 `interax-page-update` 并等待带本次 token 的 `interax-page-updated`。默认超时 `5000 ms`。未变化组件保留 iframe 和内部交互状态。
 - `assetBase` 是 Page 中相对资源地址的解析基准，通常传 `session.filesUrl`。SDK 向 Page 与嵌套 Item iframe 注入 `<base href>`，所以视频 Item 可以引用 `renderboard/assets/...`，不需要在组件里拼接宿主地址。
 - 带 `download` 的 Item 链接通过 Page 与 SDK 转交宿主下载；SDK 只接受当前 `assetBase` 下的同源文件，隔离 iframe 不直接触发跨源下载。
-- `render()` 在组件更新确认后 resolve；终态提示应在 `await renderer.render(...)` 之后更新。`clear()` 释放当前文档与事件等待。
+- 等待最近一次 `render()` 完成后再显示终态。同一个 Page 壳的多次更新共享正在进行的加载，只有最新的更新等待对应 token 的确认。切换文档或调用 `clear()` 后，已被取代的调用正常结束。当前加载失败或更新超时时，Promise 会被拒绝，可以重试。
+- `clear()` 释放文档、资源基址和待处理的事件监听器。
 - `scaleCanvas(frame, canvas)` 根据父容器计算整体等比缩放。`canvas=null` 时清除固定尺寸。
 
 Page 的 `pageid` 是数字，Item 身份是 `renderboard:<pageid>:<item_id>`。恢复接口只接收 Item 身份与本 Item 的局部 revision；Page 不提供独立 revision 恢复。
