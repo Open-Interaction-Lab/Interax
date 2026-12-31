@@ -72,6 +72,8 @@ Every message needs a unique `messageId`. Retry a request with the same ID and c
 | `GetTask` / `ListTasks` | Read one Task, including a completed Task, or list Tasks |
 | `CancelTask` | Stop execution and clear queued delegations while preserving the workspace and published artifacts |
 
+`ListTasks` accepts a `pageSize` of 1–100 (default 50). Set `includeArtifacts` to `true` to include artifacts. Both `ListTasks` and `GetTask` accept `historyLength` to limit each Task to its most recent messages. Use `0` for no history or omit the field for the full history.
+
 Closing an SSE connection ends the subscription but does not stop the Task. Events missed during disconnection are not replayed individually. A new `GetTask` request or subscription returns the current full snapshot. The server closes subscriptions whose consumers fall too far behind.
 
 ### One-off response: `quick-answer`
